@@ -40,12 +40,34 @@ public enum PoolHTTP {
     }
 }
 
-public enum PoolKind: String, Codable, Sendable {
+public enum PoolKind: String, Codable, Sendable, CaseIterable {
     case claude
     case codex
+    case antigravity
 
-    public var callbackPort: UInt16 { self == .claude ? 54545 : 1455 }
-    public var callbackPath: String { self == .claude ? "/callback" : "/auth/callback" }
+    public var displayName: String {
+        switch self {
+        case .claude: "Claude"
+        case .codex: "Codex"
+        case .antigravity: "Antigravity"
+        }
+    }
+
+    public var callbackPort: UInt16 {
+        switch self {
+        case .claude: 54545
+        case .codex: 1455
+        case .antigravity: 51121
+        }
+    }
+
+    public var callbackPath: String {
+        switch self {
+        case .claude: "/callback"
+        case .codex: "/auth/callback"
+        case .antigravity: "/oauth-callback"
+        }
+    }
 }
 
 public struct PoolCredential: Equatable, Sendable {
@@ -166,6 +188,7 @@ public struct PoolManagement: Sendable {
     }
 
     public func usage(of credential: PoolCredential) async -> FetchResult {
+        if credential.kind == .antigravity { return await antigravityUsage(of: credential) }
         let url =
             credential.kind == .claude ? "https://api.anthropic.com/api/oauth/usage" : "https://chatgpt.com/backend-api/wham/usage"
         var headers = ["Authorization": "Bearer $TOKEN$", "User-Agent": "Relaybar/1.0"]
@@ -178,6 +201,19 @@ public struct PoolManagement: Sendable {
         return UsageParser.response(
             status: status, body: Data((json["body"] as? String ?? "").utf8), retryAfter: retry,
             parse: credential.kind == .claude ? UsageParser.claude : UsageParser.codex)
+    }
+
+    private func antigravityUsage(of credential: PoolCredential) async -> FetchResult {
+        await AntigravityAPI.fetchQuota(token: "$TOKEN$") { url, headers, data in
+            let body: [String: Any] = [
+                "auth_index": credential.authIndex, "method": "POST", "url": url, "header": headers, "data": data,
+            ]
+            guard let json = try? await call("POST", "requests/api-call", body: body), let status = json["status_code"] as? Int else {
+                return nil
+            }
+            let retry = ((json["header"] as? [String: Any])?["Retry-After"] as? [String])?.first
+            return (status, retry, Data((json["body"] as? String ?? "").utf8))
+        }
     }
 
     public func authLink(for kind: PoolKind) async throws -> PoolSignInLink {

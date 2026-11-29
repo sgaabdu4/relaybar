@@ -4,7 +4,7 @@ public struct Launcher: Equatable, Sendable {
     public let app: String
     public let runtime: String?
     public let dataDir: String?
-    public let isCodex: Bool
+    public let kind: PoolKind
 
     public var targets: [String] {
         var targets = [app]
@@ -16,18 +16,22 @@ public struct Launcher: Equatable, Sendable {
         return targets
     }
 
+    private static let variables: [(name: String, kind: PoolKind)] = [
+        ("CLAUDE_CONFIG_DIR", .claude), ("CODEX_HOME", .codex), ("GEMINI_HOME", .antigravity),
+    ]
+
     public static func find(configDir: String, in applications: URL) -> Launcher? {
         let apps = (try? FileManager.default.contentsOfDirectory(atPath: applications.path)) ?? []
         for name in apps.sorted() where name.hasSuffix(".app") {
             let app = applications.appendingPathComponent(name).path
             guard let script = try? String(contentsOfFile: app + "/Contents/MacOS/launch", encoding: .utf8),
-                let variable = ["CLAUDE_CONFIG_DIR", "CODEX_HOME"].first(where: { variable in
-                    script.contains("\(variable)=\"\(configDir)\"") || script.contains("\(variable)='\(configDir)'")
+                let match = variables.first(where: { entry in
+                    script.contains("\(entry.name)=\"\(configDir)\"") || script.contains("\(entry.name)='\(configDir)'")
                 })
             else { continue }
             return Launcher(
-                app: app, runtime: match(#"["']([^"']+\.app)/Contents/MacOS/"#, in: script),
-                dataDir: match(#"--user-data-dir=["']([^"']+)["']"#, in: script), isCodex: variable == "CODEX_HOME")
+                app: app, runtime: Self.match(#"["']([^"']+\.app)/Contents/MacOS/"#, in: script),
+                dataDir: Self.match(#"--user-data-dir=["']([^"']+)["']"#, in: script), kind: match.kind)
         }
         return nil
     }

@@ -64,6 +64,11 @@ struct PoolFileTests {
         try Data("mine".utf8).write(to: foreign)
         #expect(throws: PoolFileError.notRelaybars(foreign.path)) { try PoolFile.writeOwned("x", to: foreign) }
         #expect(!PoolFile.isOwned(foreign))
+        let binary = home.root.appendingPathComponent("bin/agy+")
+        let raw = Data([0xCF, 0xFA, 0xED, 0xFE, 0x00, 0xFF])
+        try raw.write(to: binary)
+        #expect(throws: PoolFileError.notRelaybars(binary.path)) { try PoolFile.writeOwned("x", to: binary) }
+        #expect(try Data(contentsOf: binary) == raw)
         #expect(PoolFileError.notRelaybars("/y").errorDescription?.contains("/y") == true)
         PoolFile.remove(file)
         #expect(PoolFile.contents(file) == nil)

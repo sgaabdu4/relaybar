@@ -119,6 +119,13 @@ struct PoolConfigTests {
         #expect(linux.contains("model_providers.relaybar.auth.args=[\"/home/sam/.config/relaybar/access-key\"]"))
         #expect(linux.contains("exec \"/home/sam/.local/bin/codex\" -c"))
         #expect(!linux.contains("fixture-key"))
+
+        let agyScript = PoolConfig.agyPlus(keyCommand: "echo fixture-key")
+        #expect(agyScript.contains("GOOGLE_GEMINI_BASE_URL=\"http://127.0.0.1:8317\""))
+        #expect(agyScript.contains("GEMINI_API_KEY=\"$key\""))
+        #expect(agyScript.contains("--settings '{\"modelProvider\":\"gemini\"}'"))
+        let agyDefault = PoolConfig.agyPlus()
+        #expect(agyDefault.contains("key=$(/usr/bin/security find-generic-password -s \"Relaybar access key\" -w)"))
     }
 
     @Test func settingsAndConfigPointAtTheHelper() throws {

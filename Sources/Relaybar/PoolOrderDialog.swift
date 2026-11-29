@@ -78,7 +78,7 @@ final class PoolOrderDialog: NSObject, NSTableViewDataSource, NSTableViewDelegat
         views.append(how)
         if lists.count > 1 {
             let switcher = NSSegmentedControl(
-                labels: lists.map { $0.kind == .claude ? "Claude" : "Codex" }, trackingMode: .selectOne, target: self,
+                labels: lists.map(\.kind.displayName), trackingMode: .selectOne, target: self,
                 action: #selector(switched(_:)))
             switcher.selectedSegment = 0
             views.append(switcher)

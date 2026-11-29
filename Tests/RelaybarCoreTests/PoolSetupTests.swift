@@ -59,7 +59,7 @@ struct PoolSetupTests {
         #expect(FileManager.default.fileExists(atPath: harness.paths.sandbox.path))
         #expect(FileManager.default.fileExists(atPath: harness.paths.agent(Pool.helperLabel).path))
         #expect(FileManager.default.fileExists(atPath: harness.paths.agent(Pool.updateLabel).path))
-        for launcher in [harness.paths.claudePlus, harness.paths.codexPlus] {
+        for launcher in [harness.paths.claudePlus, harness.paths.codexPlus, harness.paths.agyPlus] {
             #expect(PoolFile.isOwned(launcher))
             #expect(try FileManager.default.attributesOfItem(atPath: launcher.path)[.posixPermissions] as? Int == 0o755)
         }
@@ -87,6 +87,7 @@ struct PoolSetupTests {
         #expect(!FileManager.default.fileExists(atPath: harness.paths.helper.path))
         #expect(!FileManager.default.fileExists(atPath: harness.paths.claudePlus.path))
         #expect(!FileManager.default.fileExists(atPath: harness.paths.codexPlus.path))
+        #expect(!FileManager.default.fileExists(atPath: harness.paths.agyPlus.path))
         #expect(harness.trashed.urls.isEmpty)
     }
 
@@ -379,6 +380,10 @@ struct PoolSetupTests {
         #expect(try setup.refreshUpdateScript())
         #expect(try Data(contentsOf: harness.paths.updateScript) == harness.script)
         #expect(try !PoolSetup(env: harness.env(script: false)).refreshUpdateScript())
+        PoolFile.remove(harness.paths.agyPlus)
+        #expect(!FileManager.default.fileExists(atPath: harness.paths.agyPlus.path))
+        try setup.ensureAgyPlus()
+        #expect(PoolFile.isOwned(harness.paths.agyPlus))
         var joined = try #require(PoolState.load(harness.paths))
         joined.joined = true
         try joined.save(harness.paths)

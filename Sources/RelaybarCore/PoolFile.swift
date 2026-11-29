@@ -59,7 +59,9 @@ public enum PoolFile {
     public static let marker = "Written by Relaybar"
 
     public static func writeOwned(_ text: String, to url: URL, executable: Bool = false) throws {
-        if let existing = contents(url), !existing.contains(marker) { throw PoolFileError.notRelaybars(url.path) }
+        if !isLink(url), FileManager.default.fileExists(atPath: url.path), !isOwned(url) {
+            throw PoolFileError.notRelaybars(url.path)
+        }
         try write(Data(text.utf8), to: url, executable: executable, backup: false)
     }
 

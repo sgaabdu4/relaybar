@@ -58,7 +58,7 @@ struct PoolAPITests {
         let credential = PoolCredential(
             name: "n", authIndex: "idx", email: "a@example.com", kind: .claude, disabled: false, status: "active")
         let result = await api(http).usage(of: credential)
-        guard case .ok(let session, let weekly) = result else {
+        guard case .ok(let session, let weekly, _) = result else {
             Issue.record("not ok: \(result)")
             return
         }
@@ -78,7 +78,7 @@ struct PoolAPITests {
         let body = #"{"rate_limit":{"primary_window":{"used_percent":10,"reset_at":4070908800,"limit_window_seconds":18000}}}"#
         http.handler = { _ in ok(["status_code": 200, "body": body]) }
         let result = await api(http).usage(of: codex)
-        if case .ok(let session, _) = result { #expect(session?.left == 90) } else { Issue.record("not ok") }
+        if case .ok(let session, _, _) = result { #expect(session?.left == 90) } else { Issue.record("not ok") }
         #expect(http.requests[0].url.path == "/v8/management/requests/api-call")
         let sent = (try? JSONSerialization.jsonObject(with: http.requests[0].body ?? Data())) as? [String: Any]
         #expect(sent?["url"] as? String == "https://chatgpt.com/backend-api/wham/usage")
@@ -88,6 +88,67 @@ struct PoolAPITests {
         #expect(await api(http).usage(of: codex) == .rateLimited(retryAfter: 30))
         http.handler = { _ in nil }
         #expect(await api(http).usage(of: codex) == .failed)
+    }
+
+    @Test func readsAntigravityUsageAndCredentialsThroughTheHelper() async throws {
+        let http = FakeHTTP()
+        let ag = PoolCredential(
+            name: "antigravity-sam@example.com.json", authIndex: "idx-ag", email: "sam@example.com", kind: .antigravity, disabled: false,
+            status: "active")
+        http.handler = { request in
+            if request.url.path == "/v8/management/credentials" {
+                return ok([
+                    "files": [
+                        [
+                            "name": ag.name, "auth_index": ag.authIndex, "provider": "antigravity", "email": ag.email, "disabled": false,
+                            "status": "active",
+                        ]
+                    ]
+                ])
+            }
+            let sent = (try? JSONSerialization.jsonObject(with: request.body ?? Data())) as? [String: Any]
+            let url = sent?["url"] as? String ?? ""
+            if url.contains("loadCodeAssist") {
+                return ok(["status_code": 200, "body": #"{"cloudaicompanionProject":"proj-ag"}"#])
+            }
+            if url.contains("daily-cloudcode-pa") {
+                return ok([
+                    "status_code": 200,
+                    "body":
+                        #"{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.6}]}]}"#,
+                ])
+            }
+            return ok([
+                "status_code": 200,
+                "body":
+                    #"{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.8}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-5h","window":"5h","remainingFraction":0.9},{"bucketId":"3p-weekly","window":"weekly","remainingFraction":0.95}]}]}"#,
+            ])
+        }
+        let listed = try await api(http).credentials()
+        #expect(listed.map(\.kind) == [.antigravity])
+        let result = await api(http).usage(of: ag)
+        guard case .ok(let session, let weekly, let extras) = result else {
+            Issue.record("not ok: \(result)")
+            return
+        }
+        #expect(session?.left == 60 && weekly?.left == 80)
+        #expect(extras.map(\.label) == ["3p 5h", "3p 7d"])
+        let calls = http.requests.filter { $0.url.path == "/v8/management/requests/api-call" }
+        #expect(calls.count == 3)
+        let summaryReq = try #require(try JSONSerialization.jsonObject(with: calls[1].body ?? Data()) as? [String: Any])
+        #expect(summaryReq["method"] as? String == "POST")
+        #expect((summaryReq["data"] as? String)?.contains("proj-ag") == true)
+
+        http.handler = { _ in ok(["status_code": 401, "body": "{}"]) }
+        #expect(await api(http).usage(of: ag) == .expired)
+        http.handler = { request in
+            let sent = (try? JSONSerialization.jsonObject(with: request.body ?? Data())) as? [String: Any]
+            if (sent?["url"] as? String)?.contains("loadCodeAssist") == true { return ok(["status_code": 200, "body": "{}"]) }
+            return ok(["status_code": 429, "header": ["Retry-After": ["45"]], "body": "{}"])
+        }
+        #expect(await api(http).usage(of: ag) == .rateLimited(retryAfter: 45))
+        http.handler = { _ in nil }
+        #expect(await api(http).usage(of: ag) == .failed)
     }
 
     @Test func checksTheHelperIsUp() async {

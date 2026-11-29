@@ -25,7 +25,9 @@ struct PoolAccountsTests {
         #expect(rows[1].state == .notInHelper)
         #expect(rows[2].state == .notInHelper)
         let noEmail = PoolAccountInput(id: "x", kind: .claude, name: "X", email: nil)
-        #expect(PoolAccounts.rows(accounts: [noEmail], members: [member("a@example.com", .claude)])[0].state == .notInHelper)
+        let noEmailRow = PoolAccounts.rows(accounts: [noEmail], members: [member("a@example.com", .claude)])[0]
+        #expect(noEmailRow.state == .notInHelper)
+        if case .blocked = PoolAccounts.toggle(noEmailRow) {} else { Issue.record("expected blocked without email") }
     }
 
     @Test func onlyAccountsInTheHelperAndOnCountAsCombined() {

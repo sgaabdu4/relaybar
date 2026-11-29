@@ -215,7 +215,7 @@ struct PoolOrderTests {
         let setup = PoolSetup(env: harness.env())
         try setup.setOrder(kind: .claude, emails: ["B@example.com", "a@example.com"])
         let plans = try await setup.updateOrder(members: [member("a@example.com"), member("b@example.com"), member("c@example.com")])
-        #expect(plans.map(\.kind) == [.claude, .codex])
+        #expect(plans.map(\.kind) == [.claude, .codex, .antigravity])
         #expect(PoolState.load(harness.paths)?.order["claude"] == ["b@example.com", "a@example.com", "c@example.com"])
         #expect(harness.http.requests.count == 3)
         let none = try Harness()

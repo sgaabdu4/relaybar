@@ -932,7 +932,9 @@ extension PoolJoinTests {
     @Test func replacesTheLoginsAfterAsking() async throws {
         let home = try Fixture()
         try seedLogins(home)
-        let host = FakeClientHost(probe: "new:.config/relaybar\nlinger:off\nlogin:claude\nlogin:codex\nt3:yes", settings: t3File)
+        try home.write(".local/bin/agy+", "#!/bin/sh\necho mine\n")
+        let host = FakeClientHost(
+            probe: "new:.config/relaybar\nforeign:agy+\nlinger:off\nlogin:claude\nlogin:codex\nt3:yes", settings: t3File)
         let recorder = fileBacked(host, home: home)
         let asked = Asked()
         let log = AddLog()
@@ -1235,7 +1237,7 @@ extension PoolJoinTests {
         let recorder = Recorder()
         try PoolJoin.removeLinuxClient(old, hubRoutes: [], run: recorder.runner)
         let script = try #require(onLaptop(recorder).map(plainScript).last { $0.contains("relaybar-tunnel.service") })
-        #expect(script.contains("for f in claude+ codex+ claude-all codex-all; do"))
+        #expect(script.contains("for f in claude+ codex+ agy+ claude-all codex-all; do"))
         #expect(script.contains("f=\"$HOME/.codex-hub/config.toml\"; grep -q '\(PoolFile.marker)' \"$f\" 2>/dev/null && rm -f \"$f\""))
         for folder in [".claude-hub", ".codex-hub", ".config/relaybar"] {
             #expect(script.contains("rmdir \"$HOME/\(folder)\" 2>/dev/null"))

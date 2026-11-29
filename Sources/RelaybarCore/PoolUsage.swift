@@ -1,7 +1,7 @@
 import Foundation
 
 public enum MemberState: Equatable, Sendable {
-    case active(session: Window?, weekly: Window?)
+    case active(session: Window?, weekly: Window?, extras: [QuotaBucket] = [])
     case paused
     case signedOut
     case unavailable
@@ -35,7 +35,8 @@ public enum PoolUsage {
         if credential.disabled { return PoolMember(credential: credential, state: .paused) }
         if credential.needsSignIn { return PoolMember(credential: credential, state: .signedOut) }
         switch result {
-        case .ok(let session, let weekly): return PoolMember(credential: credential, state: .active(session: session, weekly: weekly))
+        case .ok(let session, let weekly, let extras):
+            return PoolMember(credential: credential, state: .active(session: session, weekly: weekly, extras: extras))
         case .expired: return PoolMember(credential: credential, state: .signedOut)
         default: return PoolMember(credential: credential, state: .unavailable)
         }
@@ -46,7 +47,7 @@ public enum PoolUsage {
         var sessions: [Window] = []
         var weeklies: [Window] = []
         var counted = 0
-        for case .active(let session, let weekly) in mine.map(\.state) {
+        for case .active(let session, let weekly, _) in mine.map(\.state) {
             counted += 1
             if let session { sessions.append(session) }
             if let weekly { weeklies.append(weekly) }

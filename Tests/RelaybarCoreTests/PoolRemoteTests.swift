@@ -723,8 +723,24 @@ struct PoolJoinTests {
 
     @Test func linuxClientRefusesWhatItCannotUndoOrReach() async throws {
         let recorder = Recorder()
-        clientHost(recorder, FakeClientHost(probe: "foreign:claude-all"))
-        await #expect(throws: PoolFileError.notRelaybars("laptop:.local/bin/claude-all")) { _ = try await add(recorder) }
+        let keepHooks = PoolAddHooks(replaceLogins: { _ in false })
+        clientHost(recorder, FakeClientHost(probe: "login:claude\nforeign:claude-all"))
+        await #expect(throws: PoolFileError.notRelaybars("laptop:.local/bin/claude-all")) {
+            _ = try await PoolJoin.linuxClient(
+                host: "laptop", hub: "homebox", accessKey: secrets.accessKey, hooks: keepHooks, run: recorder.runner)
+        }
+        #expect(!recorder.commands.contains { $0.stdin != nil })
+        clientHost(recorder, FakeClientHost(probe: "login:claude\ncmdlink:agy+"))
+        await #expect(throws: PoolFileError.link("laptop:.local/bin/agy+")) {
+            _ = try await PoolJoin.linuxClient(
+                host: "laptop", hub: "homebox", accessKey: secrets.accessKey, hooks: keepHooks, run: recorder.runner)
+        }
+        #expect(!recorder.commands.contains { $0.stdin != nil })
+        clientHost(recorder, FakeClientHost(probe: "login:claude\ncmdlink:.local/bin"))
+        await #expect(throws: PoolFileError.link("laptop:.local/bin")) {
+            _ = try await PoolJoin.linuxClient(
+                host: "laptop", hub: "homebox", accessKey: secrets.accessKey, hooks: keepHooks, run: recorder.runner)
+        }
         #expect(!recorder.commands.contains { $0.stdin != nil })
         clientHost(recorder, FakeClientHost(tunnel: "down\n"))
         await #expect(
