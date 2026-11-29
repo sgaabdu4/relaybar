@@ -31,7 +31,7 @@ public struct PoolAccountRow: Equatable, Sendable {
 public enum PoolAccountAction: Equatable, Sendable {
     case pause(String)
     case resume(String)
-    case signIn(PoolKind)
+    case signIn(PoolKind, target: String? = nil)
     case blocked(String)
 }
 
@@ -69,14 +69,15 @@ public enum PoolAccounts {
         }
     }
 
+    private static func missingEmailMessage(_ account: PoolAccountInput) -> String {
+        "Relaybar could not read an email address for \(account.name). Sign in locally again so Relaybar can match it."
+    }
+
     public static func toggle(_ row: PoolAccountRow) -> PoolAccountAction {
         switch row.state {
         case .notInHelper, .signedOut:
-            guard row.account.email != nil else {
-                return .blocked(
-                    "Relaybar could not read an email address for \(row.account.name). Sign in locally again so Relaybar can match it.")
-            }
-            return .signIn(row.account.kind)
+            guard row.account.email != nil else { return .blocked(missingEmailMessage(row.account)) }
+            return .signIn(row.account.kind, target: row.state == .signedOut ? row.credential?.name : nil)
         case .paused: return .resume(row.credential?.name ?? "")
         case .active:
             guard row.canPause, let name = row.credential?.name else {
@@ -84,6 +85,15 @@ public enum PoolAccounts {
             }
             return .pause(name)
         }
+    }
+
+    public static func reSignInRows(accounts: [PoolAccountInput], members: [PoolMember]) -> [PoolAccountRow] {
+        rows(accounts: accounts, members: members).filter { $0.credential != nil }
+    }
+
+    public static func reSignIn(_ row: PoolAccountRow) -> PoolAccountAction {
+        guard row.account.email != nil else { return .blocked(missingEmailMessage(row.account)) }
+        return .signIn(row.account.kind, target: row.credential?.name)
     }
 
     public static func combined(accounts: [PoolAccountInput], members: [PoolMember]) -> [PoolAccountInput] {

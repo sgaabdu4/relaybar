@@ -217,7 +217,7 @@ extension PoolController {
         else { return }
         switch PoolAccounts.toggle(row) {
         case .blocked(let message): app.show("It cannot be paused", message)
-        case .signIn: Task { await signIn(row.account) }
+        case .signIn(_, let target): Task { await signIn(row.account, target: target, reSignIn: row.state == .signedOut) }
         case let action:
             let setup = PoolSetup(env: environment())
             if case .pause = action { assumePause(action) }
@@ -245,7 +245,18 @@ extension PoolController {
         }
     }
 
-    func signIn(_ account: PoolAccountInput) async {
+    @objc func reSignInAccount(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+            let row = PoolAccounts.reSignInRows(accounts: inputs(), members: members).first(where: { $0.account.id == id })
+        else { return }
+        switch PoolAccounts.reSignIn(row) {
+        case .blocked(let message): app.show("Cannot sign in again", message)
+        case .signIn(_, let target): Task { await signIn(row.account, target: target, reSignIn: true) }
+        case .pause, .resume: break
+        }
+    }
+
+    func signIn(_ account: PoolAccountInput, target: String? = nil, reSignIn: Bool = false) async {
         guard !signing, !openingSignIn, session?.active != true else {
             return app.show("A sign-in is already open", "Finish it in the browser, then try again.")
         }
@@ -256,7 +267,7 @@ extension PoolController {
             return app.show("Relaybar cannot reach the helper", PoolError.unreachable.localizedDescription)
         }
         let panel = PoolProgressPanel()
-        let current = SignInSession(pool: self, panel: panel, management: management, only: account.id)
+        let current = SignInSession(pool: self, panel: panel, management: management, only: account.id, target: target, reSignIn: reSignIn)
         session = current
         _ = await current.run()
         if session === current { session = nil }

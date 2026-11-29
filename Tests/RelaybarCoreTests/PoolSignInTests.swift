@@ -291,6 +291,43 @@ struct PoolSignInTests {
         await #expect(throws: LoopbackError.busy) { try await LoopbackListener.start(port: first.port, path: "/callback") }
         first.close()
     }
+
+    @Test func targetedSignInSendsNameHandlesSameModtimeAndFallsBackWhenMissing() async throws {
+        let existing = credential("ann@example.com", modified: "t1")
+        let req1 = SignInRequest(callback: SignInCallback(code: "c1", state: "st123", error: nil), reply: { _ in })
+        let (targeted, targetedHTTP, _, _) = flow(source: FakeSource([req1]), before: [existing], after: [existing])
+        let sameMod = await targeted.signIn(kind: .claude, target: "claude-ann@example.com.json")
+        #expect(sameMod == .sameAccount(email: "ann@example.com"))
+        let authReq = try #require(targetedHTTP.requests.first { $0.url.path == "/v8/management/oauth/auth-url" })
+        let authQuery = try #require(URLComponents(url: authReq.url, resolvingAgainstBaseURL: false)?.queryItems)
+        #expect(authQuery.first { $0.name == "name" }?.value == "claude-ann@example.com.json")
+        #expect(!targetedHTTP.requests.contains { $0.method == "DELETE" && $0.url.path == "/v8/management/credentials" })
+
+        let req2 = SignInRequest(callback: SignInCallback(code: "c2", state: "st123", error: nil), reply: { _ in })
+        let (fallback, fallbackHTTP, _, _) = flow(source: FakeSource([req2]), before: [], after: [existing])
+        let recreated = await fallback.signIn(kind: .claude, target: "claude-gone@example.com.json")
+        #expect(recreated == .signedIn(email: "ann@example.com"))
+        let fallbackReq = try #require(fallbackHTTP.requests.first { $0.url.path == "/v8/management/oauth/auth-url" })
+        let fallbackQuery = try #require(URLComponents(url: fallbackReq.url, resolvingAgainstBaseURL: false)?.queryItems)
+        #expect(fallbackQuery.contains { $0.name == "name" } == false)
+
+        let (cancelled, cancelHTTP, _, _) = flow(source: FakeSource([nil]), before: [existing], after: [existing])
+        #expect(await cancelled.signIn(kind: .claude, target: "claude-ann@example.com.json") == .timedOut)
+        #expect(cancelHTTP.requests.contains { $0.method == "DELETE" && $0.url.path == "/v8/management/oauth/session" })
+        #expect(!cancelHTTP.requests.contains { $0.method == "DELETE" && $0.url.path == "/v8/management/credentials" })
+    }
+
+    @Test func singleAccountReSignInRejectsOtherPooledAccountWithoutDeletingIt() async {
+        let list = rows()
+        let otherDone = Set(list.map(\.id)).subtracting([list[0].id])
+        let (signIn, http, _, _) = flow(
+            source: nil, before: [credential("ann@example.com", modified: "t1"), credential("bob@example.com", modified: "t2")])
+        let result = await signIn.settle(.signedIn(email: "bob@example.com"), for: list[0], in: list, done: otherDone)
+        #expect(result == .wrong(email: "bob@example.com"))
+        #expect(!http.requests.contains { $0.method == "DELETE" && $0.url.path == "/v8/management/credentials" })
+        let matched = await signIn.settle(.sameAccount(email: "ann@example.com"), for: list[0], in: list, done: otherDone)
+        #expect(matched == .credited(list[0].id))
+    }
 }
 
 final class Opened: @unchecked Sendable {

@@ -216,8 +216,10 @@ public struct PoolManagement: Sendable {
         }
     }
 
-    public func authLink(for kind: PoolKind) async throws -> PoolSignInLink {
-        let json = try await call("GET", "oauth/auth-url", query: ["provider": kind.rawValue])
+    public func authLink(for kind: PoolKind, target: String? = nil) async throws -> PoolSignInLink {
+        var query = ["provider": kind.rawValue]
+        if let target, !target.isEmpty { query["name"] = target }
+        let json = try await call("GET", "oauth/auth-url", query: query)
         guard let link = PoolSignInLink(kind: kind, answer: json) else { throw PoolError.badAnswer }
         return link
     }

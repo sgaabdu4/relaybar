@@ -13,6 +13,8 @@ final class SignInSession {
     private let management: PoolManagement
     private var ids: [String]
     private let single: Bool
+    private let target: String?
+    private let reSignIn: Bool
     private let stoppable: Bool
     private var done: Set<String> = []
     private var waiting: Int?
@@ -22,17 +24,22 @@ final class SignInSession {
     private var ended: CheckedContinuation<SignInEnd, Never>?
     private(set) var active = true
 
-    init(pool: PoolController, panel: PoolProgressPanel, management: PoolManagement, only: String? = nil, canStop: Bool = true) {
+    init(
+        pool: PoolController, panel: PoolProgressPanel, management: PoolManagement, only: String? = nil, target: String? = nil,
+        reSignIn: Bool = false, canStop: Bool = true
+    ) {
         self.pool = pool
         self.panel = panel
         self.management = management
         single = only != nil
+        self.target = target
+        self.reSignIn = reSignIn
         stoppable = canStop
         ids = only.map { [$0] } ?? pool.app.accounts.map(\.id)
     }
 
     func run() async -> SignInEnd {
-        panel.showSignIn(ids.compactMap(entry), canStop: !single && stoppable)
+        panel.showSignIn(ids.compactMap(entry), canStop: !single && stoppable, reSignIn: reSignIn)
         panel.onAction = { [weak self] index, action in self?.handle(index, action) }
         panel.onAdd = { [weak self] in self?.pool.app.chooseAndAddAccount() }
         return await withCheckedContinuation { continuation in
@@ -157,10 +164,14 @@ final class SignInSession {
                 .problem("Relaybar could not read an email address for \(row?.name ?? account.menuName). Sign in locally again first."))
             return
         }
+        let target = single ? self.target : nil
+        let single = self.single
         task = Task { [weak self] in
-            let outcome = await tool.signIn(kind: kind)
+            let outcome = await tool.signIn(kind: kind, target: target)
             guard !Task.isCancelled, let self, let row else { return }
-            let result = await tool.settle(outcome, for: row, in: self.pool.inputs(), done: self.done)
+            let allInputs = self.pool.inputs()
+            let done = single ? self.done.union(Set(allInputs.map(\.id)).subtracting([row.id])) : self.done
+            let result = await tool.settle(outcome, for: row, in: allInputs, done: done)
             guard !Task.isCancelled else { return }
             self.finish(index, row: row, result: result)
         }
