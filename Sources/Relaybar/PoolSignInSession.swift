@@ -42,6 +42,7 @@ final class SignInSession {
         panel.showSignIn(ids.compactMap(entry), canStop: !single && stoppable, reSignIn: reSignIn)
         panel.onAction = { [weak self] index, action in self?.handle(index, action) }
         panel.onAdd = { [weak self] in self?.pool.app.chooseAndAddAccount() }
+        if reSignIn, single, !ids.isEmpty { start(0, copy: false) }
         return await withCheckedContinuation { continuation in
             ended = continuation
             panel.onDone = { [weak self] in self?.end(stopped: false) }
