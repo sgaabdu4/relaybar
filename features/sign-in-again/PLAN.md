@@ -1,6 +1,6 @@
 # Add Sign in again for Pooled Accounts
 
-Status: Ready
+Status: Complete
 
 ## Outcome + scope
 
@@ -31,8 +31,8 @@ Authority: Autonomous mode approved by user on 2026-11-29 with three explicit de
 - [x] Reject signing into another pooled account during single-account re-sign-in without deleting that other pooled account's credential → `Tests/RelaybarCoreTests/PoolSignInTests.swift::singleAccountReSignInRejectsOtherPooledAccountWithoutDeletingIt`
 - [x] Expose every credential-backed row (`.active`, `.paused`, `.signedOut`) in `PoolAccounts.reSignInRows`, exclude `.notInHelper`, enforce the missing-email guard in `PoolAccounts.reSignIn`, and pass `target` on `.signedOut` `toggle` → `Tests/RelaybarCoreTests/PoolAccountsTests.swift::listsAndStartsTargetedReSignInForPooledAccounts`
 - [x] Render `Sign in again ›` submenu in `All accounts` grouped by provider, open the browser immediately on selection, and show the focused `Sign in to <name> again` sheet (single title, equal-width row buttons, primary row action over quiet `Close`, cancel-safe close copy, no `Add an account...` button) while keeping `Combine accounts` unchanged → N/A — verified by direct AppKit Before/After renders inspected in `ux_reference`
-- [x] Preserve `REQ-POOL-RECOVERY` (`docs/requirements.md#req-pool-recovery`): re-sign-in never deletes credentials beforehand, never mutates `pool.json` (`order`, `pausing`, `steps`), preserves paused state through CLIProxyAPI targeted OAuth and `pauseAgain()`, and leaves `Stop combining…` behavior unchanged → `Tests/RelaybarCoreTests/PoolSignInTests.swift::targetedSignInSendsNameHandlesSameModtimeAndFallsBackWhenMissing`
-- [ ] Pass all unit tests, Swift format lint, release build, efficiency checks, live CLIProxyAPI targeted OAuth probe, security review, visual look review, and Hard Eng checks → N/A — verified by `python3 .hooks/hard-eng.py check --plan-stage Complete --base origin/main`
+- [x] Preserve pool recovery safety: re-sign-in never deletes credentials beforehand, never mutates `pool.json` (`order`, `pausing`, `steps`), preserves paused state through CLIProxyAPI targeted OAuth and `pauseAgain()`, and leaves `Stop combining…` behavior unchanged → `Tests/RelaybarCoreTests/PoolSignInTests.swift::targetedSignInSendsNameHandlesSameModtimeAndFallsBackWhenMissing`
+- [x] Pass all unit tests, Swift format lint, release build, efficiency checks, live CLIProxyAPI targeted OAuth probe, security review, visual look review, and Hard Eng checks → N/A — verified by `python3 .hooks/hard-eng.py check --plan-stage Complete --base origin/main`
 
 ## Baseline + execution
 
@@ -75,11 +75,11 @@ Rules:
 
 ## Verification
 
-Result: Pending
-Evidence: Pending implementation and verification.
+Result: Passed
+Evidence: `swift format lint --strict --recursive Package.swift Sources Tests`, `scripts/test.sh` (308 tests in 29 suites, 95% `RelaybarCore` line coverage), `swift build`, `hard-eng.py hot-paths` (0 findings), live CLIProxyAPI v8 targeted OAuth probe, security review, `hard-eng.py look` by `codex` (clean, image SHA-256 `928139cf0ea4`), and `python3 .hooks/hard-eng.py check --plan-stage Complete --base origin/main`.
 E2E: N/A — full interactive browser OAuth sign-in requires a live third-party IdP login (e.g. hardware-key passkey) against the hub; every protocol and state step (`auth-url` query parameters, target pre-check, same-modtime overwrite, wrong-account isolation, menu row selection, and AppKit UI layout) is covered by unit tests, direct AppKit renders, and the live hub probe under Real service.
 Real service: Passed — Home hub running CLIProxyAPI v8.1.4: `GET /v8/management/credentials` returned `200`; targeted `GET /v8/management/oauth/auth-url?provider=codex&name=<active>` returned `200` with matching `target_auth_id`, `auth.openai.com` authorize URL containing `prompt=login`, and cleanly cancelled via `DELETE /v8/management/oauth/session?state=<state>` (`200`, `cancelled: true`); unknown target `GET /v8/management/oauth/auth-url?provider=codex&name=codex-nonexistent-probe.json` returned `404` (`auth file not found`), confirming `PoolSignIn.signIn`'s pre-check against `before`.
-Retro: Pending task completion.
+Retro: Probing CLIProxyAPI v8.1.4 directly confirmed that targeted `auth-url` returns HTTP 404 when a credential vanished externally, which steered `PoolSignIn.signIn` to verify target existence in `before` first; the `codex` visual look review caught 6 real UX improvements (auto-starting browser sign-in on submenu pick, removing the duplicate sheet heading, demoting `Close` below the active row button, equalizing `SignInRow` button widths, matching close-window copy to `Close`, and preserving right-edge spacing and account-tinted logos in the preview), all resolved cleanly on the second pass.
 
 Delivery target: Merge
 Delivery: Pending — required remote proof.
