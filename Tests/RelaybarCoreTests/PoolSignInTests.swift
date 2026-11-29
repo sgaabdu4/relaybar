@@ -26,6 +26,8 @@ let claudeAuthURL =
     "https://claude.ai/oauth/authorize?client_id=abc&code=true&code_challenge=xyz&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&response_type=code&scope=user%3Aprofile&state=st123"
 let codexAuthURL =
     "https://auth.openai.com/oauth/authorize?client_id=app&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&response_type=code&state=st456"
+let antigravityAuthURL =
+    "https://accounts.google.com/o/oauth2/v2/auth?client_id=app&redirect_uri=http%3A%2F%2Flocalhost%3A51121%2Foauth-callback&response_type=code&state=st789"
 
 struct PoolSignInTests {
     private func flow(
@@ -44,8 +46,13 @@ struct PoolSignInTests {
                 let files = listCalls.count == 1 ? before : (after ?? before)
                 return ok(["files": files])
             case "/v8/management/oauth/auth-url":
-                let url = kind == .claude ? claudeAuthURL : codexAuthURL
-                return ok(["status": "ok", "state": kind == .claude ? "st123" : "st456", "url": url])
+                let (state, url): (String, String) =
+                    switch kind {
+                    case .claude: ("st123", claudeAuthURL)
+                    case .codex: ("st456", codexAuthURL)
+                    case .antigravity: ("st789", antigravityAuthURL)
+                    }
+                return ok(["status": "ok", "state": state, "url": url])
             case "/v8/management/oauth/callback": return ok(["status": "ok"])
             case "/v8/management/oauth/status": return ok(["status": remaining.next()])
             default: return ok(["status": "ok"])
@@ -78,13 +85,18 @@ struct PoolSignInTests {
         let codex = try #require(PoolSignInLink(kind: .codex, answer: ["state": "st456", "url": codexAuthURL]))
         #expect(codex.port == 1455)
         #expect(codex.path == "/auth/callback")
+        let antigravity = try #require(PoolSignInLink(kind: .antigravity, answer: ["state": "st789", "url": antigravityAuthURL]))
+        #expect(antigravity.port == 51121)
+        #expect(antigravity.path == "/oauth-callback")
         #expect(
             PoolSignInLink(
                 kind: .claude, answer: ["state": "s", "url": "https://x.example/auth?redirect_uri=https%3A%2F%2Fevil.example%2Fcb"]) == nil)
         #expect(PoolSignInLink(kind: .claude, answer: ["url": claudeAuthURL]) == nil)
         #expect(PoolSignInLink(kind: .claude, answer: [:]) == nil)
-        #expect(PoolKind.claude.callbackPort == 54545 && PoolKind.codex.callbackPort == 1455)
-        #expect(PoolKind.codex.callbackPath == "/auth/callback" && PoolKind.claude.callbackPath == "/callback")
+        #expect(PoolKind.claude.callbackPort == 54545 && PoolKind.codex.callbackPort == 1455 && PoolKind.antigravity.callbackPort == 51121)
+        #expect(
+            PoolKind.codex.callbackPath == "/auth/callback" && PoolKind.claude.callbackPath == "/callback"
+                && PoolKind.antigravity.callbackPath == "/oauth-callback")
     }
 
     @Test func parsesTheBrowserReturn() {

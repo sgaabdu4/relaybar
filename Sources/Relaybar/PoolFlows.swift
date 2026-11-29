@@ -277,7 +277,7 @@ extension PoolController {
         guard !lists.isEmpty,
             let result = PoolOrderDialog(
                 lists: lists, live: orderLists(live: true), mode: state?.orderMode ?? .automatic,
-                logos: [.claude: app.claudeLogo, .codex: app.codexLogo]
+                logos: [.claude: app.claudeLogo, .codex: app.codexLogo, .antigravity: app.antigravityLogo]
             ).run()
         else { return }
         let setup = PoolSetup(env: environment())
@@ -292,7 +292,7 @@ extension PoolController {
             while fetching { try? await Task.sleep(nanoseconds: 100_000_000) }
             _ = try? await setup.updateOrder(members: current)
             await fetchAfterChange()
-            let first = [PoolKind.claude, .codex].compactMap(inUseName)
+            let first = PoolKind.allCases.compactMap(inUseName)
             app.note(
                 "Order saved",
                 first.isEmpty ? "New chats follow the new order." : "New chats use \(first.joined(separator: " and ")) first.",
@@ -543,7 +543,7 @@ extension PoolController {
         case .keepOn: "Turning sleep back on at the home computer"
         case .linuxClient: "Removing the setup from the other computers"
         case .hubFolders: "Moving the old all accounts folders to the Trash"
-        case .terminalCommands: "Removing claude+ and codex+"
+        case .terminalCommands: "Removing claude+, codex+ and agy+"
         case .t3Entries: "Removing the entries from T3 Code"
         case .t3UsageSource: "Removing the usage source from T3 Code"
         case .t3Default: "Putting back your T3 Code default"

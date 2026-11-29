@@ -17,7 +17,7 @@ public enum PoolOrder {
     public static let lowPercent = 10
 
     public static func nearlyUsedUp(_ member: PoolMember) -> Bool {
-        guard case .active(let session, let weekly) = member.state else { return false }
+        guard case .active(let session, let weekly, _) = member.state else { return false }
         return [session, weekly].contains { ($0?.left ?? 100) < lowPercent }
     }
 
@@ -49,12 +49,12 @@ public enum PoolOrder {
     }
 
     private static func weeklyReset(_ member: PoolMember, now: Date) -> Date? {
-        guard case .active(_, let weekly) = member.state, let at = weekly?.resetsAt, at > now else { return nil }
+        guard case .active(_, let weekly, _) = member.state, let at = weekly?.resetsAt, at > now else { return nil }
         return at
     }
 
     private static func weeklyLeft(_ member: PoolMember) -> Int {
-        guard case .active(_, let weekly) = member.state, let weekly else { return -1 }
+        guard case .active(_, let weekly, _) = member.state, let weekly else { return -1 }
         return weekly.left
     }
 
@@ -119,7 +119,7 @@ public enum PoolOrder {
 extension PoolSetup {
     public func updateOrder(members: [PoolMember]) async throws -> [PoolPlan] {
         guard let state = PoolState.load(env.paths), !state.joined, let management else { return [] }
-        let plans = [PoolKind.claude, .codex].map { kind in
+        let plans = PoolKind.allCases.map { kind in
             PoolOrder.plan(kind: kind, members: members, saved: state.order[kind.rawValue] ?? [], mode: state.orderMode)
         }
         try await PoolOrder.apply(plans.flatMap(\.changes), management: management)

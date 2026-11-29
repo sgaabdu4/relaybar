@@ -4,9 +4,9 @@
 
 # Relaybar
 
-**Every Claude and Codex account. One menu bar.**
+**Every Claude, Codex and Antigravity account. One menu bar.**
 
-See how much of each Claude and Codex limit is left, live, for every account on your Mac.
+See how much of each Claude, Codex and Antigravity limit is left, live, for every account on your Mac.
 
 [![Download the latest release](https://img.shields.io/badge/download-latest%20release-0a84ff)](https://github.com/sgaabdu4/relaybar/releases/latest)
 ![macOS 14 or later](https://img.shields.io/badge/macOS-14%2B-black)
@@ -45,15 +45,15 @@ Click an account in the menu to open its desktop app.
 
 ## Add an account
 
-1. Click Relaybar, then **Add account**, then **Claude** or **Codex**.
+1. Click Relaybar, then **Add account**, then **Claude**, **Codex** or **Antigravity**.
 2. Type a name (for example *Work*), a short tag (*WK*) and pick a colour.
 3. Your browser opens the sign-in page. Sign in.
 
 The account appears in the menu bar a few seconds later. Relaybar also:
 
-- creates its own folder (`~/.claude-work` or `~/.codex-work`), so it never mixes with your other accounts;
+- creates its own folder (`~/.claude-work`, `~/.codex-work` or `~/.antigravity-work`), so it never mixes with your other accounts;
 - makes a desktop app, such as **Claude Work**, with your tag and colour on the icon (you can turn this off);
-- adds the account to [T3 Code](https://t3.codes), if T3 Code is installed.
+- adds Claude and Codex accounts to [T3 Code](https://t3.codes), if T3 Code is installed.
 
 <img src="docs/desktop-apps.jpg" alt="Desktop app icons for four accounts, each in its own colour with its tag" width="900">
 
@@ -63,13 +63,13 @@ In T3 Code, every account shows up in the model picker with its own tag, ready t
 
 ## Remove an account
 
-Click Relaybar, then **Customize**, the account, then **Remove**. You can hide it, or delete it from your Mac: its folder, desktop app, saved login and T3 Code entry. Deleting asks three times, and files go to the Trash. Your main `~/.claude` and `~/.codex` folders can only be hidden.
+Click Relaybar, then **Customize**, the account, then **Remove**. You can hide it, or delete it from your Mac: its folder, desktop app, saved login and T3 Code entry. Deleting asks three times, and files go to the Trash. Your main `~/.claude`, `~/.codex` and `~/.gemini` folders can only be hidden.
 
 ## Combine accounts
 
 Optional. T3 Code uses whichever of your accounts has room. When one runs out, the next one takes over, so you stop switching by hand.
 
-> **Combining accounts can get your accounts banned.** Anthropic or OpenAI may treat it as against their terms. Relaybar cannot stop or undo a ban. Two rules:
+> **Combining accounts can get your accounts banned.** Anthropic, OpenAI or Google may treat it as against their terms, and Google can disable Antigravity or account services for proxy use. Relaybar cannot stop or undo a ban. Two rules:
 > 1. Use your plans only for your own work. Never use them to serve other people.
 > 2. Use Claude plans only for Claude models in Claude Code. Never use them in any other app.
 >
@@ -80,7 +80,7 @@ Optional. T3 Code uses whichever of your accounts has room. When one runs out, t
 3. Tick the box to accept the risk, then click **Combine**.
 4. Click **Sign In** on each account and sign in to that account in the browser. Relaybar checks it is the right account. **Done** works once one account is signed in. Accounts left out show in **All accounts** with "Not signed in".
 
-New chats in T3 Code now use **Claude+**. **Codex+** is there too. Your single-account entries stay. In a terminal, use `claude+` and `codex+`. They use your normal `~/.claude` and `~/.codex` folders, so your own rules, skills and settings apply, and Relaybar edits nothing in them. Codex gets the combined accounts through settings given at launch.
+New chats in T3 Code now use **Claude+**. **Codex+** is there too. Your single-account entries stay. In a terminal, use `claude+`, `codex+` and `agy+`. They use your normal `~/.claude`, `~/.codex` and `~/.gemini` folders, so your own rules, skills and settings apply, and Relaybar edits nothing in them. Codex and Antigravity get the combined accounts through settings given at launch.
 
 How it works:
 
@@ -103,7 +103,7 @@ Stuck, or want to do it by hand? Give your coding agent the [agent guide](docs/c
 ## How live is it?
 
 - **Codex:** updates the moment you send a message, from Codex's own session logs.
-- **Claude:** checks when that account is in use (at most once a minute) and every five minutes otherwise.
+- **Claude & Antigravity:** checks when that account is in use (at most once a minute) and every five minutes otherwise. Antigravity shows Gemini 5-hour and weekly limits in the menu bar and all returned model pools (Gemini and Claude/GPT, plus any extra buckets such as Argon when present) in the dropdown card.
 - **Logins:** Relaybar only reads them and never renews them, because renewing would sign the account out of Claude Code. When you combine accounts, you sign each account in to CLIProxyAPI again. CLIProxyAPI keeps those new logins on the computer that runs it and renews them. Relaybar itself still never copies or renews a login.
 
 ## Updates
@@ -135,8 +135,8 @@ cd relaybar
 
 ## Credits
 
-- Claude and Codex logos from [OpenUsage](https://github.com/robinebers/openusage) by Robin Ebers, MIT licence (`Resources/LOGOS-LICENSE.txt`).
-- Claude is a trademark of Anthropic. Codex, ChatGPT and OpenAI are trademarks of OpenAI. Relaybar is not affiliated with either company.
+- Claude, Codex and Antigravity logos from [OpenUsage](https://github.com/robinebers/openusage) by Robin Ebers, MIT licence (`Resources/LOGOS-LICENSE.txt`).
+- Claude is a trademark of Anthropic. Codex, ChatGPT and OpenAI are trademarks of OpenAI. Antigravity and Gemini are trademarks of Google. Relaybar is not affiliated with any of them.
 - Screenshots use sample accounts.
 
 ## Licence

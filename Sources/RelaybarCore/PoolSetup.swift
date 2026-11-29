@@ -240,6 +240,13 @@ public struct PoolSetup: Sendable {
         return true
     }
 
+    public func ensureAgyPlus() throws {
+        guard let state = PoolState.load(env.paths), state.steps.contains(.terminalCommands),
+            !FileManager.default.fileExists(atPath: env.paths.agyPlus.path)
+        else { return }
+        try PoolFile.writeOwned(PoolConfig.agyPlus(), to: env.paths.agyPlus, executable: true)
+    }
+
     public func stop(sudoPassword: String? = nil, progress: @Sendable (PoolStep) -> Void = { _ in }) -> PoolTeardownReport {
         PoolTeardown.run(env, sudoPassword: sudoPassword, progress: progress)
     }
@@ -306,11 +313,12 @@ public struct PoolSetup: Sendable {
 
     private func finishLocal(secrets: PoolSecrets, state: inout PoolState, progress: @Sendable (String) -> Void) async throws {
         let paths = env.paths
-        progress("Setting up claude+ and codex+")
+        progress("Setting up claude+, codex+ and agy+")
         state.record(.terminalCommands)
         try state.save(paths)
         try PoolFile.writeOwned(PoolConfig.claudePlus(), to: paths.claudePlus, executable: true)
         try PoolFile.writeOwned(PoolConfig.codexPlus(), to: paths.codexPlus, executable: true)
+        try PoolFile.writeOwned(PoolConfig.agyPlus(), to: paths.agyPlus, executable: true)
         guard env.t3Installed else { return }
         progress("Adding Claude+ and Codex+ to T3 Code")
         let t3 = env.t3
@@ -370,6 +378,6 @@ public enum PoolJoin {
 
     static let clientFolders = [".config/relaybar"]
     static let legacyClientFolders = [".claude-hub", ".codex-hub"]
-    static let clientCommands = ["claude+", "codex+"]
+    static let clientCommands = ["claude+", "codex+", "agy+"]
     static let legacyClientCommands = ["claude-all", "codex-all"]
 }

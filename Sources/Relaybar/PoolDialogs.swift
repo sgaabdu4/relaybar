@@ -77,7 +77,7 @@ enum PoolDialogs {
         let note = client.map(PoolJoin.removalNote) ?? ""
         guard let client, !note.isEmpty else {
             return
-                "Relaybar removes claude+, codex+ and the T3 Code entries from \(host), and its key from the home computer. Your accounts stay in the helper."
+                "Relaybar removes claude+, codex+, agy+ and the T3 Code entries from \(host), and its key from the home computer. Your accounts stay in the helper."
         }
         let unlink =
             client.t3Installed
@@ -103,7 +103,7 @@ enum PoolDialogs {
         alert.icon = NSApp.applicationIconImage
         alert.messageText = "Relaybar cannot reach \(host)"
         alert.informativeText =
-            "You can still move. When \(host) is back, Relaybar removes the old helper and its logins from it. If \(host) is lost, sign out of all sessions on claude.ai and chatgpt.com."
+            "You can still move. When \(host) is back, Relaybar removes the old helper and its logins from it. If \(host) is lost, sign out of all sessions on claude.ai, chatgpt.com and myaccount.google.com."
         let anyway = alert.addButton(withTitle: "Move Anyway")
         alert.addButton(withTitle: "Try Again")
         let cancel = alert.addButton(withTitle: "Cancel")
@@ -300,7 +300,7 @@ enum PoolDialogs {
                 paragraphs.append("T3 Code there now shows Claude+ and Codex+.")
             }
         }
-        if !result.replaced { paragraphs.append("In a terminal there, run claude+ or codex+.") }
+        if !result.replaced { paragraphs.append("In a terminal there, run claude+, codex+ or agy+.") }
         if result.notes.contains(.tailscaleUnreachable) {
             paragraphs.append(
                 "T3 Code there listens on your home network, not on Tailscale, because this Mac could not reach \(host) through Tailscale. Use the same Tailscale account on both computers, then add it again."
@@ -431,7 +431,8 @@ final class CombineDialog: NSObject {
         title.font = .systemFont(ofSize: 11, weight: .bold)
         title.textColor = .systemRed
         let body = PoolDialogs.label(
-            "Use your plans only for your own work. Use Claude plans only in Claude Code.", size: 11, color: .labelColor, width: 280)
+            "Use your plans only for your own work. Use Claude plans only in Claude Code. Google can disable Antigravity or account services for proxy use.",
+            size: 11, color: .labelColor, width: 280)
         let inner = NSStackView(views: [title, body])
         inner.orientation = .vertical
         inner.alignment = .leading

@@ -6,16 +6,18 @@ public struct Command: Equatable, Sendable {
     public var stdin: Data?
     public var environment: [String: String]
     public var limit: TimeInterval?
+    public var directory: URL?
 
     public init(
         _ executable: String, _ arguments: [String] = [], stdin: Data? = nil, environment: [String: String] = [:],
-        limit: TimeInterval? = nil
+        limit: TimeInterval? = nil, directory: URL? = nil
     ) {
         self.executable = executable
         self.arguments = arguments
         self.stdin = stdin
         self.environment = environment
         self.limit = limit
+        self.directory = directory
     }
 }
 
@@ -42,6 +44,7 @@ public enum PoolProcess {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: command.executable)
         process.arguments = command.arguments
+        if let directory = command.directory { process.currentDirectoryURL = directory }
         if !command.environment.isEmpty {
             process.environment = ProcessInfo.processInfo.environment.merging(command.environment) { _, new in new }
         }

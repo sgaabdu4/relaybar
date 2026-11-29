@@ -20,11 +20,18 @@ struct LauncherTests {
             export CODEX_HOME='/h/.codex-client'
             exec '/h/Library/Application Support/Client-Codex-Runtime/Codex Client.app/Contents/MacOS/ChatGPT' --user-data-dir='/h/Library/Application Support/Codex-Client'
             """)
+        try apps.write(
+            "Antigravity Work.app/Contents/MacOS/launch",
+            """
+            #!/bin/bash
+            export GEMINI_HOME='/h/.antigravity-work'
+            exec '/h/Library/Application Support/Work-Antigravity-Runtime/Antigravity Work.app/Contents/MacOS/Antigravity' --user-data-dir='/h/Library/Application Support/Antigravity-Work'
+            """)
         try apps.folder("Notes.app/Contents/MacOS")
 
         let claude = try #require(Launcher.find(configDir: "/h/.claude-work", in: apps.root))
         #expect(claude.app == apps.root.appendingPathComponent("Claude Work.app").path)
-        #expect(!claude.isCodex)
+        #expect(claude.kind == .claude)
         #expect(
             claude.targets == [
                 apps.root.appendingPathComponent("Claude Work.app").path,
@@ -33,8 +40,12 @@ struct LauncherTests {
             ])
 
         let codex = try #require(Launcher.find(configDir: "/h/.codex-client", in: apps.root))
-        #expect(codex.isCodex)
+        #expect(codex.kind == .codex)
         #expect(codex.dataDir == "/h/Library/Application Support/Codex-Client")
+
+        let antigravity = try #require(Launcher.find(configDir: "/h/.antigravity-work", in: apps.root))
+        #expect(antigravity.kind == .antigravity)
+        #expect(antigravity.dataDir == "/h/Library/Application Support/Antigravity-Work")
     }
 
     @Test func ignoresOtherAccountsAndPrefixes() throws {

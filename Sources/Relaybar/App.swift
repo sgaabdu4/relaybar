@@ -19,13 +19,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let idleInterval: TimeInterval = 300
     let claudeLogo = App.logo("claude")
     let codexLogo = App.logo("codex")
+    let antigravityLogo = App.logo("antigravity")
 
     private static func logo(_ name: String) -> NSImage {
         Bundle.main.url(forResource: name, withExtension: "svg").flatMap(NSImage.init(contentsOf:)) ?? NSImage()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        DesktopApp.logos = [DesktopApp.Kind.claude.tool: claudeLogo, DesktopApp.Kind.codex.tool: codexLogo]
+        DesktopApp.logos = [
+            DesktopApp.Kind.claude.tool: claudeLogo, DesktopApp.Kind.codex.tool: codexLogo,
+            DesktopApp.Kind.antigravity.tool: antigravityLogo,
+        ]
         item.autosaveName = "relaybar"
         let menu = NSMenu()
         menu.delegate = self
@@ -63,10 +67,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let touched = paths.filter { $0.hasPrefix(account.id + "/") }
             guard !touched.isEmpty else { continue }
             guard !account.pooled else { continue }
-            if !account.isClaude, let folder = touched.last, let result = Fetch.newestCodexLog(in: URL(fileURLWithPath: folder)) {
+            if account.kind == .codex, let folder = touched.last, let result = Fetch.newestCodexLog(in: URL(fileURLWithPath: folder)) {
                 account.apply(result)
                 redraw()
-            } else if account.isClaude {
+            } else if account.kind != .codex {
                 refreshSoon(account)
             }
         }
@@ -91,7 +95,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task {
             await account.refresh()
             redraw()
-            if !account.pooled, account.session == nil, account.weekly == nil {
+            if !account.pooled, !account.stale, account.session == nil, account.weekly == nil, account.extras.isEmpty {
                 try? await Task.sleep(for: .seconds(15))
                 if accounts.contains(where: { $0 === account }) { refresh(account) }
             }
@@ -100,7 +104,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func redraw() {
         let parts = accounts.map { account in
-            let lines = [account.session, account.weekly].compactMap { $0.map { ("\($0.left)", account.tint.color(for: $0)) } }
+            let lines = Window.barWindows(session: account.session, weekly: account.weekly, weeklyOnly: account.weeklyOnly).map {
+                ("\($0.left)", account.tint.color(for: $0))
+            }
             return Render.image(
                 logo: logo(for: account), color: account.tint.color, tag: account.tag,
                 lines: lines.isEmpty ? [("…", NSColor.secondaryLabelColor)] : lines)
@@ -134,6 +140,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add.submenu = NSMenu()
         add.submenu?.addItem(action("Claude…", #selector(addClaude), nil))
         add.submenu?.addItem(action("Codex…", #selector(addCodex), nil))
+        add.submenu?.addItem(action("Antigravity…", #selector(addAntigravity), nil))
         menu.addItem(add)
         let login = action("Open at login", #selector(toggleLogin), nil)
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -153,13 +160,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.image = swatch(Render.tint(logo(for: account), account.tint.color))
             let options = NSMenu()
             options.addItem(action("Rename…", #selector(rename(_:)), account))
-            if account.id != home(".claude"), account.id != home(".codex"), !DesktopApp.exists(configDir: account.id) {
+            if !isMainAccount(account), !DesktopApp.exists(configDir: account.id) {
                 options.addItem(action("Make desktop app…", #selector(makeDesktopApp(_:)), account))
             }
-            if account.id != home(".claude"), account.id != home(".codex"), T3Code.isInstalled, !T3Code.contains(homePath: account.id) {
+            if !isMainAccount(account), account.kind != .antigravity, T3Code.isInstalled, !T3Code.contains(homePath: account.id) {
                 options.addItem(action("Add to T3 Code…", #selector(addToT3(_:)), account))
             }
             options.addItem(action("Remove…", #selector(remove(_:)), account))
+            options.addItem(.separator())
+            let weekly = action("Show weekly only", #selector(toggleWeeklyOnly(_:)), account)
+            weekly.state = account.weeklyOnly ? .on : .off
+            options.addItem(weekly)
             options.addItem(.separator())
             for (index, tint) in Tint.allCases.enumerated() {
                 let choice = action(tint.title, #selector(setTint(_:)), account)
@@ -195,11 +206,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         reload()
     }
 
+    private func isMainAccount(_ account: Account) -> Bool {
+        [home(".claude"), home(".codex"), home(".gemini")].contains(account.id)
+    }
+
     @objc private func remove(_ sender: NSMenuItem) {
         guard let account = sender.representedObject as? Account else { return }
-        let tool = account.isClaude ? "Claude" : "Codex"
+        let tool = account.kind.displayName
         let name = account.tag.isEmpty ? account.label : "\(account.tag) (\(account.label))"
-        let isMain = account.id == home(".claude") || account.id == home(".codex")
+        let isMain = isMainAccount(account)
 
         let first = NSAlert()
         first.messageText = "Remove \(name)?"
@@ -273,8 +288,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try? keychain.run()
             keychain.waitUntilExit()
         }
-        if (try? T3Code.remove(homePath: account.id)) == nil { failed.append("T3 Code entry") }
-        for key in ["tag:", "color:", "usage:"] { UserDefaults.standard.removeObject(forKey: key + account.id) }
+        if account.kind != .antigravity, (try? T3Code.remove(homePath: account.id)) == nil { failed.append("T3 Code entry") }
+        for key in ["tag:", "color:", "usage:", "extras:", "weeklyOnly:"] { UserDefaults.standard.removeObject(forKey: key + account.id) }
         reload()
         if !failed.isEmpty { show("Some items could not be removed", failed.joined(separator: "\n")) }
     }
@@ -288,13 +303,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func appToOpen(for account: Account) -> String? {
-        let main = [home(".claude"): DesktopApp.Kind.claude.source, home(".codex"): DesktopApp.Kind.codex.source]
+        let main = [
+            home(".claude"): DesktopApp.Kind.claude.source, home(".codex"): DesktopApp.Kind.codex.source,
+            home(".gemini"): DesktopApp.Kind.antigravity.source,
+        ]
         let path = DesktopApp.launcher(configDir: account.id) ?? main[account.id]
         return path.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
     }
 
     func logo(for account: Account) -> NSImage {
-        account.isClaude ? claudeLogo : codexLogo
+        switch account.kind {
+        case .claude: claudeLogo
+        case .codex: codexLogo
+        case .antigravity: antigravityLogo
+        }
     }
 
     private func swatch(_ image: NSImage) -> NSImage {
@@ -316,6 +338,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.target = selector == #selector(NSApplication.terminate(_:)) ? NSApp : self
         item.representedObject = account
         return item
+    }
+
+    @objc private func toggleWeeklyOnly(_ sender: NSMenuItem) {
+        guard let account = sender.representedObject as? Account else { return }
+        account.weeklyOnly.toggle()
+        redraw()
     }
 
     @objc private func setTint(_ sender: NSMenuItem) {
@@ -343,17 +371,23 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addAccount(.codex)
     }
 
+    @objc private func addAntigravity() {
+        addAccount(.antigravity)
+    }
+
     func chooseAndAddAccount() {
         let alert = NSAlert()
         alert.messageText = "Add an account"
         alert.informativeText = "Which tool is the account for?"
         alert.addButton(withTitle: "Claude")
         alert.addButton(withTitle: "Codex")
+        alert.addButton(withTitle: "Antigravity")
         alert.addButton(withTitle: "Cancel")
         NSApp.activate()
         switch alert.runModal() {
         case .alertFirstButtonReturn: addAccount(.claude)
         case .alertSecondButtonReturn: addAccount(.codex)
+        case .alertThirdButtonReturn: addAccount(.antigravity)
         default: break
         }
     }
@@ -377,7 +411,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let tint = Tint.allCases[max(0, colors.indexOfSelectedItem)]
         UserDefaults.standard.set(tint.rawValue, forKey: "color:" + dir)
         let title = name.stringValue.trimmingCharacters(in: .whitespaces)
-        if desktop.state == .on {
+        if desktop.state == .on, !DesktopApp.exists(configDir: dir) {
             let shortName = UserDefaults.standard.string(forKey: "tag:" + dir) ?? ""
             do {
                 _ = try DesktopApp.make(kind, name: title, configDir: dir, tag: shortName, color: iconColor(tint))
@@ -385,12 +419,25 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 show("The account was added, but the desktop app was not made", error.localizedDescription)
             }
         }
-        do {
-            try T3Code.add(claude: kind.tool == "Claude", name: title, color: iconColor(tint), homePath: dir)
-        } catch {
-            show("The account was added, but not to T3 Code", error.localizedDescription)
+        if kind.tool != DesktopApp.Kind.antigravity.tool, !T3Code.contains(homePath: dir) {
+            do {
+                try T3Code.add(claude: kind.tool == "Claude", name: title, color: iconColor(tint), homePath: dir)
+            } catch {
+                show("The account was added, but not to T3 Code", error.localizedDescription)
+            }
         }
-        signIn("export \(kind.variable)=\(quote(dir))\nexec " + (kind.tool == "Claude" ? "claude auth login --claudeai" : "codex login"))
+        let loginCommand: String
+        switch kind.tool {
+        case "Claude":
+            loginCommand = "export \(kind.variable)=\(quote(dir))\nexec claude auth login --claudeai"
+        case "Codex":
+            loginCommand = "export \(kind.variable)=\(quote(dir))\nexec codex login"
+        default:
+            let binary = AntigravityAPI.findAgy().map(quote) ?? "agy"
+            loginCommand =
+                "export \(kind.variable)=\(quote(dir)) SSH_CONNECTION='127.0.0.1 0 127.0.0.1 0' AGY_CLI_DISABLE_AUTO_UPDATE=true\nexec \(binary) acp --login"
+        }
+        signIn(loginCommand)
         waitForLogin()
     }
 
@@ -434,7 +481,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let suffix = URL(fileURLWithPath: account.id).lastPathComponent.split(separator: "-").dropFirst()
         let field = NSTextField(string: suffix.map(\.capitalized).joined(separator: " "))
         field.frame = NSRect(x: 0, y: 0, width: 220, height: 24)
-        let kind: DesktopApp.Kind = account.isClaude ? .claude : .codex
+        let kind = DesktopApp.Kind.forKind(account.kind)
         guard ask("Make a \(kind.tool) desktop app", "The app will be called \(kind.tool) followed by this name.", field) else { return }
         let title = field.stringValue.trimmingCharacters(in: .whitespaces)
         guard !title.isEmpty else { return show("Please enter a name", "The name is used for the app.") }
@@ -564,7 +611,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func create(_ dir: String) -> Bool {
-        guard !FileManager.default.fileExists(atPath: dir) else {
+        let manager = FileManager.default
+        if manager.fileExists(atPath: dir) {
+            let url = URL(fileURLWithPath: dir)
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+            let empty = (try? manager.contentsOfDirectory(atPath: dir))?.isEmpty == true
+            let pending =
+                isDir && !PoolFile.isLink(url) && empty && !DesktopApp.exists(configDir: dir)
+                && !AccountScanner.scan(home: manager.homeDirectoryForCurrentUser).contains { $0.id == dir }
+            if pending { return true }
             show("That account already exists", dir)
             return false
         }

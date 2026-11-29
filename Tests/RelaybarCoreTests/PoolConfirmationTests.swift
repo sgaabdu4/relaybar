@@ -40,8 +40,10 @@ import Testing
     }
 
     @Test func accountsAreNamedByKindAndTag() {
-        let names = PoolConfirmation.names(for: [(.claude, "WK"), (.codex, "PC"), (.claude, ""), (.claude, ""), (.codex, "")])
-        #expect(names == ["Claude WK", "Codex PC", "Claude 1", "Claude 2", "Codex"])
+        let names = PoolConfirmation.names(for: [
+            (.claude, "WK"), (.codex, "PC"), (.antigravity, "AG"), (.claude, ""), (.claude, ""), (.codex, ""),
+        ])
+        #expect(names == ["Claude WK", "Codex PC", "Antigravity AG", "Claude 1", "Claude 2", "Codex"])
     }
 
     @Test func combiningWithoutT3CodeKeepsOnlyUndo() {

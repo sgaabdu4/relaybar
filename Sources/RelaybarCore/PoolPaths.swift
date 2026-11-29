@@ -47,6 +47,7 @@ public struct PoolPaths: Sendable {
     public var agents: URL { home.appendingPathComponent("Library/LaunchAgents") }
     public var claudePlus: URL { home.appendingPathComponent(".local/bin/claude+") }
     public var codexPlus: URL { home.appendingPathComponent(".local/bin/codex+") }
+    public var agyPlus: URL { home.appendingPathComponent(".local/bin/agy+") }
     var claudeAll: URL { home.appendingPathComponent(".local/bin/claude-all") }
     var codexAll: URL { home.appendingPathComponent(".local/bin/codex-all") }
 

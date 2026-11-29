@@ -71,7 +71,12 @@ public enum PoolAccounts {
 
     public static func toggle(_ row: PoolAccountRow) -> PoolAccountAction {
         switch row.state {
-        case .notInHelper, .signedOut: return .signIn(row.account.kind)
+        case .notInHelper, .signedOut:
+            guard row.account.email != nil else {
+                return .blocked(
+                    "Relaybar could not read an email address for \(row.account.name). Sign in locally again so Relaybar can match it.")
+            }
+            return .signIn(row.account.kind)
         case .paused: return .resume(row.credential?.name ?? "")
         case .active:
             guard row.canPause, let name = row.credential?.name else {
@@ -86,7 +91,7 @@ public enum PoolAccounts {
     }
 
     public static func lastAccountMessage(_ kind: PoolKind) -> String {
-        "This is the last \(kind.rawValue.capitalized) account in use. Keep at least one account on."
+        "This is the last \(kind.displayName) account in use. Keep at least one account on."
     }
 
     public static func canPause(_ name: String, in credentials: [PoolCredential]) -> Bool {

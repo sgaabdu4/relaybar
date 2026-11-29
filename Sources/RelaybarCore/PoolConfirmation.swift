@@ -20,7 +20,7 @@ public struct PoolConfirmation: Equatable, Sendable {
             switch (t3, claudePlusIsDefault) {
             case (true, true): "New chats in T3 Code now use Claude+."
             case (true, false): "Pick Claude+ in the T3 Code model menu."
-            case (false, _): "Use claude+ and codex+ in a terminal."
+            case (false, _): "Use claude+, codex+ and agy+ in a terminal."
             }
         let offer = tailscale && host != nil
         return make(
@@ -31,7 +31,7 @@ public struct PoolConfirmation: Equatable, Sendable {
 
     public static func names(for accounts: [(kind: PoolKind, tag: String)]) -> [String] {
         let bases = accounts.map { account in
-            let kind = account.kind == .claude ? "Claude" : "Codex"
+            let kind = account.kind.displayName
             return account.tag.isEmpty ? kind : kind + " " + account.tag
         }
         var seen: [String: Int] = [:]

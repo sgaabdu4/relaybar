@@ -149,6 +149,14 @@ final class SignInSession {
         let kind = pool.kind(of: account)
         let inputs = pool.inputs()
         let row = inputs.first { $0.id == account.id }
+        if row?.email == nil {
+            waiting = nil
+            pool.signing = false
+            panel.set(
+                index,
+                .problem("Relaybar could not read an email address for \(row?.name ?? account.menuName). Sign in locally again first."))
+            return
+        }
         task = Task { [weak self] in
             let outcome = await tool.signIn(kind: kind)
             guard !Task.isCancelled, let self, let row else { return }

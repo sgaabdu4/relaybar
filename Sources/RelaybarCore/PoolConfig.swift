@@ -112,6 +112,14 @@ public enum PoolConfig {
         return "#!/bin/sh\n# \(PoolFile.marker).\nexec \(program) \(overrides) \"$@\"\n"
     }
 
+    public static func agyPlus(keyCommand: String? = nil, binary: String? = nil) -> String {
+        let read = keyCommand ?? "/usr/bin/security find-generic-password -s \"\(Pool.accessService)\" -w"
+        let program = binary.map { "\"\($0)\"" } ?? "agy"
+        return "#!/bin/sh\n# \(PoolFile.marker).\n"
+            + "key=$(\(read)) || { echo \"Relaybar could not read its access key.\" >&2; exit 1; }\n"
+            + "GOOGLE_GEMINI_BASE_URL=\"http://127.0.0.1:\(Pool.port)\" GEMINI_API_KEY=\"$key\" exec \(program) --settings '{\"modelProvider\":\"gemini\"}' \"$@\"\n"
+    }
+
     static func escape(_ value: String) -> String {
         value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
     }

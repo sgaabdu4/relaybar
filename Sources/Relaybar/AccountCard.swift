@@ -23,7 +23,8 @@ final class AccountCard: NSView {
         self.opens = opens
         self.open = open
         self.status = status
-        let rows = CGFloat(max(1, [account.session, account.weekly].compactMap { $0 }.count + (account.stale ? 1 : 0)))
+        let count = [account.session, account.weekly].compactMap { $0 }.count + account.extras.count
+        let rows = CGFloat(max(1, count + (account.stale ? 1 : 0)))
         super.init(frame: NSRect(x: 0, y: 0, width: Self.width, height: 32 + rows * Self.rowHeight))
         toolTip = opens.map { "Open " + URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent }
     }
@@ -51,18 +52,26 @@ final class AccountCard: NSView {
         drawStatus()
 
         var y: CGFloat = 28
-        for (label, window) in [("5h", account.session), ("7d", account.weekly)] {
-            guard let window else { continue }
+        let hasExtras = !account.extras.isEmpty
+        let labelWidth: CGFloat = hasExtras ? 48 : 24
+        let primary: [(String, Window?)] = [
+            (hasExtras ? "Gem 5h" : "5h", account.session),
+            (hasExtras ? "Gem 7d" : "7d", account.weekly),
+        ]
+        let rows: [(String, Window)] =
+            primary.compactMap { label, window in window.map { (label, $0) } }
+            + account.extras.map { ($0.label, $0.window) }
+        for (label, window) in rows {
             Self.drawRow(
-                label, window, y: y, width: bounds.width, value: account.tint.color,
+                label, window, y: y, width: bounds.width, labelWidth: labelWidth, value: account.tint.color,
                 bar: account.tint == .plain ? NSColor.secondaryLabelColor : account.tint.color)
             y += Self.rowHeight
         }
         if account.stale {
             Self.draw("Login expired", font: Self.smallFont, color: .systemOrange, at: NSPoint(x: inset, y: y), maxWidth: 200)
-        } else if account.session == nil && account.weekly == nil {
+        } else if rows.isEmpty {
             Self.draw(
-                "Waiting for \(account.isClaude ? "Claude" : "Codex")", font: Self.smallFont, color: .tertiaryLabelColor,
+                "Waiting for \(account.kind.displayName)", font: Self.smallFont, color: .tertiaryLabelColor,
                 at: NSPoint(x: inset, y: y), maxWidth: 200)
         }
     }
@@ -85,14 +94,16 @@ final class AccountCard: NSView {
         NSBezierPath(ovalIn: NSRect(x: right - width - 11, y: 11, width: 6, height: 6)).fill()
     }
 
-    static func drawRow(_ label: String, _ window: Window, y: CGFloat, width: CGFloat, value color: NSColor, bar: NSColor) {
+    static func drawRow(
+        _ label: String, _ window: Window, y: CGFloat, width: CGFloat, labelWidth: CGFloat = 24, value color: NSColor, bar: NSColor
+    ) {
         let inset = Self.inset
         let right = width - inset
         let low = window.left <= 10
-        Self.draw(label, font: Self.smallFont, color: .secondaryLabelColor, at: NSPoint(x: inset, y: y), maxWidth: 24)
+        Self.draw(label, font: Self.smallFont, color: .secondaryLabelColor, at: NSPoint(x: inset, y: y), maxWidth: labelWidth)
 
         let reset = Self.resets(window)
-        let resetAttributes: [NSAttributedString.Key: Any] = [.font: Self.smallFont, .foregroundColor: NSColor.tertiaryLabelColor]
+        let resetAttributes: [NSAttributedString.Key: Any] = [.font: Self.smallFont, .foregroundColor: NSColor.secondaryLabelColor]
         let resetWidth = (reset as NSString).size(withAttributes: resetAttributes).width
         (reset as NSString).draw(at: NSPoint(x: right - resetWidth, y: y), withAttributes: resetAttributes)
 
@@ -102,7 +113,7 @@ final class AccountCard: NSView {
         let valueWidth = (value as NSString).size(withAttributes: valueAttributes).width
         (value as NSString).draw(at: NSPoint(x: valueRight - valueWidth, y: y - 1), withAttributes: valueAttributes)
 
-        let track = NSRect(x: inset + 24, y: y + 6, width: valueRight - 40 - inset - 24, height: 4)
+        let track = NSRect(x: inset + labelWidth, y: y + 6, width: valueRight - 40 - inset - labelWidth, height: 4)
         NSColor.quaternaryLabelColor.setFill()
         NSBezierPath(roundedRect: track, xRadius: 2, yRadius: 2).fill()
         guard window.left > 0 else { return }

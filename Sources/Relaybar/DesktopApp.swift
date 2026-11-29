@@ -11,6 +11,15 @@ enum DesktopApp {
 
         static let claude = Kind(tool: "Claude", source: "/Applications/Claude.app", variable: "CLAUDE_CONFIG_DIR")
         static let codex = Kind(tool: "Codex", source: "/Applications/ChatGPT.app", variable: "CODEX_HOME")
+        static let antigravity = Kind(tool: "Antigravity", source: "/Applications/Antigravity.app", variable: "GEMINI_HOME")
+
+        static func forKind(_ kind: PoolKind) -> Kind {
+            switch kind {
+            case .claude: .claude
+            case .codex: .codex
+            case .antigravity: .antigravity
+            }
+        }
     }
 
     static func make(_ kind: Kind, name: String, configDir: String, tag: String, color: NSColor) throws -> String {
@@ -59,7 +68,7 @@ enum DesktopApp {
 
     static func updateIcon(configDir: String, tag: String, color: NSColor) {
         guard let found = find(configDir: configDir), let runtime = found.runtime else { return }
-        let tool = found.isCodex ? Kind.codex.tool : Kind.claude.tool
+        let tool = Kind.forKind(found.kind).tool
         try? applyIcon(tool: tool, launcher: found.app, runtime: runtime, tag: tag, color: color)
     }
 

@@ -85,7 +85,7 @@ struct PoolUsageTests {
         #expect(members.map(\.credential.email) == ["a@example.com", "p@example.com", "b@example.com"])
         #expect(
             members.map(\.state).map { state -> Int? in
-                if case .active(let session, _) = state { return session?.left }
+                if case .active(let session, _, _) = state { return session?.left }
                 return nil
             } == [90, nil, 30])
         #expect(http.requests.count == 2)

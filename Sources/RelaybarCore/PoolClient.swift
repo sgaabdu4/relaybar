@@ -186,8 +186,9 @@ extension PoolJoin {
         let marker = PoolFile.marker
         let probe = try remote.execute(
             "for d in \(clientFolders.joined(separator: " ")); do [ -e \"$HOME/$d\" ] || echo new:$d; done; "
+                + "if [ -L \"$HOME/.local\" ]; then echo cmdlink:.local; elif [ -L \"$HOME/.local/bin\" ]; then echo cmdlink:.local/bin; fi; "
                 + "for f in \(clientCommands.joined(separator: " ")); do p=\"$HOME/.local/bin/$f\"; "
-                + "if [ -e \"$p\" ] && ! grep -q '\(marker)' \"$p\" 2>/dev/null; then echo foreign:$f; fi; done; "
+                + "if [ -L \"$p\" ]; then echo cmdlink:$f; elif [ -e \"$p\" ] && ! grep -q '\(marker)' \"$p\" 2>/dev/null; then echo foreign:$f; fi; done; "
                 + "[ \"$(loginctl show-user \"$(id -un)\" -p Linger --value 2>/dev/null)\" = yes ] || echo linger:off; "
                 + "test -e \"\(PoolRemote.joinFile)\" && echo hub:yes; test -e \"\(clientConfig)/hub_key\" && echo key:yes; "
                 + "for t in curl ssh ssh-keygen systemctl; do command -v \"$t\" >/dev/null 2>&1 || echo missing:$t; done; echo \"ssh:$(command -v ssh)\"; "
@@ -197,9 +198,6 @@ extension PoolJoin {
                 + "if [ -f \"\(t3Settings)\" ]; then echo t3:yes; [ -d \"$HOME/.t3/userdata/secrets\" ] || echo t3secrets:new; fi; "
                 + probeTools + "true")
         let lines = probe.split(whereSeparator: \.isNewline).map(String.init)
-        if let foreign = lines.first(where: { $0.hasPrefix("foreign:") }) {
-            throw PoolFileError.notRelaybars("\(host):.local/bin/\(foreign.dropFirst(8))")
-        }
         if lines.contains("hub:yes") { throw PoolClientError.isTheHub(host) }
         if let missing = lines.first(where: { $0.hasPrefix("missing:") }) {
             throw PoolClientError.missingTool(host: host, tool: String(missing.dropFirst(8)))
@@ -214,6 +212,15 @@ extension PoolJoin {
         let installT3 = options.t3Channel != nil && found.t3Path == nil && !found.t3Running
         let pairable = options.t3Channel != nil && (installT3 || (found.t3Running && found.t3Path != nil))
         let replace = try await decideReplace(remote, lines: lines, hooks: hooks, progress: progress)
+        if !replace {
+            if let link = lines.first(where: { $0.hasPrefix("cmdlink:") }) {
+                let target = String(link.dropFirst(8))
+                throw PoolFileError.link("\(host):\(target.hasPrefix(".local") ? target : ".local/bin/" + target)")
+            }
+            if let foreign = lines.first(where: { $0.hasPrefix("foreign:") }) {
+                throw PoolFileError.notRelaybars("\(host):.local/bin/\(foreign.dropFirst(8))")
+            }
+        }
         var stages: [PoolAddStage] = [.letIn]
         if !found.missing.isEmpty { stages.append(.tools) }
         if options.tailscale { stages.append(.tailscale) }
@@ -299,21 +306,30 @@ extension PoolJoin {
             report(.route, .done)
 
             report(.commands, .working)
-            progress(replace ? "Saving the key on \(host)" : "Setting up claude+ and codex+ on \(host)")
+            progress(replace ? "Saving the key on \(host)" : "Setting up claude+, codex+ and agy+ on \(host)")
             let keyFile = "\(clientConfig)/access-key"
             try remote.execute("umask 077; cat > \"\(keyFile)\"", stdin: Data(accessKey.utf8))
             if !replace {
-                try remote.execute("mkdir -p \"$HOME/.local/bin\"")
+                let checked = try remote.execute(
+                    "if [ -L \"$HOME/.local\" ] || [ -L \"$HOME/.local/bin\" ]; then echo link; else mkdir -p \"$HOME/.local/bin\"; fi")
+                if checked.split(whereSeparator: \.isNewline).contains("link") {
+                    throw PoolFileError.link("\(host):.local/bin")
+                }
                 let launchers = [
                     ("claude+", PoolConfig.claudePlus(keyCommand: "cat \"\(keyFile)\"", binary: binary("claude"))),
                     (
                         "codex+",
                         PoolConfig.codexPlus(keyCommand: ["/bin/cat", home + "/.config/relaybar/access-key"], binary: binary("codex"))
                     ),
+                    ("agy+", PoolConfig.agyPlus(keyCommand: "cat \"\(keyFile)\"")),
                 ]
                 for (name, text) in launchers {
-                    try remote.execute(
-                        "cat > \"$HOME/.local/bin/\(name)\"; chmod 755 \"$HOME/.local/bin/\(name)\"", stdin: Data(text.utf8))
+                    let written = try remote.execute(
+                        "p=\"$HOME/.local/bin/\(name)\"; if [ -L \"$HOME/.local\" ] || [ -L \"$HOME/.local/bin\" ] || [ -L \"$p\" ]; then echo link; else cat > \"$p\" && chmod 755 \"$p\"; fi",
+                        stdin: Data(text.utf8))
+                    if written.split(whereSeparator: \.isNewline).contains("link") {
+                        throw PoolFileError.link("\(host):.local/bin/\(name)")
+                    }
                 }
             }
             let unit = try PoolTunnel.linuxUnit(

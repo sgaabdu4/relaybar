@@ -53,7 +53,10 @@ final class PoolController: NSObject {
             return
         }
         let setup = PoolSetup(env: environment())
-        Task.detached { _ = try? setup.refreshUpdateScript() }
+        Task.detached {
+            _ = try? setup.refreshUpdateScript()
+            try? setup.ensureAgyPlus()
+        }
         Task {
             await settlePending(force: true)
             if !busy, state?.needsTailscale == true, tailscaleOnThisMac {
@@ -83,11 +86,13 @@ final class PoolController: NSObject {
         refresh()
     }
 
-    func kind(of account: Account) -> PoolKind { account.isClaude ? .claude : .codex }
+    func kind(of account: Account) -> PoolKind { account.kind }
 
     func inputs() -> [PoolAccountInput] {
         app.accounts.map {
-            PoolAccountInput(id: $0.id, kind: kind(of: $0), name: $0.tag.isEmpty ? $0.label : $0.tag, email: $0.label)
+            PoolAccountInput(
+                id: $0.id, kind: kind(of: $0), name: $0.tag.isEmpty ? $0.label : $0.tag,
+                email: $0.label.contains("@") ? $0.label : nil)
         }
     }
 
@@ -205,7 +210,7 @@ final class PoolController: NSObject {
         let saved = state?.order ?? [:]
         let joined = state?.joined == true
         var inUse: [PoolKind: String] = [:]
-        for kind in [PoolKind.claude, .codex] {
+        for kind in PoolKind.allCases {
             let plan = PoolOrder.plan(
                 kind: kind, members: members, saved: saved[kind.rawValue] ?? [], mode: state?.orderMode ?? .automatic)
             let current = joined ? PoolOrder.inUse(kind: kind, members: members) : plan.inUse
@@ -311,7 +316,7 @@ final class PoolController: NSObject {
         subtitle(
             item,
             T3Code.isInstalled
-                ? "From \(offer.host). Adds them to T3 Code here." : "From \(offer.host). Adds claude+ and codex+ here.")
+                ? "From \(offer.host). Adds them to T3 Code here." : "From \(offer.host). Adds claude+, codex+ and agy+ here.")
         return [item, .separator()]
     }
 
@@ -337,10 +342,10 @@ final class PoolController: NSObject {
                 menu.addItem(.separator())
             }
             let rows = PoolAccounts.rows(accounts: inputs(), members: members)
-            for kind in [PoolKind.claude, .codex] {
+            for kind in PoolKind.allCases {
                 let mine = rows.filter { $0.account.kind == kind }
                 guard !mine.isEmpty else { continue }
-                menu.addItem(.sectionHeader(title: kind == .claude ? "Claude" : "Codex"))
+                menu.addItem(.sectionHeader(title: kind.displayName))
                 for row in mine { menu.addItem(accountItem(row, of: mine.count)) }
             }
             menu.addItem(.separator())
@@ -405,7 +410,7 @@ final class PoolController: NSObject {
         if let match = app.accounts.first(where: { $0.id == account.id }) {
             item.image = swatch(Render.tint(app.logo(for: match), match.tint == .plain ? NSColor.labelColor : match.tint.color))
         }
-        let tool = account.kind == .claude ? "Claude" : "Codex"
+        let tool = account.kind.displayName
         switch row.state {
         case .active:
             item.state = .on
@@ -452,7 +457,7 @@ final class PoolController: NSObject {
 
     func orderLists(live: Bool = false) -> [PoolOrderList] {
         let saved = state?.order ?? [:]
-        return [PoolKind.claude, .codex].compactMap { kind in
+        return PoolKind.allCases.compactMap { kind in
             let plan = PoolOrder.plan(kind: kind, members: members, saved: saved[kind.rawValue] ?? [], mode: live ? .automatic : .manual)
             let order = live ? plan.effective.map { $0.credential.email.lowercased() } : plan.savedOrder
             let entries = order.compactMap { email -> PoolOrderEntry? in
@@ -460,7 +465,7 @@ final class PoolController: NSObject {
                 else { return nil }
                 var session = "–"
                 var weekly = "–"
-                if case .active(let first, let second) = member.state {
+                if case .active(let first, let second, _) = member.state {
                     session = first.map { "\($0.left)%" } ?? "–"
                     weekly = second.map { "\($0.left)%" } ?? "–"
                 }
