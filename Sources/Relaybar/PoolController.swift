@@ -121,7 +121,7 @@ final class PoolController: NSObject {
         }
         do {
             var credentials = try await management.credentials()
-            if state?.pausing.isEmpty == false, (try? await setup.pauseAgain()) != nil {
+            if session?.active != true, state?.pausing.isEmpty == false, (try? await setup.pauseAgain()) != nil {
                 credentials = try await management.credentials()
             }
             let fetched = await PoolUsage.fetch(management: management, credentials: credentials)

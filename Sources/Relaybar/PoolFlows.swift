@@ -229,6 +229,9 @@ extension PoolController {
                         return await fetchAfterChange()
                     }
                     try await PoolAccounts.apply(action, management: management)
+                    if case .resume = action, let email = row.account.email {
+                        try? setup.forgetPaused(kind: row.account.kind, email: email)
+                    }
                 } catch {
                     app.show("Relaybar could not change the account", error.localizedDescription)
                     return await fetchAfterChange()
