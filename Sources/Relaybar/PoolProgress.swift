@@ -81,8 +81,11 @@ final class SignInRow: NSStackView {
         copyWaiting.action = #selector(copyPressed(_:))
         start.setViews([copyReady, signIn], in: .leading)
         start.spacing = 6
+        signIn.widthAnchor.constraint(equalTo: copyReady.widthAnchor).isActive = true
         buttons.setViews([copyWaiting, openAgain, cancel], in: .leading)
         buttons.spacing = 6
+        openAgain.widthAnchor.constraint(equalTo: copyWaiting.widthAnchor).isActive = true
+        cancel.widthAnchor.constraint(equalTo: copyWaiting.widthAnchor).isActive = true
         waiting.setViews([waitLine, buttons], in: .leading)
         waiting.orientation = .vertical
         waiting.alignment = .trailing
@@ -99,7 +102,7 @@ final class SignInRow: NSStackView {
 
     required init?(coder: NSCoder) { nil }
 
-    func apply(_ state: SignInState, locked: Bool) {
+    func apply(_ state: SignInState, locked: Bool, primaryAction: Bool = false) {
         spinner.stopAnimation(nil)
         problem.isHidden = true
         waiting.isHidden = true
@@ -108,12 +111,16 @@ final class SignInRow: NSStackView {
         signIn.title = "Sign In"
         signIn.isEnabled = !locked
         copyReady.isEnabled = !locked
+        signIn.keyEquivalent = ""
+        openAgain.keyEquivalent = ""
         switch state {
         case .ready:
             start.isHidden = false
+            if primaryAction && !locked { signIn.keyEquivalent = "\r" }
         case .waiting:
             waiting.isHidden = false
             spinner.startAnimation(nil)
+            if primaryAction { openAgain.keyEquivalent = "\r" }
         case .done:
             done.isHidden = false
         case .problem(let text):
@@ -121,6 +128,7 @@ final class SignInRow: NSStackView {
             problem.isHidden = false
             signIn.title = "Try Again"
             start.isHidden = false
+            if primaryAction && !locked { signIn.keyEquivalent = "\r" }
         }
     }
 
@@ -261,6 +269,8 @@ final class PoolProgressPanel: NSObject {
     private var line: NSView?
 
     func showSetup(title: String, message: String) {
+        panel.title = "Combine accounts"
+        heading.isHidden = false
         heading.stringValue = title
         note.stringValue = message
         note.preferredMaxLayoutWidth = 400
@@ -284,6 +294,8 @@ final class PoolProgressPanel: NSObject {
             stepRows = steps.map { MoveStepRow($0) }
             for row in stepRows { stepList.addArrangedSubview(row) }
         }
+        panel.title = "Combine accounts"
+        heading.isHidden = false
         heading.stringValue = title
         width = 440
         line?.isHidden = true
@@ -300,15 +312,16 @@ final class PoolProgressPanel: NSObject {
 
     func showSignIn(_ entries: [SignInEntry], canStop: Bool = true, reSignIn: Bool = false) {
         let singleRefresh = reSignIn && entries.count == 1
-        panel.title = singleRefresh ? "Sign in again" : "Combine accounts"
-        heading.stringValue = singleRefresh ? "Sign in to \(entries[0].name) again" : "Sign in to each account"
+        panel.title = singleRefresh ? "Sign in to \(entries[0].name) again" : "Combine accounts"
+        heading.isHidden = singleRefresh
+        heading.stringValue = "Sign in to each account"
         stepList.isHidden = true
         line?.isHidden = false
         note.preferredMaxLayoutWidth = Self.inner
         width = Self.wide
         note.stringValue =
             singleRefresh
-            ? "Click Sign In to refresh this login in the browser. Cancel keeps the current login."
+            ? "Sign in from your browser, or copy the link. Closing this window keeps your current login."
             : "Click Sign In, then sign in to that account in the browser. Your normal logins stay as they are."
         spinner.stopAnimation(nil)
         spinner.isHidden = true
@@ -367,8 +380,10 @@ final class PoolProgressPanel: NSObject {
 
     private func refresh() {
         let locked = states.contains(.waiting)
-        for (row, state) in zip(rows, states) { row.apply(state, locked: locked) }
+        let primaryRow = stop.isHidden && rows.count == 1
+        for (row, state) in zip(rows, states) { row.apply(state, locked: locked, primaryAction: primaryRow) }
         done.isEnabled = stop.isHidden || states.contains(.done)
+        done.keyEquivalent = !primaryRow || states.allSatisfy { $0 == .done } ? "\r" : ""
     }
 
     func close() {
