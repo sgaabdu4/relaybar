@@ -350,6 +350,8 @@ final class PoolController: NSObject {
             }
             menu.addItem(.separator())
             menu.addItem(action("Add an account…", #selector(addAnAccount)))
+            let reSignIn = PoolAccounts.reSignInRows(accounts: inputs(), members: members)
+            if !reSignIn.isEmpty { menu.addItem(reSignInMenuItem(reSignIn)) }
             if !orderLists().isEmpty {
                 let order = action("Change order…", #selector(changeOrder))
                 if state?.joined == true {
@@ -402,14 +404,42 @@ final class PoolController: NSObject {
         return item
     }
 
+    private func reSignInMenuItem(_ rows: [PoolAccountRow]) -> NSMenuItem {
+        let menu = NSMenu()
+        for kind in PoolKind.allCases {
+            let mine = rows.filter { $0.account.kind == kind }
+            guard !mine.isEmpty else { continue }
+            menu.addItem(.sectionHeader(title: kind.displayName))
+            for row in mine {
+                let account = row.account
+                let item = NSMenuItem(title: account.name, action: #selector(reSignInAccount(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = account.id
+                item.image = accountIcon(for: account.id)
+                switch row.state {
+                case .paused: subtitle(item, "Paused")
+                case .signedOut: subtitle(item, "Signed out", red: true)
+                case .active, .notInHelper: break
+                }
+                menu.addItem(item)
+            }
+        }
+        let item = NSMenuItem(title: "Sign in again", action: nil, keyEquivalent: "")
+        item.submenu = menu
+        return item
+    }
+
+    private func accountIcon(for id: String) -> NSImage? {
+        guard let match = app.accounts.first(where: { $0.id == id }) else { return nil }
+        return swatch(Render.tint(app.logo(for: match), match.tint == .plain ? NSColor.labelColor : match.tint.color))
+    }
+
     private func accountItem(_ row: PoolAccountRow, of count: Int) -> NSMenuItem {
         let account = row.account
         let item = NSMenuItem(title: account.name, action: #selector(toggleAccount(_:)), keyEquivalent: "")
         item.target = self
         item.representedObject = account.id
-        if let match = app.accounts.first(where: { $0.id == account.id }) {
-            item.image = swatch(Render.tint(app.logo(for: match), match.tint == .plain ? NSColor.labelColor : match.tint.color))
-        }
+        item.image = accountIcon(for: account.id)
         let tool = account.kind.displayName
         switch row.state {
         case .active:

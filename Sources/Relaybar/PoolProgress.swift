@@ -298,18 +298,24 @@ final class PoolProgressPanel: NSObject {
         for (index, row) in stepRows.enumerated() { row.apply(done: index < current, working: index == current) }
     }
 
-    func showSignIn(_ entries: [SignInEntry], canStop: Bool = true) {
-        heading.stringValue = "Sign in to each account"
+    func showSignIn(_ entries: [SignInEntry], canStop: Bool = true, reSignIn: Bool = false) {
+        let singleRefresh = reSignIn && entries.count == 1
+        panel.title = singleRefresh ? "Sign in again" : "Combine accounts"
+        heading.stringValue = singleRefresh ? "Sign in to \(entries[0].name) again" : "Sign in to each account"
         stepList.isHidden = true
         line?.isHidden = false
         note.preferredMaxLayoutWidth = Self.inner
         width = Self.wide
-        note.stringValue = "Click Sign In, then sign in to that account in the browser. Your normal logins stay as they are."
+        note.stringValue =
+            singleRefresh
+            ? "Click Sign In to refresh this login in the browser. Cancel keeps the current login."
+            : "Click Sign In, then sign in to that account in the browser. Your normal logins stay as they are."
         spinner.stopAnimation(nil)
         spinner.isHidden = true
         rows = []
         states = []
         for entry in entries { addRow(entry) }
+        add.isHidden = singleRefresh
         stop.isHidden = !canStop
         done.title = canStop ? "Done" : "Close"
         footer?.isHidden = false

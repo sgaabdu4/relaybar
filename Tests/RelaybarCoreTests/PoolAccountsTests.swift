@@ -92,8 +92,28 @@ struct PoolAccountsTests {
     @Test func signsInAMissingAccount() {
         let rows = PoolAccounts.rows(accounts: [ann, bob], members: [member("ann@example.com", .claude, status: "error")])
         #expect(rows[0].state == .signedOut)
-        #expect(PoolAccounts.toggle(rows[0]) == .signIn(.claude))
+        #expect(PoolAccounts.toggle(rows[0]) == .signIn(.claude, target: "claude-ann@example.com.json"))
         #expect(PoolAccounts.toggle(rows[1]) == .signIn(.claude))
+    }
+
+    @Test func listsAndStartsTargetedReSignInForPooledAccounts() {
+        let dan = PoolAccountInput(id: "/h/.claude-dan", kind: .claude, name: "Dan", email: "dan@example.com")
+        let rows = PoolAccounts.reSignInRows(
+            accounts: [ann, bob, cat, dan],
+            members: [
+                member("ann@example.com", .claude),
+                member("bob@example.com", .claude, disabled: true),
+                member("dan@example.com", .claude, status: "error"),
+            ])
+        #expect(rows.map(\.account.name) == ["Ann", "Bob", "Dan"])
+        #expect(rows.map(\.state) == [.active, .paused, .signedOut])
+        #expect(PoolAccounts.reSignIn(rows[0]) == .signIn(.claude, target: "claude-ann@example.com.json"))
+        #expect(PoolAccounts.reSignIn(rows[1]) == .signIn(.claude, target: "claude-bob@example.com.json"))
+        #expect(PoolAccounts.reSignIn(rows[2]) == .signIn(.claude, target: "claude-dan@example.com.json"))
+        let noEmail = PoolAccountRow(
+            account: PoolAccountInput(id: "x", kind: .claude, name: "X", email: nil), state: .active,
+            credential: credential("x@example.com", .claude), canPause: false)
+        if case .blocked = PoolAccounts.reSignIn(noEmail) {} else { Issue.record("expected blocked without email") }
     }
 
     @Test func keepsTheLastAccountOfEachKind() {
