@@ -209,7 +209,7 @@ public struct PoolSignIn: Sendable {
         return result.output.split(separator: "\n").first { $0.hasPrefix("c") }.map { String($0.dropFirst()) }
     }
 
-    public func signIn(kind: PoolKind, target: String? = nil) async -> SignInOutcome {
+    public func signIn(kind: PoolKind, target: String? = nil, expectedEmail: String? = nil) async -> SignInOutcome {
         let before: [PoolCredential]
         let liveTarget: String?
         let link: PoolSignInLink
@@ -244,14 +244,14 @@ public struct PoolSignIn: Sendable {
                 await management.cancelSignIn(state: link.state)
                 return .failed("The browser said: \(reason)")
             }
-            return await finish(request, link: link, before: before, target: liveTarget)
+            return await finish(request, link: link, before: before, target: liveTarget, expectedEmail: expectedEmail)
         }
         await Task.detached { [management, state = link.state] in await management.cancelSignIn(state: state) }.value
         return .timedOut
     }
 
     private func finish(
-        _ request: SignInRequest, link: PoolSignInLink, before: [PoolCredential], target: String? = nil
+        _ request: SignInRequest, link: PoolSignInLink, before: [PoolCredential], target: String? = nil, expectedEmail: String? = nil
     ) async -> SignInOutcome {
         do {
             try await management.submitCallback(kind: link.kind, code: request.callback.code ?? "", state: link.state)
@@ -263,7 +263,8 @@ public struct PoolSignIn: Sendable {
                 case .ok:
                     request.reply("Signed in. You can close this tab.")
                     return Self.outcome(
-                        before: before, after: try await management.credentials(), kind: link.kind, target: target)
+                        before: before, after: try await management.credentials(), kind: link.kind, target: target,
+                        expectedEmail: expectedEmail)
                 case .error(let reason):
                     request.reply("Sign-in failed. Go back to Relaybar.")
                     return .failed("The helper could not finish the sign-in: \(reason)")
@@ -320,13 +321,17 @@ public struct PoolSignIn: Sendable {
     }
 
     public static func outcome(
-        before: [PoolCredential], after: [PoolCredential], kind: PoolKind, target: String? = nil
+        before: [PoolCredential], after: [PoolCredential], kind: PoolKind, target: String? = nil, expectedEmail: String? = nil
     ) -> SignInOutcome {
         if let target, let kept = after.first(where: { $0.kind == kind && $0.name == target }) {
             return .sameAccount(email: kept.email)
         }
         let known = Set(before.map(\.name))
-        if let added = after.first(where: { $0.kind == kind && !known.contains($0.name) }) { return .signedIn(email: added.email) }
+        let added = after.filter { $0.kind == kind && !known.contains($0.name) }
+        if let expected = expectedEmail?.lowercased(), let matched = added.first(where: { $0.email.lowercased() == expected }) {
+            return .signedIn(email: matched.email)
+        }
+        if let first = added.first { return .signedIn(email: first.email) }
         let changed = after.first { current in
             current.kind == kind && before.first { $0.name == current.name }.map { $0.modified != current.modified } == true
         }

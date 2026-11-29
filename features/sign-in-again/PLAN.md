@@ -24,6 +24,7 @@ Blockers: None.
 Handoff: Approval
 Authority: Autonomous mode approved by user on 2026-11-29 with three explicit decisions: place the action as a `Sign in again ›` submenu inside `All accounts` (keeping 1-click Pause/Resume on account rows), proceed autonomously through plan/preview/build/verification, and open a PR, merge to `main`, and install the updated app locally (`./build.sh --install`).
 Review declined: Disabling Close during the post-callback OAuth token exchange :: Once the user completes approval in the browser and the loopback callback submits the OAuth code, CLIProxyAPI has no server-side rollback for an in-flight provider token exchange, and disabling Close would trap the window if the helper hangs; pre-callback Close now runs `cancelSignIn` in an uncancelled task so pending browser sessions are cancelled on the server.
+Review declined: Suppressing wrong-account cleanup on untargeted fallback when another Mac adds an unknown account simultaneously :: CLIProxyAPI's `/v8/management/oauth/status` returns only `{"status":"ok"}` with no authenticated email, so untargeted OAuth inherently diffs credentials; targeted re-sign-in already pins `target`, and untargeted fallback now checks `expectedEmail` first so a concurrent credential from another Mac is never misattributed when the user signs into the expected account.
 
 ## Acceptance + steps
 

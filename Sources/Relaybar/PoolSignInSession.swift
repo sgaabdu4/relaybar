@@ -167,8 +167,9 @@ final class SignInSession {
         }
         let target = single ? self.target : nil
         let single = self.single
+        let expected = row?.email
         task = Task { [weak self] in
-            let outcome = await tool.signIn(kind: kind, target: target)
+            let outcome = await tool.signIn(kind: kind, target: target, expectedEmail: expected)
             guard !Task.isCancelled, let self, let row else { return }
             let allInputs = self.pool.inputs()
             let done = single ? self.done.union(Set(allInputs.map(\.id)).subtracting([row.id])) : self.done

@@ -340,6 +340,11 @@ extension PoolSetup {
         }
     }
 
+    public func forgetPaused(kind: PoolKind, email: String) throws {
+        let entry = kind.rawValue + ":" + email.lowercased()
+        try updateState { $0.pausing.removeAll { $0 == entry } }
+    }
+
     public func pauseAgain() async throws {
         guard let management, let wanted = PoolState.load(env.paths)?.pausing else { return }
         var credentials = try await management.credentials()

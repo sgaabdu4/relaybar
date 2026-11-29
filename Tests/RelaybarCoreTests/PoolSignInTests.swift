@@ -307,8 +307,8 @@ struct PoolSignInTests {
         #expect(!targetedHTTP.requests.contains { $0.method == "DELETE" && $0.url.path == "/v8/management/credentials" })
 
         let req2 = SignInRequest(callback: SignInCallback(code: "c2", state: "st123", error: nil), reply: { _ in })
-        let (fallback, fallbackHTTP, _, _) = flow(source: FakeSource([req2]), before: [], after: [existing])
-        let recreated = await fallback.signIn(kind: .claude, target: "claude-gone@example.com.json")
+        let (fallback, fallbackHTTP, _, _) = flow(source: FakeSource([req2]), before: [], after: [otherMac, existing])
+        let recreated = await fallback.signIn(kind: .claude, target: "claude-gone@example.com.json", expectedEmail: "ann@example.com")
         #expect(recreated == .signedIn(email: "ann@example.com"))
         let fallbackReq = try #require(fallbackHTTP.requests.first { $0.url.path == "/v8/management/oauth/auth-url" })
         let fallbackQuery = try #require(URLComponents(url: fallbackReq.url, resolvingAgainstBaseURL: false)?.queryItems)
@@ -344,6 +344,8 @@ struct PoolSignInTests {
         try setup.rememberPaused(kind: .codex, email: "Cat@Example.com")
         try setup.rememberPaused(kind: .codex, email: "cat@example.com")
         #expect(PoolState.load(paths)?.pausing == ["codex:cat@example.com"])
+        try setup.forgetPaused(kind: .codex, email: "CAT@example.com")
+        #expect(PoolState.load(paths)?.pausing.isEmpty == true)
     }
 }
 
