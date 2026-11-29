@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -80,6 +80,7 @@ _OPTIONAL_KEYS = {
     "pre_push_mutation_seconds",
     "pre_push_checks",
     "ui_library",
+    "forge",
 }  # older policies lack them
 _DELIVERY_KEYS = {"name", "command"}
 _BRANCH_PARTS = re.compile(r"^[A-Za-z0-9._/-]+$")
@@ -315,6 +316,8 @@ def _policy(raw: dict[str, JsonValue]) -> ShippingPolicy:
         raw = {key: raw[key] for key in raw if key in _CONFIG_KEYS | _OPTIONAL_KEYS}
     if not _CONFIG_KEYS <= set(raw) <= _CONFIG_KEYS | _OPTIONAL_KEYS:
         raise ShippingError("shipping policy has unknown or missing keys")
+    if "forge" in raw and raw["forge"] not in ("github", "gitlab"):
+        raise ShippingError('shipping forge must be "github" or "gitlab"')
     base = raw["base"]
     if not isinstance(base, str):
         raise ShippingError("shipping base must be a string")
@@ -649,6 +652,22 @@ def _finished_check(run: dict[str, JsonValue], name: str, budget: float) -> None
         raise ShippingError(f"required check is outside the CI budget: {name}")
 
 
+def wait_for_delivered_checks(limit: float, check: Callable[[], None]) -> None:
+    """Poll delivered base-branch checks until they pass or ci_seconds expires."""
+    deadline = time.monotonic() + limit
+    while True:
+        try:
+            return check()
+        except PendingCheck as pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PendingCheck(
+                    f"{pending}; the time limit of {limit:g} seconds "
+                    "(shipping ci_seconds) ended first"
+                ) from pending
+        time.sleep(min(CHECK_POLL_SECONDS, remaining))
+
+
 def _stage_checks(
     root: Path,
     repository: str,
@@ -660,25 +679,17 @@ def _stage_checks(
     """Ready judges the PR head at once; delivered waits while a base check is not done."""
     if stage != "delivered":
         return _checks(root, repository, revision, policy, True)
-    limit = policy["ci_seconds"]
-    deadline = time.monotonic() + limit
-    while True:
-        try:
-            return _checks(
-                root, repository, revision, policy, True, push_only=True, branch=branch
-            )
-        except PendingCheck as pending:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise PendingCheck(
-                    f"{pending}; the time limit of {limit:g} seconds "
-                    "(shipping ci_seconds) ended first"
-                ) from pending
-        time.sleep(min(CHECK_POLL_SECONDS, remaining))
+    wait_for_delivered_checks(
+        policy["ci_seconds"],
+        lambda: _checks(
+            root, repository, revision, policy, True, push_only=True, branch=branch
+        ),
+    )
 
 
 def passed_branch_point(root: Path) -> str | None:
     """The shipping-base commit HEAD left, when its required checks passed in CI."""
+    from forge import detect_forge
     from plans import default_branch_point
 
     try:
@@ -686,6 +697,10 @@ def passed_branch_point(root: Path) -> str | None:
         point = default_branch_point(root)
         if policy is None or point is None:
             return None
+        if detect_forge(root) == "gitlab":
+            from gitlab_ship import gitlab_passed_branch_point
+
+            return point if gitlab_passed_branch_point(root, point, policy) else None
         remote = git(root, "remote", "get-url", "origin").strip()
         _checks(root, origin_repository(remote), point, policy, False)
     except ShippingError:
@@ -845,29 +860,16 @@ def _ready_state(
         raise ShippingError("local task branch or HEAD does not match PR")
     if branch == policy["base"] and pull.base_ref == policy["base"]:
         raise ShippingError("shipping requires a task branch distinct from base")
-    threads = _complete_nodes(
-        _graphql_pull(root, *identity, _THREADS_QUERY)[1].get("reviewThreads")
-    )
-    if threads is None or any(node.get("isResolved") is not True for node in threads):
-        raise ShippingError("a review conversation is unresolved or uncounted")
-    from change_size import commits_problem
-    from pr_text import body_problem, ready_problem
-    from ship_actions import rebase_problem
     from ship_record import route
+    from ship_scope import ready_threads_and_text, run_parallel_when
 
     found = route(root, pull, policy["base"])
-    if problem := (
-        ready_problem(pull, root, identity[2])
-        or body_problem(pull.body)
-        or (None if found in ("release", "join") else commits_problem(pull.commits))
-        or (
-            rebase_problem(root, "/".join(identity[:2]), pull.base_ref, pull.head_sha)
-            if pull.rebaseable is False and found is None
-            else None
-        )
-    ):
-        raise ShippingError(problem)
-    _current_with_base(root, identity, pull, policy["base"])
+    needs_rebase_check = pull.rebaseable is False and found is None
+    run_parallel_when(
+        not needs_rebase_check,
+        lambda: _current_with_base(root, identity, pull, policy["base"]),
+        lambda: ready_threads_and_text(root, pull, identity, found, needs_rebase_check),
+    )
     if pull.mergeable is not True or pull.mergeable_state != "clean":
         _checks(root, "/".join(identity[:2]), pull.head_sha, policy, True)
     bypass = pull.mergeable is True and pull.mergeable_state == "blocked"
@@ -902,8 +904,22 @@ def _delivery(root: Path, policy: ShippingPolicy, revision: str, pr_url: str) ->
 
 
 def verify(root: Path, plan: Path | None, pr_url: str, stage: str) -> Shipment:
+    from forge import verify_forge_match
+
+    if verify_forge_match(root, pr_url):
+        from gitlab_ship import verify_gitlab
+
+        return verify_gitlab(root, plan, pr_url, stage)
+    return _verify_github(root, plan, pr_url, stage)
+
+
+def _verify_github(root: Path, plan: Path | None, pr_url: str, stage: str) -> Shipment:
     from ship_record import base_matches, merge_method
-    from ship_scope import delivered_files, plan_scope, target_problem
+    from ship_scope import (
+        plan_scope,
+        target_problem,
+        verify_stage_files_and_checks,
+    )
 
     if stage not in {"ready", "delivered"}:
         raise ShippingError("shipping stage must be ready or delivered")
@@ -944,12 +960,18 @@ def verify(root: Path, plan: Path | None, pr_url: str, stage: str) -> Shipment:
         else:
             revision = _delivered(resolved_root, pull, pull.base_ref, origin_url)
             merged_sha = revision
-        files = delivered_files(
-            resolved_root, pull, identity, policy, resolved_plan, stage
+
+        verify_stage_files_and_checks(
+            resolved_root,
+            pull,
+            identity,
+            policy,
+            resolved_plan,
+            stage,
+            repository,
+            revision,
+            merged_sha,
         )
-        if policy["ui_paths"]:
-            _ui_evidence(resolved_root, pull, files, policy, resolved_plan, merged_sha)
-        _stage_checks(resolved_root, repository, revision, policy, stage, pull.base_ref)
         if stage == "delivered" and target == "Deploy":
             _delivery(resolved_root, policy, revision, url)
         current = _pull(resolved_root, owner, name, number)
@@ -957,18 +979,18 @@ def verify(root: Path, plan: Path | None, pr_url: str, stage: str) -> Shipment:
             raise ShippingError("PR changed during shipping verification")
     method = merge_method(resolved_root, repository, pull, policy["base"])
     return Shipment(
-        root=resolved_root,
-        plan=resolved_plan,
-        pr_url=url,
-        repository=f"{owner}/{name}",
-        remote="origin",
-        remote_url=origin_url,
-        branch=pull.head_ref,
-        head_sha=pull.head_sha,
-        base=policy["base"],
-        merged_sha=merged_sha,
-        delivery_target=target,
-        review_bypass=review_bypass,
-        rule_note=rule_note,
-        method=method,
+        resolved_root,
+        resolved_plan,
+        url,
+        f"{owner}/{name}",
+        "origin",
+        origin_url,
+        pull.head_ref,
+        pull.head_sha,
+        policy["base"],
+        merged_sha,
+        target,
+        review_bypass,
+        rule_note,
+        method,
     )

@@ -3,6 +3,7 @@
 import json
 import re
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
@@ -35,6 +36,19 @@ def _newest_paths(root: Path) -> list[Path]:
 def _record_paths(root: Path) -> list[Path]:
     folder = store(root, "records", STORE).parent
     return sorted(folder.glob("*-*.json")) if folder.is_dir() else []
+
+
+def record_heads(root: Path, digests: set[str]) -> set[str]:
+    """The commits that hold a look record of an image with one of these digests."""
+    heads: set[str] = set()
+    for path in _record_paths(root):
+        record = _read_record(path)
+        images = (
+            cast(list[dict[str, object]], record.get("images", [])) if record else []
+        )
+        if any(item.get("sha256") in digests for item in images):
+            heads.add(path.stem.rpartition("-")[0])
+    return heads
 
 
 def image_keys(
@@ -204,8 +218,8 @@ def full_read_problem(
             record is not None
             and isinstance(owner, str)
             and _read_in_full(record, wanted)
-            and _on_branch(root, owner, head)
-            and not (point and _on_branch(root, owner, point))
+            and on_branch(root, owner, head)
+            and not (point and on_branch(root, owner, point))
         ):
             return None
     reused = sum(
@@ -264,6 +278,7 @@ def covering_record(
     import look_dispute
 
     decided: set[str] = set()
+    wanted_keys = set(wanted)
     found: list[tuple[int, dict[str, object], set[str]]] = []
     for path in _newest_paths(root):
         record = _read_record(path)
@@ -291,10 +306,87 @@ def covering_record(
             and str(item["sha256"]) not in (failing or ())
         }
         decided.update(str(item["sha256"]) for item in entries)
-        if covered and not (outcome == "findings" and covered >= set(wanted)):
+        if covered and not (outcome == "findings" and covered >= wanted_keys):
             found.append((path.stat().st_mtime_ns, record, covered))
     best = max(found, key=lambda row: (len(row[2]), row[0]), default=None)
     return (best[1], best[2]) if best else None
+
+
+@dataclass
+class _LegacyIndex:
+    by_head: dict[str, list[Path]] | None = None
+    records: dict[str, list[dict[str, object]]] = field(default_factory=dict)
+
+    def for_origin(self, root: Path, origin: str) -> list[dict[str, object]]:
+        if origin not in self.records:
+            if self.by_head is None:
+                grouped: dict[str, list[Path]] = {}
+                for path in _record_paths(root):
+                    grouped.setdefault(path.stem.rpartition("-")[0], []).append(path)
+                self.by_head = grouped
+            self.records[origin] = [
+                record
+                for path in self.by_head.get(origin, ())
+                if (record := _read_record(path)) is not None
+                and record.get("head") == origin
+            ]
+        return self.records[origin]
+
+
+def legacy_carried_heads(
+    root: Path,
+    pending: list[tuple[str, str, object]],
+    index: _LegacyIndex | None = None,
+) -> list[str]:
+    """Earlier heads reachable via owned records matching exact `(sha256, read_at)`."""
+    lookup = index if index is not None else _LegacyIndex()
+    found: list[str] = []
+    seen: set[tuple[str, str, object]] = set()
+    while pending:
+        hop = pending.pop()
+        if hop in seen:
+            continue
+        seen.add(hop)
+        origin, digest, read_at = hop
+        for earlier in lookup.for_origin(root, origin):
+            images = earlier.get("images")
+            for item in images if isinstance(images, list) else ():
+                if (
+                    not isinstance(item, dict)
+                    or item.get("sha256") != digest
+                    or item.get("read_at") != read_at
+                ):
+                    continue
+                if isinstance(heads := item.get("carried_heads"), list):
+                    found.extend(v for v in heads if isinstance(v, str) and v)
+                elif isinstance(parent := item.get("carried_from"), str) and parent:
+                    found.append(parent)
+                    pending.append((parent, digest, read_at))
+    return list(dict.fromkeys(found))
+
+
+def _carried_heads(
+    item: dict[str, object],
+    base: dict[str, object],
+    root: Path | None = None,
+    index: _LegacyIndex | None = None,
+) -> list[str]:
+    prior = item.get("carried_heads")
+    legacy: list[str] = []
+    if root is not None and not isinstance(prior, list):
+        parent = item.get("carried_from")
+        if isinstance(parent, str) and parent:
+            legacy = legacy_carried_heads(
+                root, [(parent, str(item["sha256"]), item.get("read_at"))], index
+            )
+    raw = (
+        *legacy,
+        *(prior if isinstance(prior, list) else ()),
+        item.get("carried_from"),
+        base.get("carried_from"),
+        base.get("head"),
+    )
+    return list(dict.fromkeys(v for v in raw if isinstance(v, str) and v))
 
 
 def combined(
@@ -303,6 +395,7 @@ def combined(
     base: dict[str, object],
     covered: set[str],
     fresh: dict[str, object] | None,
+    root: Path | None = None,
 ) -> dict[str, object]:
     """One record for all images: each covered image keeps its entry from the earlier record, the others come from the new review."""
     record = dict(fresh if fresh is not None else base)
@@ -316,8 +409,13 @@ def combined(
             *cast(list[object], record.get("disputes", [])),
             *({**entry, "carried_from": base.get("head")} for entry in held),
         ]
+    index = _LegacyIndex()
     kept = {
-        str(item["sha256"]): {**item, "carried_from": base.get("head")}
+        str(item["sha256"]): {
+            **item,
+            "carried_from": base.get("head"),
+            "carried_heads": _carried_heads(item, base, root, index),
+        }
         for item in cast(list[dict[str, object]], base.get("images", []))
         if str(item["sha256"]) in covered
     }
@@ -354,7 +452,7 @@ def earlier_findings(
             record is None
             or record.get("outcome") not in ("clean", "findings")
             or not isinstance(owner, str)
-            or not _on_branch(root, owner, head)
+            or not on_branch(root, owner, head)
         ):
             continue
         entries = cast(list[dict[str, object]], record.get("images", []))
@@ -440,7 +538,7 @@ def earlier_split(
     return (f"{head}: Fail — {'; '.join(own)} {fix}" if own else ""), failed
 
 
-def _on_branch(root: Path, ancestor: str, head: str) -> bool:
+def on_branch(root: Path, ancestor: str, head: str) -> bool:
     done = subprocess.run(
         ["git", "merge-base", "--is-ancestor", ancestor, head],
         cwd=root,
@@ -699,7 +797,7 @@ def changed_input(
             or not isinstance(owner, str)
             or owner == head
             or not wanted & {str(item.get("sha256")) for item in entries}
-            or not _on_branch(root, owner, head)
+            or not on_branch(root, owner, head)
         ):
             continue
         changed = [

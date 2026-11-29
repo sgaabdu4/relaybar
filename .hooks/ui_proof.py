@@ -12,6 +12,14 @@ from typing import Protocol, cast
 from urllib.parse import urlparse
 
 from gate_config import JsonValue
+from native_ui import (
+    ASSETS,
+    backing_record_is_web,
+    guideline_problem,
+    is_native,
+    native_heads,
+    retry_native_heads,
+)
 from plans import _is_test as is_test_path
 from ui_rules import COMMENT_LINE, is_theme_path
 
@@ -20,10 +28,6 @@ CONTENT_TYPE_HEADER = re.compile(r"(?im)^content-type:\s*([^\r\n]+)")
 CONTENT_LENGTH_HEADER = re.compile(r"(?im)^content-length:\s*([^\r\n]+)")
 MARKUP = frozenset(
     (".tsx", ".jsx", ".vue", ".svelte", ".astro", ".html", ".css", ".scss", ".less")
-)
-ASSETS = frozenset(
-    (".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".svg")
-    + (".woff", ".woff2", ".ttf", ".otf")
 )
 CATALOG_FOLDERS = frozenset(("l10n", "locales", "i18n", "messages"))
 PAGE_WRITE = re.compile(
@@ -48,12 +52,15 @@ UNCHANGED_LINE = re.compile(
     r"N/A — unchanged: !\[[^\]]*\]\(([^)\s]+)\) !\[[^\]]*\]\(([^)\s]+)\) — \S"
 )
 CAPTURE_NAME = re.compile(r"(.+)-(\d+)\.png")
-NATIVE = (".dart", ".swift", ".arb")
 MERGE_ROUTE = (
-    "A PR that was merged outside ship has one more route: in a clean checkout of the base branch at its merge commit ({commit}), "
+    "A PR that was merged outside ship has more routes: in a clean checkout of the base branch at its merge commit ({commit}), "
     "or at a later commit that changed only test files, plans and Hard Eng files, take the After images again "
     "(`browser capture` for a web screen, native screenshots for a native one), then run "
-    "`look <After images>`; put those After images and the `Look review:` block in the PR body, replace any Before image of the body that is gone with a capture of the base branch from before the merge, then run delivered again"
+    "`look <After images>`; put those After images and the `Look review:` block in the PR body, replace any Before image of the body that is gone with a capture of the base branch from before the merge, then run delivered again. "
+    "When the screen has findings in parts that the PR did not change, fix the screen on the base branch through a normal PR; "
+    "then in a clean checkout of the base branch at or after that fix, run `browser capture` and `look <After images>`, "
+    "put the After images and the `Look review:` block in the merged PR's body, and run delivered again. "
+    "Delivered then judges the whole screen at that later commit, and a finding there still refuses."
 )
 
 
@@ -209,38 +216,6 @@ def browser_record_files(root: Path) -> list[tuple[Path, dict[str, object]]]:
         if isinstance(record, dict) and "sha256" in record and "image" in record:
             found.append((path, record))
     return found
-
-
-GUIDELINES = (
-    "textContrastGuideline",
-    "labeledTapTargetGuideline",
-    "iOSTapTargetGuideline",
-    "androidTapTargetGuideline",
-)
-
-
-def guideline_problem(root: Path, visible: list[str]) -> str | None:
-    """Each changed Flutter screen file has a widget test that imports it and checks the four accessibility guidelines."""
-    from flutter_screens import flutter_packages, screen_files
-
-    screens = [name for name in screen_files(root, visible) if name.endswith(".dart")]
-    packages = flutter_packages(root)
-    for screen in screens:
-        base = next(item for item in packages if screen.startswith(f"{item}lib/"))
-        inside = screen.removeprefix(f"{base}lib/")
-        tests = [
-            path.read_text(errors="replace")
-            for path in sorted((root / base / "test").rglob("*_test.dart"))
-        ]
-        covering = [
-            text for text in tests if inside in text and "meetsGuideline" in text
-        ]
-        if not covering:
-            return f"the Flutter screen {screen} changed, but no widget test imports it and calls meetsGuideline; add one"
-        for guideline in GUIDELINES:
-            if not any(guideline in text for text in covering):
-                return f"the widget test for {screen} does not check {guideline}; add it with meetsGuideline"
-    return None
 
 
 def merge_base(
@@ -667,10 +642,6 @@ def look_problem(
     )
 
 
-def is_native(visible: list[str]) -> bool:
-    return bool(visible) and all(name.endswith(NATIVE) for name in visible)
-
-
 def surface_routes(plan_text: str) -> list[str]:
     """Every route that the plan's `Surface: Existing — /a, /b and /c, rendered by ...` line names, or an empty list."""
     found = SURFACE_ROUTES.search(reference_section(plan_text))
@@ -688,11 +659,26 @@ def evidence_problem(
     plan_digest: str = "",
     full_read: str | None = None,
 ) -> str | None:
-    if not is_native(visible) and (
+    if not is_native(visible, root, native_heads(head)) and (
         problem := measured_problem(root, head, after, routes)
     ):
         return problem
-    return look_problem(root, head, body, after, plan_rel, plan_digest, full_read)
+    if problem := look_problem(
+        root, head, body, after, plan_rel, plan_digest, full_read
+    ):
+        return problem
+    if backing_record_is_web(
+        root,
+        head,
+        visible,
+        {sha256(data) for data in after},
+        lambda r: (
+            look_record_problem(r, head, body, after, root, plan_rel, plan_digest)
+            is None
+        ),
+    ):
+        return measured_problem(root, head, after, routes)
+    return None
 
 
 def ship_problem(
@@ -714,15 +700,19 @@ def ship_problem(
     from gate_config import generated_sources
     from ship_evidence import UI_APPEARANCE_UNCHANGED
 
-    changes = []
-    for item in files:
-        for name, is_new in ui_names(item, patterns):
-            patch = item.get("patch") if is_new else None
-            local = root / name
-            text = local.read_text(errors="replace") if local.is_file() else None
-            changes.append(
-                Change(name, patch if isinstance(patch, str) else None, text)
-            )
+    changes = [
+        Change(
+            name,
+            patch
+            if isinstance(patch := item.get("patch") if is_new else None, str)
+            else None,
+            (root / name).read_text(errors="replace")
+            if (root / name).is_file()
+            else None,
+        )
+        for item in files
+        for name, is_new in ui_names(item, patterns)
+    ]
     visible = visible_files(changes)
     visible = [name for name in visible if name not in generated_sources(root, visible)]
     note = bool(UI_APPEARANCE_UNCHANGED.search(body))
@@ -742,7 +732,12 @@ def ship_problem(
         root, [name for name in visible if (root / name).is_file()]
     ):
         return problem
-    if videos and not after_urls and visible and not is_native(visible):
+    if (
+        videos
+        and not after_urls
+        and visible
+        and not is_native(visible, root, native_heads(head))
+    ):
         return "the After is a video only; a web change also needs a measured After image, which `browser capture` writes at every width"
     after = [download(root, url) for url in after_urls]
     if not after:
@@ -835,9 +830,13 @@ def check_attachment(root: Path, url: str) -> str:
 
 
 def download(root: Path, url: str) -> bytes:
-    """The raw bytes of a PR attachment, fetched with the user's own GitHub sign-in."""
+    """The raw bytes of a PR attachment, fetched with the user's own forge sign-in."""
     from shipping import ShippingError
 
+    if urlparse(url).hostname != "github.com":
+        from gitlab_ship import download_gitlab_attachment
+
+        return download_gitlab_attachment(root, url)
     try:
         result = subprocess.run(
             ["gh", "api", "--method", "GET", url],
@@ -855,6 +854,40 @@ def download(root: Path, url: str) -> bytes:
     return result.stdout
 
 
+def later_base_commits(
+    root: Path, merged: str, base_ref: str, head: str, digests: set[str]
+) -> tuple[list[str], list[str]]:
+    """The commits of the capture and look records of the After images (by digest) that delivered also judges: a later commit that holds the merge commit and is on the remote base branch. The second list says why a commit that is neither the PR head, nor older than the merge commit, nor such a commit is not judged."""
+    from look_records import on_branch, record_heads
+    from update import COMMIT_ID
+
+    taken = {
+        str(record.get("commit"))
+        for _, record in browser_record_files(root)
+        if record.get("sha256") in digests
+    }
+    judged: list[str] = []
+    refused: list[str] = []
+    for commit in sorted(
+        name
+        for name in taken | record_heads(root, digests)
+        if COMMIT_ID.fullmatch(name)
+    ):
+        if commit in (merged, head) or on_branch(root, commit, merged):
+            continue
+        if not on_branch(root, merged, commit):
+            refused.append(
+                f"The capture at {commit[:12]} is not judged: it is not a commit that holds the merge commit ({merged[:12]})."
+            )
+        elif not on_branch(root, commit, f"refs/remotes/origin/{base_ref}"):
+            refused.append(
+                f"The capture at {commit[:12]} is not judged: it is not on the remote base branch ({base_ref})."
+            )
+        else:
+            judged.append(commit)
+    return judged, refused
+
+
 class Described(Protocol):
     @property
     def body(self) -> str: ...
@@ -862,6 +895,38 @@ class Described(Protocol):
     def head_sha(self) -> str: ...
     @property
     def base_ref(self) -> str: ...
+
+
+def merged_problem(
+    root: Path,
+    pull: Described,
+    merged: str,
+    problem: str,
+    judged_at: Callable[[str], str | None],
+    after_urls: list[str],
+) -> str | None:
+    """What a merged PR lacks when its head cannot be judged: None when the same screen evidence passes at the merge commit, or at a later base commit (see later_base_commits); else the head's problem, the route and what each commit lacked."""
+    notes: list[str] = []
+    if merged != pull.head_sha:
+        at_merge = judged_at(merged)
+        if at_merge is None:
+            return None
+        if at_merge != problem:
+            notes.append(f"At the merge commit: {at_merge}")
+    try:
+        digests = {sha256(download(root, url)) for url in after_urls}
+    except ValueError:
+        digests = set()
+    later, refused = later_base_commits(
+        root, merged, pull.base_ref, pull.head_sha, digests
+    )
+    for commit in later:
+        at_later = judged_at(commit)
+        if at_later is None:
+            return None
+        notes.append(f"At the later base commit ({commit[:12]}): {at_later}")
+    route = MERGE_ROUTE.format(commit=merged[:12])
+    return " ".join([f"{problem}. {route}", *notes, *refused])
 
 
 def ui_evidence(
@@ -872,12 +937,15 @@ def ui_evidence(
     plan: Path | None,
     check_attachment: Callable[[Path, str], str],
     merged: str | None = None,
+    gitlab: tuple[str, str | None] | None = None,
 ) -> None:
     """Raise ValueError when a PR that changes a UI file lacks its screen evidence. `merged` is the merge commit of a PR that is already merged (the delivered stage); without it the stage is ready, which also needs one full look read. A merged PR whose head cannot be captured again is judged a second time at the merge commit."""
     from ship_evidence import attachment_urls
 
     try:
-        urls = attachment_urls(pull.body, file_names(files, patterns), patterns)
+        urls = attachment_urls(
+            pull.body, file_names(files, patterns), patterns, gitlab=gitlab
+        )
         kinds = {url: check_attachment(root, url) for url in urls}
     except ValueError as error:
         if not merged:
@@ -892,34 +960,30 @@ def ui_evidence(
 
     def judged_at(commit: str) -> str | None:
         plan_rel, plan_digest = _committed_plan_digest(root, commit, plan)
-        try:
-            return ship_problem(
-                root,
-                commit,
-                pull.body,
-                cast(list[dict[str, object]], files),
-                patterns,
-                plan_text,
-                after,
-                pull.base_ref,
-                videos,
-                base_sha=getattr(pull, "base_sha", None),
-                plan_rel=plan_rel,
-                plan_digest=plan_digest,
-                full_read=merged is None,
-            )
-        except ValueError as error:
-            if merged is None:
-                raise
-            return str(error)
+        with retry_native_heads(commit, pull.head_sha, merged):
+            try:
+                return ship_problem(
+                    root,
+                    commit,
+                    pull.body,
+                    cast(list[dict[str, object]], files),
+                    patterns,
+                    plan_text,
+                    after,
+                    pull.base_ref,
+                    videos,
+                    base_sha=getattr(pull, "base_sha", None),
+                    plan_rel=plan_rel,
+                    plan_digest=plan_digest,
+                    full_read=merged is None,
+                )
+            except ValueError as error:
+                if merged is None:
+                    raise
+                return str(error)
 
     problem = judged_at(pull.head_sha)
-    if problem and merged and merged != pull.head_sha:
-        at_merge = judged_at(merged)
-        if at_merge is None:
-            return
-        problem = f"{problem}. {MERGE_ROUTE.format(commit=merged[:12])}" + (
-            f" At the merge commit: {at_merge}" if at_merge != problem else ""
-        )
+    if problem and merged:
+        problem = merged_problem(root, pull, merged, problem, judged_at, after)
     if problem:
         raise ValueError(f"UI evidence: {problem}")
