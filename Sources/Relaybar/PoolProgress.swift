@@ -74,6 +74,14 @@ final class SignInRow: NSStackView {
             button.bezelStyle = .rounded
             button.target = self
         }
+        for button in [cancel, copyReady, copyWaiting] {
+            button.isBordered = false
+            button.wantsLayer = true
+            button.layer?.cornerRadius = 5
+            button.layer?.borderWidth = 1
+            button.layer?.borderColor = NSColor.separatorColor.cgColor
+            button.contentTintColor = .labelColor
+        }
         signIn.action = #selector(signInPressed)
         openAgain.action = #selector(openAgainPressed)
         cancel.action = #selector(cancelPressed)
@@ -82,10 +90,13 @@ final class SignInRow: NSStackView {
         start.setViews([copyReady, signIn], in: .leading)
         start.spacing = 6
         signIn.widthAnchor.constraint(equalTo: copyReady.widthAnchor).isActive = true
-        buttons.setViews([copyWaiting, openAgain, cancel], in: .leading)
+        copyReady.heightAnchor.constraint(equalTo: signIn.heightAnchor).isActive = true
+        buttons.setViews([cancel, copyWaiting, openAgain], in: .leading)
         buttons.spacing = 6
         openAgain.widthAnchor.constraint(equalTo: copyWaiting.widthAnchor).isActive = true
         cancel.widthAnchor.constraint(equalTo: copyWaiting.widthAnchor).isActive = true
+        copyWaiting.heightAnchor.constraint(equalTo: openAgain.heightAnchor).isActive = true
+        cancel.heightAnchor.constraint(equalTo: openAgain.heightAnchor).isActive = true
         waiting.setViews([waitLine, buttons], in: .leading)
         waiting.orientation = .vertical
         waiting.alignment = .trailing
@@ -113,6 +124,7 @@ final class SignInRow: NSStackView {
         copyReady.isEnabled = !locked
         signIn.keyEquivalent = ""
         openAgain.keyEquivalent = ""
+        cancel.isHidden = primaryAction
         switch state {
         case .ready:
             start.isHidden = false
@@ -190,6 +202,7 @@ final class MoveStepRow: NSStackView {
 final class PoolProgressPanel: NSObject {
     private let panel = NSPanel(
         contentRect: NSRect(x: 0, y: 0, width: 440, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+    private let appIcon = NSImageView()
     private let heading = NSTextField(labelWithString: "")
     private let note = NSTextField(wrappingLabelWithString: "")
     private let spinner = NSProgressIndicator()
@@ -238,9 +251,14 @@ final class PoolProgressPanel: NSObject {
         done.target = self
         done.action = #selector(donePressed)
         done.keyEquivalent = "\r"
+        appIcon.image = NSApp.applicationIconImage
+        appIcon.imageScaling = .scaleProportionallyUpOrDown
+        appIcon.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        appIcon.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        appIcon.isHidden = true
         let buttons = NSStackView(views: [stop, done])
         buttons.spacing = 8
-        let line = NSStackView(views: [spinner, note])
+        let line = NSStackView(views: [appIcon, spinner, note])
         line.spacing = 8
         line.alignment = .centerY
         buttons.setHuggingPriority(.defaultHigh, for: .horizontal)
@@ -270,6 +288,7 @@ final class PoolProgressPanel: NSObject {
 
     func showSetup(title: String, message: String) {
         panel.title = "Combine accounts"
+        appIcon.isHidden = true
         heading.isHidden = false
         heading.stringValue = title
         note.stringValue = message
@@ -295,6 +314,7 @@ final class PoolProgressPanel: NSObject {
             for row in stepRows { stepList.addArrangedSubview(row) }
         }
         panel.title = "Combine accounts"
+        appIcon.isHidden = true
         heading.isHidden = false
         heading.stringValue = title
         width = 440
@@ -313,15 +333,17 @@ final class PoolProgressPanel: NSObject {
     func showSignIn(_ entries: [SignInEntry], canStop: Bool = true, reSignIn: Bool = false) {
         let singleRefresh = reSignIn && entries.count == 1
         panel.title = singleRefresh ? "Sign in to \(entries[0].name) again" : "Combine accounts"
+        appIcon.image = NSApp.applicationIconImage
+        appIcon.isHidden = !singleRefresh
         heading.isHidden = singleRefresh
         heading.stringValue = "Sign in to each account"
         stepList.isHidden = true
         line?.isHidden = false
-        note.preferredMaxLayoutWidth = Self.inner
+        note.preferredMaxLayoutWidth = singleRefresh ? Self.inner - 32 : Self.inner
         width = Self.wide
         note.stringValue =
             singleRefresh
-            ? "Sign in from your browser, or copy the link. Closing this window keeps your current login."
+            ? "Closing this window keeps your current login."
             : "Click Sign In, then sign in to that account in the browser. Your normal logins stay as they are."
         spinner.stopAnimation(nil)
         spinner.isHidden = true
