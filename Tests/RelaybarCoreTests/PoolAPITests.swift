@@ -207,13 +207,14 @@ struct PoolAPITests {
             "https://auth.openai.com/oauth/authorize?client_id=app&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&response_type=code&state=st456"
         http.handler = { _ in ok(["status": "ok", "state": "st456", "url": authURL]) }
         let management = api(http)
-        _ = try await management.authLink(for: .codex, target: "codex-cat@example.com.json")
+        _ = try await management.authLink(for: .codex, target: "codex-cat+work@example.com.json")
         _ = try await management.authLink(for: .codex, target: "")
         _ = try await management.authLink(for: .codex)
         #expect(http.requests.count == 3)
+        #expect(http.requests[0].url.query?.contains("cat%2Bwork") == true)
         let first = try #require(URLComponents(url: http.requests[0].url, resolvingAgainstBaseURL: false)?.queryItems)
         #expect(first.first { $0.name == "provider" }?.value == "codex")
-        #expect(first.first { $0.name == "name" }?.value == "codex-cat@example.com.json")
+        #expect(first.first { $0.name == "name" }?.value == "codex-cat+work@example.com.json")
         let second = try #require(URLComponents(url: http.requests[1].url, resolvingAgainstBaseURL: false)?.queryItems)
         #expect(second.contains { $0.name == "name" } == false)
         let third = try #require(URLComponents(url: http.requests[2].url, resolvingAgainstBaseURL: false)?.queryItems)

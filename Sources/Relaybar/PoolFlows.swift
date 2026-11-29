@@ -251,12 +251,13 @@ extension PoolController {
         else { return }
         switch PoolAccounts.reSignIn(row) {
         case .blocked(let message): app.show("Cannot sign in again", message)
-        case .signIn(_, let target): Task { await signIn(row.account, target: target, reSignIn: true) }
+        case .signIn(_, let target):
+            Task { await signIn(row.account, target: target, reSignIn: true, preservePaused: row.state == .paused) }
         case .pause, .resume: break
         }
     }
 
-    func signIn(_ account: PoolAccountInput, target: String? = nil, reSignIn: Bool = false) async {
+    func signIn(_ account: PoolAccountInput, target: String? = nil, reSignIn: Bool = false, preservePaused: Bool = false) async {
         guard !signing, !openingSignIn, session?.active != true else {
             return app.show("A sign-in is already open", "Finish it in the browser, then try again.")
         }
@@ -266,6 +267,7 @@ extension PoolController {
         guard let management = await Task.detached(operation: { setup.management }).value else {
             return app.show("Relaybar cannot reach the helper", PoolError.unreachable.localizedDescription)
         }
+        if preservePaused, let email = account.email { try? setup.rememberPaused(kind: account.kind, email: email) }
         let panel = PoolProgressPanel()
         let current = SignInSession(pool: self, panel: panel, management: management, only: account.id, target: target, reSignIn: reSignIn)
         session = current

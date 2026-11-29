@@ -216,6 +216,7 @@ final class PoolProgressPanel: NSObject {
     private var stepRows: [MoveStepRow] = []
     private var rows: [SignInRow] = []
     private var states: [SignInState] = []
+    private var singleRefresh = false
     private static let wide: CGFloat = 560
     private static let inner: CGFloat = wide - 40
     private var width: CGFloat = 440
@@ -288,6 +289,7 @@ final class PoolProgressPanel: NSObject {
 
     func showSetup(title: String, message: String) {
         panel.title = "Combine accounts"
+        singleRefresh = false
         appIcon.isHidden = true
         heading.isHidden = false
         heading.stringValue = title
@@ -314,6 +316,7 @@ final class PoolProgressPanel: NSObject {
             for row in stepRows { stepList.addArrangedSubview(row) }
         }
         panel.title = "Combine accounts"
+        singleRefresh = false
         appIcon.isHidden = true
         heading.isHidden = false
         heading.stringValue = title
@@ -331,7 +334,7 @@ final class PoolProgressPanel: NSObject {
     }
 
     func showSignIn(_ entries: [SignInEntry], canStop: Bool = true, reSignIn: Bool = false) {
-        let singleRefresh = reSignIn && entries.count == 1
+        singleRefresh = reSignIn && entries.count == 1
         panel.title = singleRefresh ? "Sign in to \(entries[0].name) again" : "Combine accounts"
         appIcon.image = NSApp.applicationIconImage
         appIcon.isHidden = !singleRefresh
@@ -402,7 +405,7 @@ final class PoolProgressPanel: NSObject {
 
     private func refresh() {
         let locked = states.contains(.waiting)
-        let primaryRow = stop.isHidden && rows.count == 1
+        let primaryRow = singleRefresh
         for (row, state) in zip(rows, states) { row.apply(state, locked: locked, primaryAction: primaryRow) }
         done.isEnabled = stop.isHidden || states.contains(.done)
         done.keyEquivalent = !primaryRow || states.allSatisfy { $0 == .done } ? "\r" : ""

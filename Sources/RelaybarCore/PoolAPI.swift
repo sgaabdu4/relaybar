@@ -132,7 +132,10 @@ public struct PoolManagement: Sendable {
         _ method: String, _ path: String, query: [String: String] = [:], body: [String: Any]? = nil, signed: Bool = true
     ) async throws -> [String: Any] {
         var parts = URLComponents(url: base.appendingPathComponent("v8/management/" + path), resolvingAgainstBaseURL: false)!
-        if !query.isEmpty { parts.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) } }
+        if !query.isEmpty {
+            parts.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+            parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
         var headers: [String: String] = [:]
         if signed { headers["Authorization"] = "Bearer " + secret }
         var data: Data?

@@ -295,9 +295,12 @@ struct PoolSignInTests {
     @Test func targetedSignInSendsNameHandlesSameModtimeAndFallsBackWhenMissing() async throws {
         let existing = credential("ann@example.com", modified: "t1")
         let req1 = SignInRequest(callback: SignInCallback(code: "c1", state: "st123", error: nil), reply: { _ in })
-        let (targeted, targetedHTTP, _, _) = flow(source: FakeSource([req1]), before: [existing], after: [existing])
+        let otherMac = credential("other@example.com", modified: "t2")
+        let (targeted, targetedHTTP, _, _) = flow(source: FakeSource([req1]), before: [existing], after: [existing, otherMac])
         let sameMod = await targeted.signIn(kind: .claude, target: "claude-ann@example.com.json")
         #expect(sameMod == .sameAccount(email: "ann@example.com"))
+        let list = rows()
+        #expect(await targeted.settle(sameMod, for: list[0], in: list, done: []) == .credited(list[0].id))
         let authReq = try #require(targetedHTTP.requests.first { $0.url.path == "/v8/management/oauth/auth-url" })
         let authQuery = try #require(URLComponents(url: authReq.url, resolvingAgainstBaseURL: false)?.queryItems)
         #expect(authQuery.first { $0.name == "name" }?.value == "claude-ann@example.com.json")
@@ -327,6 +330,20 @@ struct PoolSignInTests {
         #expect(!http.requests.contains { $0.method == "DELETE" && $0.url.path == "/v8/management/credentials" })
         let matched = await signIn.settle(.sameAccount(email: "ann@example.com"), for: list[0], in: list, done: otherDone)
         #expect(matched == .credited(list[0].id))
+    }
+
+    @Test func rememberPausedSavesPauseChoiceForRecovery() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("relaybar-pause-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = PoolPaths(home: dir)
+        try PoolState().save(paths)
+        let env = PoolEnvironment(
+            home: dir, uid: 501, run: Recorder().runner, http: FakeHTTP().client, trash: { _ in }, script: nil, t3Installed: false)
+        let setup = PoolSetup(env: env)
+        try setup.rememberPaused(kind: .codex, email: "Cat@Example.com")
+        try setup.rememberPaused(kind: .codex, email: "cat@example.com")
+        #expect(PoolState.load(paths)?.pausing == ["codex:cat@example.com"])
     }
 }
 

@@ -333,6 +333,13 @@ extension PoolMove {
 }
 
 extension PoolSetup {
+    public func rememberPaused(kind: PoolKind, email: String) throws {
+        let entry = kind.rawValue + ":" + email.lowercased()
+        try updateState { state in
+            if !state.pausing.contains(entry) { state.pausing.append(entry) }
+        }
+    }
+
     public func pauseAgain() async throws {
         guard let management, let wanted = PoolState.load(env.paths)?.pausing else { return }
         var credentials = try await management.credentials()
