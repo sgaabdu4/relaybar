@@ -1,19 +1,16 @@
 """Fast local Complete-stage UI proof checks: pure file-record checks before ship, skipped in CI and --quick."""
 
-import fnmatch
 import json
 import os
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import cast
 
 from gate_config import ALL_ZERO_OBJECT_ID
 from plans import _is_test as is_test_path
 
-PLAN_PATH_TOKEN = re.compile(
-    r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*-]+)+/?|[A-Za-z0-9_.-]+/"
-)
 PLAN_ROUTE_TOKEN = re.compile(
     r"(?:^|[\s`(])(/(?:[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*/?))(?=$|[\s`),.;:?#])"
     r"|^(/)(?=$|[\s`),.;:?#])"
@@ -31,10 +28,12 @@ from ui_proof import (
     is_native,
     look_base_problem,
     matches,
+    measured_digest_problem,
     merge_base,
+    plans_reference_problem,
     reference_problem,
     reference_section,
-    surface_route,
+    surface_routes,
     unchanged_problem,
     visible_files,
 )
@@ -210,12 +209,23 @@ def _dirty_ui_mtime_ns(
 
 
 def _local_browser_proof(
-    evidence: Path, head: str, route: str, dirty_tree: bool, min_mtime_ns: int
+    root: Path,
+    evidence: Path,
+    head: str,
+    routes: list[str],
+    dirty_tree: bool,
+    min_mtime_ns: int,
 ) -> tuple[set[str], str | None]:
+    from capture_fresh import capture_current
+
     items = browser_record_files(evidence)
     by_image = {str(rec["image"]): (path, rec) for path, rec in items}
     stems = list(
-        dict.fromkeys(_stem(rec) for _, rec in items if rec.get("commit") == head)
+        dict.fromkeys(
+            _stem(rec)
+            for _, rec in items
+            if capture_current(root, rec, head, allow_dirty=True)
+        )
     )
     if not stems:
         return (
@@ -230,10 +240,11 @@ def _local_browser_proof(
     first_problem: str | None = None
     for stem in stems:
         problem, hashes = capture_set_problem(
+            root,
             by_image,
             stem,
             head,
-            route,
+            routes,
             allow_dirty=dirty_tree,
             min_mtime_ns=min_mtime_ns,
         )
@@ -242,6 +253,26 @@ def _local_browser_proof(
         elif first_problem is None:
             first_problem = problem
     return (clean_hashes, None) if clean_hashes else (set(), first_problem)
+
+
+def _opened_sets_problem(
+    root: Path,
+    evidence: Path,
+    head: str,
+    routes: list[str],
+    dirty_tree: bool,
+    min_mtime_ns: int,
+    opened: set[str],
+) -> str | None:
+    return measured_digest_problem(
+        root,
+        head,
+        sorted(opened),
+        routes,
+        allow_dirty=dirty_tree,
+        min_mtime_ns=min_mtime_ns,
+        evidence=evidence,
+    )
 
 
 def _single_local_look_problem(
@@ -271,9 +302,30 @@ def _single_local_look_problem(
     if not native and not any(opened & hashes for hashes in route_hashes):
         return (
             "Look review: the record does not cover any clean measured capture at this head; run `look` on the After images",
-            set(),
+            opened,
         )
     return None, opened
+
+
+def _newest_look_problem(
+    clean: list[tuple[int, set[str]]],
+    stray: list[tuple[int, set[str]]],
+    route_hashes: list[set[str]],
+    opened_problem: Callable[[set[str]], str | None],
+) -> str | None:
+    """Each route is judged by the newest clean look record that covers it, so a later `look` on the clean captures replaces an earlier one that held strays. A refused record of this head counts only when it is newer than those."""
+    chosen: list[tuple[int, set[str]]] = []
+    for hashes in route_hashes:
+        covering = [item for item in clean if item[1] & hashes]
+        if not covering:
+            return "Look review: clean look records do not cover every changed route's capture; run `look` on each route's After images"
+        chosen.append(max(covering, key=lambda item: item[0]))
+    cutoff = max(item[0] for item in chosen)
+    chosen += [item for item in stray if item[0] > cutoff]
+    for _, opened in chosen:
+        if problem := opened_problem(opened):
+            return problem
+    return None
 
 
 def _local_look_problem(
@@ -283,26 +335,21 @@ def _local_look_problem(
     route_hashes: list[set[str]],
     native: bool,
     min_mtime_ns: int,
+    opened_problem: Callable[[set[str]], str | None],
 ) -> str | None:
     import look
-    from challenge import store
+    from look_records import record_files
     from plans import usability_rules
 
-    folder = store(evidence, head, look.STORE).parent
-    paths: list[Path] = sorted(folder.glob(f"{head}-*.json")) if folder.is_dir() else []
-    if not paths:
+    files = record_files(root, head, evidence)
+    if not files:
         return f"Look review: no record for {head[:12]}; run `python3 .hooks/hard-eng.py look <After images>`"
     expected_design = look.design_hash(root)
     wanted = [name for name, _ in usability_rules()]
-    covered: set[str] = set()
+    clean: list[tuple[int, set[str]]] = []
+    stray: list[tuple[int, set[str]]] = []
     first_problem: str | None = None
-    for path in paths:
-        try:
-            record = json.loads(path.read_text())
-        except (OSError, ValueError):
-            continue
-        if not isinstance(record, dict):
-            continue
+    for path, record in files:
         problem, opened = _single_local_look_problem(
             record,
             path,
@@ -313,16 +360,16 @@ def _local_look_problem(
             native,
             min_mtime_ns,
         )
-        if problem is None:
-            if native:
-                return None
-            covered |= opened
-        elif first_problem is None:
-            first_problem = problem
-    if not native and route_hashes and all(covered & hashes for hashes in route_hashes):
-        return None
-    if not native and covered:
-        return "Look review: clean look records do not cover every changed route's capture; run `look` on each route's After images"
+        if problem is not None:
+            first_problem = first_problem or problem
+            if path.stem.rpartition("-")[0] == head and opened:
+                stray.append((path.stat().st_mtime_ns, opened))
+            continue
+        if native:
+            return None
+        clean.append((path.stat().st_mtime_ns, opened))
+    if clean:
+        return _newest_look_problem(clean, stray, route_hashes, opened_problem)
     return (
         first_problem
         or f"Look review: no clean record for {head[:12]}; run `python3 .hooks/hard-eng.py look <After images>`"
@@ -330,15 +377,15 @@ def _local_look_problem(
 
 
 def _active_plan_texts(root: Path, base: str | None, changed: set[str]) -> list[str]:
-    from change_size import judged_plans
+    from change_size import judged_plans, unedited_plans
     from plan_parent import named_parents
     from plans import plan_status
 
     _, _, applicable = judged_plans(root, base, changed)
+    names = {str(path.relative_to(root)) for path in applicable if path.is_file()}
     texts = {
-        str(path.relative_to(root)): path.read_text()
-        for path in applicable
-        if path.is_file()
+        name: (root / name).read_text()
+        for name in sorted(names - unedited_plans(root, base, names))
     }
     parents = named_parents(texts)
     return [
@@ -348,39 +395,13 @@ def _active_plan_texts(root: Path, base: str | None, changed: set[str]) -> list[
     ]
 
 
-def _plan_owns_visible(text: str, visible: list[str]) -> list[str]:
-    tokens = set(PLAN_PATH_TOKEN.findall(text))
-    owned: list[str] = []
-    for name in visible:
-        if name in text or any(
-            (token.endswith("/") and name.startswith(token))
-            or fnmatch.fnmatchcase(name, token)
-            for token in tokens
-        ):
-            owned.append(name)
-    return owned
-
-
-def _unchanged_route(plan_text: str, reference: str) -> str:
-    if route := surface_route(plan_text):
-        return route
+def _unchanged_routes(plan_text: str, reference: str) -> list[str]:
+    if routes := surface_routes(plan_text):
+        return routes
     tail = reference.rpartition(" — ")[2].strip()
     if match := PLAN_ROUTE_TOKEN.search(tail):
-        return match[1] or match[2] or match[3] or match[4] or ""
-    return ""
-
-
-def _plans_reference_problem(plans: list[str], visible: list[str]) -> str | None:
-    if not plans:
-        return None
-    for text in plans:
-        owned = _plan_owns_visible(text, visible)
-        if (len(plans) == 1 or owned) and (
-            problem := reference_problem(text, owned or visible, "", False)
-        ):
-            return problem
-    problems = [reference_problem(text, visible, "", False) for text in plans]
-    return None if None in problems else problems[0]
+        return [match[1] or match[2] or match[3] or match[4] or ""]
+    return []
 
 
 def _local_visible_context(
@@ -429,22 +450,23 @@ def _local_visible_context(
 def _unchanged_plans_problem(
     root: Path,
     evidence: Path,
-    items: list[tuple[str, str]],
+    items: list[tuple[str, list[str]]],
     head: str,
     base_branch: str,
     dirty_ui: bool,
     min_mtime_ns: int,
 ) -> str | None:
     base_sha = merge_base(root, base_branch, head=head)
-    for ref, route in items:
+    for ref, routes in items:
         if problem := unchanged_problem(
-            evidence,
+            root,
             ref,
             head,
             base_sha,
-            route=route,
+            routes=routes,
             allow_dirty_after=dirty_ui,
             min_mtime_ns=min_mtime_ns,
+            evidence=evidence,
         ):
             return problem
     return None
@@ -459,7 +481,7 @@ def local_ui_proof_problem(
         return None
     head, base_branch, patterns, changed, visible = context
     plans = _active_plan_texts(root, base, changed)
-    if problem := _plans_reference_problem(plans, visible):
+    if problem := plans_reference_problem(plans, visible):
         return problem
     if problem := guideline_problem(
         root, [name for name in visible if (root / name).is_file()]
@@ -468,7 +490,7 @@ def local_ui_proof_problem(
     evidence = evidence_root(root)
     dirty_ui, min_mtime_ns = _dirty_ui_mtime_ns(root, patterns, visible)
     unchanged = [
-        (ref, _unchanged_route(text, ref))
+        (ref, _unchanged_routes(text, ref))
         for text in plans
         if UNCHANGED_LINE.match(ref := reference_section(text))
     ]
@@ -486,20 +508,31 @@ def local_ui_proof_problem(
             return problem
         if not visual_plans:
             return None
-    routes = list(
-        dict.fromkeys(r for text in visual_plans if (r := surface_route(text)))
-    )
+    plan_routes = [tuple(surface_routes(text)) for text in visual_plans]
+    groups = [list(group) for group in dict.fromkeys(plan_routes) if group]
     native = is_native(visible)
     route_hashes: list[set[str]] = []
     if not native:
-        for route in routes or [""]:
+        for group in groups or [[]]:
             hashes, problem = _local_browser_proof(
-                evidence, head, route, dirty_ui, min_mtime_ns
+                root, evidence, head, group, dirty_ui, min_mtime_ns
             )
             if problem:
                 return problem
             route_hashes.append(hashes)
-    return _local_look_problem(root, evidence, head, route_hashes, native, min_mtime_ns)
+    scopes = [*plan_routes, *(routes for _, routes in unchanged)]
+    listed = [route for scope in scopes for route in scope] if all(scopes) else []
+    return _local_look_problem(
+        root,
+        evidence,
+        head,
+        route_hashes,
+        native,
+        min_mtime_ns,
+        lambda opened: _opened_sets_problem(
+            root, evidence, head, listed, dirty_ui, min_mtime_ns, opened
+        ),
+    )
 
 
 def validate_local_ui_proof(

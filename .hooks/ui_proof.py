@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Protocol, cast
@@ -29,7 +29,14 @@ CATALOG_FOLDERS = frozenset(("l10n", "locales", "i18n", "messages"))
 PAGE_WRITE = re.compile(
     r"innerHTML|textContent|createElement|\.style\b|className|classList"
 )
-SURFACE_ROUTE = re.compile(r"(?m)^Surface: *\w+ — (/\S*?)[,\s]")
+SURFACE_ROUTES = re.compile(
+    r"(?m)^Surface: *\w+ — (/[^\s,]*(?:(?:,\s*(?:and\s+)?|\s+and\s+)/[^\s,]*)*)"
+)
+ROUTE_TOKEN = re.compile(r"/[^\s,]*")
+ROUTE_PARAM = re.compile(r"(\[[^\]/]+\])")
+PLAN_PATH_TOKEN = re.compile(
+    r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*-]+)+/?|[A-Za-z0-9_.-]+/"
+)
 TEMPLATE_MARKUP = re.compile(r"""(?:^|[\s`'">])</?[a-z][\w-]*(?:\s[^<>]*)?/?>""")
 STRING_LITERAL = re.compile(r"""(["'])(?:(?!\1)[^\\\n]|\\.)+\1""")
 SWIFT_VIEW = re.compile(
@@ -41,7 +48,13 @@ UNCHANGED_LINE = re.compile(
     r"N/A — unchanged: !\[[^\]]*\]\(([^)\s]+)\) !\[[^\]]*\]\(([^)\s]+)\) — \S"
 )
 CAPTURE_NAME = re.compile(r"(.+)-(\d+)\.png")
-NATIVE = (".dart", ".swift")
+NATIVE = (".dart", ".swift", ".arb")
+MERGE_ROUTE = (
+    "A PR that was merged outside ship has one more route: in a clean checkout of the base branch at its merge commit ({commit}), "
+    "or at a later commit that changed only test files, plans and Hard Eng files, take the After images again "
+    "(`browser capture` for a web screen, native screenshots for a native one), then run "
+    "`look <After images>`; put those After images and the `Look review:` block in the PR body, replace any Before image of the body that is gone with a capture of the base branch from before the merge, then run delivered again"
+)
 
 
 @dataclass(frozen=True)
@@ -101,7 +114,12 @@ def is_visible(change: Change) -> bool:
 
 
 def matches(name: str, patterns: list[str]) -> bool:
-    return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+    """Whether the path is a UI file: under `ui_paths` and not a file that a Hard Eng update installs."""
+    if not any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns):
+        return False
+    from update import maybe_installed
+
+    return not maybe_installed(name)
 
 
 def ui_names(item: Mapping[str, object], patterns: list[str]) -> list[tuple[str, bool]]:
@@ -146,6 +164,38 @@ def reference_problem(
             "`N/A — unchanged: ![Before](<file>) ![After](<file>) — <screen and state>`"
         )
     return None
+
+
+def plan_owns_visible(text: str, visible: list[str]) -> list[str]:
+    """The visible files that the plan names, by path, by folder or by glob."""
+    tokens = set(PLAN_PATH_TOKEN.findall(text))
+    owned: list[str] = []
+    for name in visible:
+        if name in text or any(
+            (token.endswith("/") and name.startswith(token))
+            or fnmatch.fnmatchcase(name, token)
+            for token in tokens
+        ):
+            owned.append(name)
+    return owned
+
+
+def plans_reference_problem(
+    plans: list[str], visible: list[str], body: str = "", unchanged_note: bool = False
+) -> str | None:
+    """The reference problem of the changed plans on a visible change: with several plans, each plan that names a visible file is judged on those files, and otherwise one plan that fits all of them is enough."""
+    if not plans:
+        return None
+    for text in plans:
+        owned = plan_owns_visible(text, visible)
+        if (len(plans) == 1 or owned) and (
+            problem := reference_problem(text, owned or visible, body, unchanged_note)
+        ):
+            return problem
+    problems = [
+        reference_problem(text, visible, body, unchanged_note) for text in plans
+    ]
+    return None if None in problems else problems[0]
 
 
 def browser_record_files(root: Path) -> list[tuple[Path, dict[str, object]]]:
@@ -222,17 +272,77 @@ def _finding_rules(record: Mapping[str, object]) -> str:
     )
 
 
+def _capture_stems(
+    root: Path,
+    records: list[dict[str, object]],
+    digest: str,
+    head: str,
+    *,
+    allow_dirty: bool = False,
+) -> list[str]:
+    """The capture sets of the image with this digest that count at the head (see capture_fresh.capture_current), or every set when none does."""
+    from capture_fresh import capture_current
+
+    stems = list(
+        dict.fromkeys(_stem(item) for item in records if item["sha256"] == digest)
+    )
+    current = [
+        stem
+        for stem in stems
+        if any(
+            capture_current(root, item, head, allow_dirty=allow_dirty)
+            for item in records
+            if _stem(item) == stem
+        )
+    ]
+    return current or stems
+
+
+def measure_found(
+    root: Path, head: str, digests: list[str]
+) -> list[tuple[Path, dict[str, object]]]:
+    """The browser records of the head for the images with these digests."""
+    items = browser_record_files(root)
+    records = [record for _, record in items]
+    sets = {digest: _capture_stems(root, records, digest, head) for digest in digests}
+    return [
+        (path, record)
+        for path, record in items
+        if _stem(record) in sets.get(str(record["sha256"]), [])
+    ]
+
+
+def measure_verdict(root: Path, head: str, digests: list[str]) -> tuple[str, str]:
+    """The verdict of the browser records of the head on the images with these digests: Fail with the findings, Pass with the widths measured, N/A when no image has a record."""
+    found = measure_found(root, head, digests)
+    if not found:
+        return "N/A", "no measure record for these images; `browser capture` writes one"
+    if failed := [record for _, record in found if record.get("findings")]:
+        return "Fail", "; ".join(
+            f"{record['image']} has findings ({_finding_rules(record)})"
+            for record in failed
+        ) + "; fix the screen and capture it again"
+    widths = sorted({int(str(record["width"])) for _, record in found})
+    seen = ", ".join(map(str, widths[:-1]))
+    where = f"{seen} and {widths[-1]}" if seen else str(widths[-1])
+    texts = b"".join(path.read_bytes() for path in sorted(path for path, _ in found))
+    return "Pass", f"0 findings at {where} (record {sha256(texts)[:12]})"
+
+
 def _unchanged_width_problem(
+    root: Path,
     by_image: Mapping[str, tuple[Path, dict[str, object]]],
     stems: list[str],
     width: int,
     head: str,
     base: str,
     *,
-    route: str,
+    routes: Sequence[str],
     allow_dirty_after: bool,
     min_mtime_ns: int,
 ) -> str | None:
+    from capture_fresh import capture_current
+
     before_entry = by_image.get(f"{stems[0]}-{width}.png")
     after_entry = by_image.get(f"{stems[1]}-{width}.png")
     if before_entry is None or after_entry is None:
@@ -240,15 +350,21 @@ def _unchanged_width_problem(
     _, before = before_entry
     after_path, after = after_entry
     for side, record in (("Before", before), ("After", after)):
-        if route and not on_route(str(record.get("route", "")), route):
+        if off_surface(str(record.get("route", "")), routes):
             return (
                 f"the unchanged {side} capture {record['image']} is of the page "
-                f"{record.get('route') or 'unknown'}, but the plan names {route}; capture the changed screen"
+                f"{record.get('route') or 'unknown'}, but the plan names {', '.join(routes)}; capture the changed screen"
             )
     if before["sha256"] != after["sha256"]:
         return f"the unchanged pair differs at {width} px; the screen changed, so write a real ux_reference"
-    if before["commit"] != base or after["commit"] != head:
-        return f"the unchanged pair must be a Before taken at the base ({base[:12]}) and an After taken at the head ({head[:12]}) at {width} px"
+    if not (
+        capture_current(root, before, base, allow_dirty=True)
+        and capture_current(root, after, head, allow_dirty=True)
+    ):
+        return (
+            f"the unchanged pair must be a Before taken at the base ({base[:12]}) and an After taken at the head ({head[:12]}) at {width} px, "
+            "or taken at an earlier clean commit from which only test files, plans and Hard Eng files changed since"
+        )
     if before.get("dirty") or (not allow_dirty_after and after.get("dirty")):
         return f"the unchanged pair was taken with uncommitted changes at {width} px; commit and capture again"
     if min_mtime_ns and after_path.stat().st_mtime_ns < min_mtime_ns:
@@ -265,36 +381,39 @@ def unchanged_problem(
     head: str,
     base: str,
     *,
-    route: str = "",
+    routes: Sequence[str] = (),
     allow_dirty_after: bool = False,
     min_mtime_ns: int = 0,
+    evidence: Path | None = None,
 ) -> str | None:
-    """The plan's `N/A — unchanged:` pair: equal captures at every width, the Before at the base, the After at the head, each from a clean checkout."""
+    """The plan's `N/A — unchanged:` pair: equal captures at every width, the Before at the base and the After at the head (or at an earlier commit that counts, see capture_fresh.capture_current), each from a clean checkout. `root` is the checkout that holds the head; the records are in `evidence` when it is another folder."""
     from browser import WIDTHS
 
     found = UNCHANGED_LINE.match(reference)
     if found is None:
         return None
-    folder = (root / ".hard-eng/browser").resolve()
+    source = evidence or root
+    folder = (source / ".hard-eng/browser").resolve()
     stems = []
     for link in (found[1], found[2]):
-        path = (root / link).resolve()
+        path = (source / link).resolve()
         name = CAPTURE_NAME.fullmatch(path.name)
         if path.parent != folder or name is None:
             return f"the unchanged pair must name captures in .hard-eng/browser, not {link}"
         stems.append(name[1])
     by_image = {
         str(record["image"]): (path, record)
-        for path, record in browser_record_files(root)
+        for path, record in browser_record_files(source)
     }
     for width in WIDTHS:
         if problem := _unchanged_width_problem(
+            root,
             by_image,
             stems,
             width,
             head,
             base,
-            route=route,
+            routes=routes,
             allow_dirty_after=allow_dirty_after,
             min_mtime_ns=min_mtime_ns,
         ):
@@ -303,13 +422,24 @@ def unchanged_problem(
 
 
 def on_route(captured: str, route: str) -> bool:
-    """Whether a captured page is the route itself or a path, query or fragment below it; the home route `/` is the home page only."""
+    """Whether a captured page is the route itself or a path, query or fragment below it; a `[name]` segment of the route matches any one path segment; the home route `/` is the home page only."""
     if route == "/":
         return captured == "/" or captured[:2] in ("/?", "/#")
-    rest = captured.removeprefix(route)
-    return captured.startswith(route) and (
-        not rest or route.endswith("/") or rest[0] in "/?#"
+    pattern = "".join(
+        "[^/?#]+" if part.startswith("[") else re.escape(part)
+        for part in ROUTE_PARAM.split(route)
     )
+    found = re.match(pattern, captured)
+    return found is not None and (
+        found.end() == len(captured)
+        or route.endswith("/")
+        or captured[found.end()] in "/?#"
+    )
+
+
+def off_surface(captured: str, routes: Sequence[str]) -> bool:
+    """Whether a plan names routes and the captured page is none of them."""
+    return bool(routes) and not any(on_route(captured, route) for route in routes)
 
 
 def _stem(record: dict[str, object]) -> str:
@@ -318,16 +448,18 @@ def _stem(record: dict[str, object]) -> str:
 
 
 def capture_set_problem(
+    root: Path,
     by_image: Mapping[str, tuple[Path, dict[str, object]]],
     stem: str,
     head: str,
-    route: str,
+    routes: Sequence[str],
     *,
     allow_dirty: bool = False,
     min_mtime_ns: int = 0,
 ) -> tuple[str | None, set[str]]:
     """Why one capture set is not a clean measured set of the head, plus its image hashes when clean."""
     from browser import WIDTHS
+    from capture_fresh import capture_current, not_current_reason
 
     hashes: set[str] = set()
     for width in WIDTHS:
@@ -338,14 +470,15 @@ def capture_set_problem(
                 set(),
             )
         path, peer = entry
-        if route and not on_route(str(peer.get("route", "")), route):
+        if off_surface(str(peer.get("route", "")), routes):
             return (
-                f"the After capture {peer['image']} is of the page {peer.get('route') or 'unknown'}, but the plan's Surface names {route}; capture the changed screen",
+                f"the After capture {peer['image']} is of the page {peer.get('route') or 'unknown'}, but the plan's Surface names {', '.join(routes)}; capture the changed screen",
                 set(),
             )
-        if peer.get("commit") != head or (not allow_dirty and peer.get("dirty")):
+        if not capture_current(root, peer, head, allow_dirty=allow_dirty):
             return (
-                f"the After capture {peer['image']} was not taken at the head ({head[:12]}) from a clean tree; commit, then capture again",
+                f"the After capture {peer['image']} was not taken at the head ({head[:12]}) from a clean tree; commit, then capture again"
+                + not_current_reason(root, peer, head),
                 set(),
             )
         if allow_dirty and min_mtime_ns and path.stat().st_mtime_ns < min_mtime_ns:
@@ -362,37 +495,54 @@ def capture_set_problem(
     return None, hashes
 
 
-def measured_problem(
-    root: Path, head: str, after: list[bytes], route: str = ""
+def measured_digest_problem(
+    root: Path,
+    head: str,
+    digests: Sequence[str],
+    routes: Sequence[str] = (),
+    *,
+    allow_dirty: bool = False,
+    min_mtime_ns: int = 0,
+    evidence: Path | None = None,
 ) -> str | None:
-    """Each After image is a measured capture of the head from a clean tree with no finding, and its name has a record at every width; of several sets with the same image, those taken at the head all count."""
-    items = browser_record_files(root)
+    """Each After image, by its digest, is a measured capture that counts at the head (see capture_fresh.capture_current) with no finding, and its name has a record at every width; of several sets with the same image, all that count are judged. Every image that matches no capture is named in one message. `ship` and the local check both judge through this. `root` is the checkout that holds the head; the records are in `evidence` when it is another folder."""
+    items = browser_record_files(evidence or root)
     records = [record for _, record in items]
     by_image = {str(record["image"]): (path, record) for path, record in items}
-    for data in after:
-        digest = sha256(data)
-        stems = list(
-            dict.fromkeys(_stem(item) for item in records if item["sha256"] == digest)
+    found = {
+        digest: _capture_stems(root, records, digest, head, allow_dirty=allow_dirty)
+        for digest in sorted(set(digests))
+    }
+    if unmatched := [digest[:12] for digest, stems in found.items() if not stems]:
+        names = (
+            f"an After image (sha256 {unmatched[0]}) matches"
+            if len(unmatched) == 1
+            else f"{len(unmatched)} After images (sha256 {', '.join(unmatched)}) match"
         )
-        if not stems:
-            return (
-                f"an After image (sha256 {digest[:12]}) matches no measured capture in .hard-eng/browser; "
-                "take After images with `browser capture` or `browser measure`, and draw rings only with --ring"
+        return (
+            f"{names} no measured capture in .hard-eng/browser; "
+            "take After images with `browser capture` or `browser measure`, and draw rings only with --ring"
+        )
+    for stems in found.values():
+        for stem in stems:
+            problem, _ = capture_set_problem(
+                root,
+                by_image,
+                stem,
+                head,
+                routes,
+                allow_dirty=allow_dirty,
+                min_mtime_ns=min_mtime_ns,
             )
-        current = [
-            stem
-            for stem in stems
-            if any(
-                item.get("commit") == head and not item.get("dirty")
-                for item in records
-                if _stem(item) == stem
-            )
-        ]
-        for stem in current or stems:
-            problem, _ = capture_set_problem(by_image, stem, head, route)
             if problem:
                 return problem
     return None
+
+
+def measured_problem(
+    root: Path, head: str, after: list[bytes], routes: Sequence[str] = ()
+) -> str | None:
+    return measured_digest_problem(root, head, [sha256(data) for data in after], routes)
 
 
 def _committed_plan_digest(root: Path, head: str, plan: Path | None) -> tuple[str, str]:
@@ -472,7 +622,7 @@ def look_record_problem(
 
     if problem := _plan_mismatch(record, plan_rel, plan_digest):
         return problem
-    expected = look.design_hash(root) if root is not None else ""
+    expected = look.design_hash(root, head) if root is not None else ""
     if problem := look_base_problem(
         record, head, expected, [name for name, _ in usability_rules()]
     ):
@@ -495,28 +645,36 @@ def look_problem(
     after: list[bytes],
     plan_rel: str = "",
     plan_digest: str = "",
+    full_read: str | None = None,
 ) -> str | None:
-    """A clean look record for this head that covers each After image, and a PR block that matches it."""
-    import look
+    """A clean look record for this head that covers each After image, and a PR block that matches it; with `full_read` (the commit where the branch left the base, or empty when unknown), also one look run on this branch that read all of them with no reuse."""
+    from look_records import full_read_problem, records_for
 
-    records = look.records_for(root, head)
+    records = records_for(root, head)
     if not records:
         return f"Look review: no record for {head[:12]}; run `python3 .hooks/hard-eng.py look <After images>` and paste its block into the PR body"
     problems = [
         look_record_problem(r, head, body, after, root, plan_rel, plan_digest)
         for r in records
     ]
-    return None if None in problems else problems[0]
+    if None not in problems:
+        return problems[0]
+    if full_read is None:
+        return None
+    backing = records[problems.index(None)]
+    return full_read_problem(
+        root, head, backing, [sha256(data) for data in after], full_read
+    )
 
 
 def is_native(visible: list[str]) -> bool:
     return bool(visible) and all(name.endswith(NATIVE) for name in visible)
 
 
-def surface_route(plan_text: str) -> str:
-    """The route that the plan's `Surface: Existing — /route, rendered by ...` line names, or an empty string."""
-    found = SURFACE_ROUTE.search(reference_section(plan_text))
-    return found[1] if found else ""
+def surface_routes(plan_text: str) -> list[str]:
+    """Every route that the plan's `Surface: Existing — /a, /b and /c, rendered by ...` line names, or an empty list."""
+    found = SURFACE_ROUTES.search(reference_section(plan_text))
+    return ROUTE_TOKEN.findall(found[1]) if found else []
 
 
 def evidence_problem(
@@ -525,15 +683,16 @@ def evidence_problem(
     body: str,
     after: list[bytes],
     visible: list[str],
-    route: str = "",
+    routes: Sequence[str] = (),
     plan_rel: str = "",
     plan_digest: str = "",
+    full_read: str | None = None,
 ) -> str | None:
     if not is_native(visible) and (
-        problem := measured_problem(root, head, after, route)
+        problem := measured_problem(root, head, after, routes)
     ):
         return problem
-    return look_problem(root, head, body, after, plan_rel, plan_digest)
+    return look_problem(root, head, body, after, plan_rel, plan_digest, full_read)
 
 
 def ship_problem(
@@ -549,8 +708,9 @@ def ship_problem(
     base_sha: str | None = None,
     plan_rel: str = "",
     plan_digest: str = "",
+    full_read: bool = False,
 ) -> str | None:
-    """What the PR lacks of screen evidence for its visible changes; None when the checks pass."""
+    """What the PR lacks of screen evidence for its visible changes; None when the checks pass. `full_read` also needs one look run on this branch, after it left the base, that read every After image with no reuse."""
     from gate_config import generated_sources
     from ship_evidence import UI_APPEARANCE_UNCHANGED
 
@@ -568,13 +728,16 @@ def ship_problem(
     note = bool(UI_APPEARANCE_UNCHANGED.search(body))
     if problem := reference_problem(plan_text, visible, body, note):
         return problem
-    if visible and UNCHANGED_LINE.match(reference_section(plan_text)):
-        return unchanged_problem(
+    unchanged = visible and UNCHANGED_LINE.match(reference_section(plan_text))
+    if unchanged and (
+        problem := unchanged_problem(
             root,
             reference_section(plan_text),
             head,
             merge_base(root, base_ref, head=head, base_sha=base_sha),
         )
+    ):
+        return problem
     if problem := guideline_problem(
         root, [name for name in visible if (root / name).is_file()]
     ):
@@ -592,9 +755,10 @@ def ship_problem(
         body,
         after,
         visible,
-        surface_route(plan_text),
+        surface_routes(plan_text),
         plan_rel,
         verified_digest,
+        merge_base(root, base_ref, head=head, base_sha=base_sha) if full_read else None,
     )
 
 
@@ -618,14 +782,14 @@ def changed_files(
     return items
 
 
-def file_names(files: list[dict[str, JsonValue]]) -> list[str]:
-    """The new name of each changed file, and the old name of each renamed one."""
+def file_names(files: list[dict[str, JsonValue]], patterns: list[str]) -> list[str]:
+    """The new name of each changed file, and the old name of each renamed one, that is a UI file."""
     names: set[str] = set()
     for item in files:
         names.add(cast(str, item["filename"]))
         if item.get("previous_filename") is not None:
             names.add(cast(str, item["previous_filename"]))
-    return sorted(names)
+    return sorted(name for name in names if matches(name, patterns))
 
 
 def check_attachment(root: Path, url: str) -> str:
@@ -707,30 +871,55 @@ def ui_evidence(
     patterns: list[str],
     plan: Path | None,
     check_attachment: Callable[[Path, str], str],
+    merged: str | None = None,
 ) -> None:
-    """Raise ValueError when a PR that changes a UI file lacks its screen evidence."""
+    """Raise ValueError when a PR that changes a UI file lacks its screen evidence. `merged` is the merge commit of a PR that is already merged (the delivered stage); without it the stage is ready, which also needs one full look read. A merged PR whose head cannot be captured again is judged a second time at the merge commit."""
     from ship_evidence import attachment_urls
 
-    urls = attachment_urls(pull.body, file_names(files), patterns)
-    kinds = {url: check_attachment(root, url) for url in urls}
+    try:
+        urls = attachment_urls(pull.body, file_names(files, patterns), patterns)
+        kinds = {url: check_attachment(root, url) for url in urls}
+    except ValueError as error:
+        if not merged:
+            raise
+        raise ValueError(
+            f"{error}. {MERGE_ROUTE.format(commit=merged[:12])}"
+        ) from error
     final = urls[len(urls) // 2 :]
     after = [url for url in final if kinds[url].startswith("image/")]
     videos = sum(kinds[url].startswith("video/") for url in final)
     plan_text = plan.read_text() if plan is not None and plan.is_file() else ""
-    plan_rel, plan_digest = _committed_plan_digest(root, pull.head_sha, plan)
-    problem = ship_problem(
-        root,
-        pull.head_sha,
-        pull.body,
-        cast(list[dict[str, object]], files),
-        patterns,
-        plan_text,
-        after,
-        pull.base_ref,
-        videos,
-        base_sha=getattr(pull, "base_sha", None),
-        plan_rel=plan_rel,
-        plan_digest=plan_digest,
-    )
+
+    def judged_at(commit: str) -> str | None:
+        plan_rel, plan_digest = _committed_plan_digest(root, commit, plan)
+        try:
+            return ship_problem(
+                root,
+                commit,
+                pull.body,
+                cast(list[dict[str, object]], files),
+                patterns,
+                plan_text,
+                after,
+                pull.base_ref,
+                videos,
+                base_sha=getattr(pull, "base_sha", None),
+                plan_rel=plan_rel,
+                plan_digest=plan_digest,
+                full_read=merged is None,
+            )
+        except ValueError as error:
+            if merged is None:
+                raise
+            return str(error)
+
+    problem = judged_at(pull.head_sha)
+    if problem and merged and merged != pull.head_sha:
+        at_merge = judged_at(merged)
+        if at_merge is None:
+            return
+        problem = f"{problem}. {MERGE_ROUTE.format(commit=merged[:12])}" + (
+            f" At the merge commit: {at_merge}" if at_merge != problem else ""
+        )
     if problem:
         raise ValueError(f"UI evidence: {problem}")
