@@ -246,7 +246,7 @@ public struct PoolSignIn: Sendable {
             }
             return await finish(request, link: link, before: before, target: liveTarget)
         }
-        await management.cancelSignIn(state: link.state)
+        await Task.detached { [management, state = link.state] in await management.cancelSignIn(state: state) }.value
         return .timedOut
     }
 
@@ -322,15 +322,15 @@ public struct PoolSignIn: Sendable {
     public static func outcome(
         before: [PoolCredential], after: [PoolCredential], kind: PoolKind, target: String? = nil
     ) -> SignInOutcome {
+        if let target, let kept = after.first(where: { $0.kind == kind && $0.name == target }) {
+            return .sameAccount(email: kept.email)
+        }
         let known = Set(before.map(\.name))
         if let added = after.first(where: { $0.kind == kind && !known.contains($0.name) }) { return .signedIn(email: added.email) }
         let changed = after.first { current in
             current.kind == kind && before.first { $0.name == current.name }.map { $0.modified != current.modified } == true
         }
         if let changed { return .sameAccount(email: changed.email) }
-        if let target, let kept = after.first(where: { $0.kind == kind && $0.name == target }) {
-            return .sameAccount(email: kept.email)
-        }
         return .sameAccount(email: "")
     }
 }
