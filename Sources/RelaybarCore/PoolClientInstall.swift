@@ -273,6 +273,7 @@ extension PoolJoin {
                 try Task.checkCancellation()
                 return id
             }
+            try Task.checkCancellation()
             if let known = knownPairings, let now = t3Pairings(remote, t3: t3),
                 !now.contains(where: { known[$0.key] == nil && $0.value == pairLabel })
             {
