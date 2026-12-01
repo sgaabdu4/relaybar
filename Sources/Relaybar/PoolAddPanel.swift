@@ -108,6 +108,7 @@ final class PoolAddPanel: NSObject, PoolWorkPanel {
         list.spacing = 0
         let box = NSBox()
         box.boxType = .custom
+        box.titlePosition = .noTitle
         box.cornerRadius = 10
         box.borderWidth = 1
         box.borderColor = .separatorColor
@@ -161,6 +162,7 @@ final class PoolAddPanel: NSObject, PoolWorkPanel {
         content.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
         content.addArrangedSubview(box)
         box.widthAnchor.constraint(equalToConstant: Self.inner).isActive = true
+        content.widthAnchor.constraint(equalToConstant: Self.inner + 40).isActive = true
         panel.contentView = content
     }
 
