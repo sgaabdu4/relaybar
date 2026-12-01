@@ -205,20 +205,21 @@ public struct PoolSetup: Sendable {
         return removal
     }
 
-    public func expiredT3Hosts() async -> [String] {
+    public func expiredT3Links() async -> [PoolExpiredT3Link] {
         guard let state = PoolState.load(env.paths) else { return [] }
         let clients = state.linuxClients.filter { $0.t3Session != nil && (try? PoolHubPicker.validate($0.host)) != nil }
         guard !clients.isEmpty else { return [] }
         let run = env.run
-        return await withTaskGroup(of: (Int, String?).self) { group in
+        return await withTaskGroup(of: (Int, PoolExpiredT3Link?).self) { group in
             for (index, client) in clients.enumerated() {
                 group.addTask {
+                    guard let session = client.t3Session else { return (index, nil) }
                     let status = PoolJoin.t3LinkStatus(PoolRemote(host: client.host, run: run), client: client)
-                    return (index, status == .expired ? client.host : nil)
+                    return (index, status == .expired ? PoolExpiredT3Link(host: client.host, session: session) : nil)
                 }
             }
-            var expired: [(Int, String)] = []
-            for await (index, host) in group { if let host { expired.append((index, host)) } }
+            var expired: [(Int, PoolExpiredT3Link)] = []
+            for await (index, link) in group { if let link { expired.append((index, link)) } }
             return expired.sorted { $0.0 < $1.0 }.map(\.1)
         }
     }
@@ -230,14 +231,16 @@ public struct PoolSetup: Sendable {
         guard let client = state.linuxClients.first(where: { $0.host == host }) else { throw PoolSetupError.computerNotFound(host) }
         let remote = PoolRemote(host: host, run: env.run)
         let result = try await PoolJoin.relinkT3(remote, client: client, hooks: hooks ?? PoolAddHooks(pause: env.pause))
-        if case .linked(let newSession) = result, let newSession,
-            var latest = PoolState.load(env.paths),
-            let index = latest.linuxClients.firstIndex(where: { $0.host == host })
-        {
-            let previous = latest.linuxClients[index]
-            latest.linuxClients[index].t3Session = newSession
-            try latest.save(env.paths)
-            if let old = previous.t3Session, old != newSession { _ = PoolJoin.revokeT3Link(remote, client: previous) }
+        guard !Task.isCancelled else { return .notLinked }
+        if case .linked(let newSession) = result, let newSession {
+            let previous =
+                try PoolState.update(env.paths) { latest -> PoolLinuxClient? in
+                    guard let index = latest.linuxClients.firstIndex(where: { $0.host == host }) else { return nil }
+                    let old = latest.linuxClients[index]
+                    latest.linuxClients[index].t3Session = newSession
+                    return old
+                } ?? nil
+            if let previous, let old = previous.t3Session, old != newSession { _ = PoolJoin.revokeT3Link(remote, client: previous) }
         }
         return result
     }
@@ -387,6 +390,11 @@ public struct PoolSetup: Sendable {
 
 public struct PoolJoinOffer: Equatable, Sendable {
     public let host: String
+}
+
+public struct PoolExpiredT3Link: Equatable, Sendable {
+    public let host: String
+    public let session: String
 }
 
 public enum PoolJoin {

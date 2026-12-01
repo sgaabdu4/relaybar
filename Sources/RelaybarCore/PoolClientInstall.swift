@@ -269,17 +269,40 @@ extension PoolJoin {
         for _ in 0..<pairPolls {
             await hooks.pause(pairPause)
             try Task.checkCancellation()
-            if let id = fresh() { return id }
+            if let id = fresh() {
+                try Task.checkCancellation()
+                return id
+            }
             if let known = knownPairings, let now = t3Pairings(remote, t3: t3),
                 !now.contains(where: { known[$0.key] == nil && $0.value == pairLabel })
             {
-                return fresh()
+                let id = fresh()
+                try Task.checkCancellation()
+                return id
             }
         }
         return nil
     }
 
-    static func pair(_ remote: PoolRemote, t3: String, hooks: PoolAddHooks) async throws -> PairOutcome {
+    private static func finishPair(
+        _ remote: PoolRemote, t3: String, url: URL, knownSessions: [String: String]?, knownPairings: [String: String]?,
+        requireConfirmation: Bool, hooks: PoolAddHooks
+    ) async throws -> PairOutcome? {
+        guard let known = knownSessions else {
+            guard !requireConfirmation else { return nil }
+            hooks.pair(url)
+            return .linked(session: nil)
+        }
+        hooks.pair(url)
+        hooks.report(.link, .yourTurn)
+        guard
+            let id = try await confirmedSession(
+                remote, t3: t3, knownSessions: known, knownPairings: knownPairings, hooks: hooks)
+        else { return nil }
+        return .linked(session: id)
+    }
+
+    static func pair(_ remote: PoolRemote, t3: String, requireConfirmation: Bool = false, hooks: PoolAddHooks) async throws -> PairOutcome {
         while true {
             let knownSessions = t3Sessions(remote, t3: t3)
             let knownPairings = t3Pairings(remote, t3: t3)
@@ -287,15 +310,12 @@ extension PoolJoin {
             if [255, CommandResult.timedOut].contains(result.status) {
                 throw PoolSSHError.failed(PoolHubPicker.explain(result.error, host: remote.host))
             }
-            if result.succeeded, let url = pairLink(in: result.output) {
-                hooks.pair(url)
-                guard let knownSessions else { return .linked(session: nil) }
-                hooks.report(.link, .yourTurn)
-                if let id = try await confirmedSession(
-                    remote, t3: t3, knownSessions: knownSessions, knownPairings: knownPairings, hooks: hooks)
-                {
-                    return .linked(session: id)
-                }
+            if result.succeeded, let url = pairLink(in: result.output),
+                let outcome = try await finishPair(
+                    remote, t3: t3, url: url, knownSessions: knownSessions, knownPairings: knownPairings,
+                    requireConfirmation: requireConfirmation, hooks: hooks)
+            {
+                return outcome
             }
             guard await hooks.linkFailed(remote.host) else { return .notLinked }
             hooks.report(.link, .working)
@@ -327,7 +347,11 @@ extension PoolJoin {
         hooks.plan([.link])
         hooks.report(.link, .working)
         let outcome: PairOutcome
-        do { outcome = try await pair(remote, t3: t3Path(for: client), hooks: hooks) } catch is CancellationError { outcome = .notLinked }
+        let t3 = t3Path(for: client)
+        let require = client.t3Session != nil
+        do { outcome = try await pair(remote, t3: t3, requireConfirmation: require, hooks: hooks) } catch is CancellationError {
+            outcome = .notLinked
+        }
         switch outcome {
         case .linked(let session):
             hooks.report(.link, .done)

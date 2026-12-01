@@ -218,9 +218,21 @@ public struct PoolState: Codable, Equatable, Sendable {
 
     public var hubRoutes: [PoolRoute] { [tailscaleRoute, ssh.map { PoolRoute($0) }].compactMap { $0 } }
 
+    private static let stateLock = NSLock()
+
     public static func load(_ paths: PoolPaths) -> PoolState? {
         guard let data = try? Data(contentsOf: paths.state) else { return nil }
         return try? JSONDecoder().decode(PoolState.self, from: data)
+    }
+
+    @discardableResult
+    public static func update<T>(_ paths: PoolPaths, _ body: (inout PoolState) throws -> T) throws -> T? {
+        try stateLock.withLock {
+            guard var state = load(paths) else { return nil }
+            let result = try body(&state)
+            try state.save(paths)
+            return result
+        }
     }
 
     public func save(_ paths: PoolPaths) throws {
