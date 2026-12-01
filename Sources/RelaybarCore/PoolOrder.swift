@@ -133,18 +133,16 @@ extension PoolSetup {
     }
 
     public func setOrderMode(_ mode: PoolOrderMode) throws {
-        guard var state = PoolState.load(env.paths) else { return }
-        state.orderMode = mode
-        try state.save(env.paths)
+        try updateState { $0.orderMode = mode }
     }
 
     public func setOrder(kind: PoolKind, emails: [String]) throws {
-        guard var state = PoolState.load(env.paths) else { return }
-        var order = emails.map { $0.lowercased() }
-        for (index, email) in (state.order[kind.rawValue] ?? []).enumerated() where !order.contains(email) {
-            order.insert(email, at: min(index, order.count))
+        try updateState { state in
+            var order = emails.map { $0.lowercased() }
+            for (index, email) in (state.order[kind.rawValue] ?? []).enumerated() where !order.contains(email) {
+                order.insert(email, at: min(index, order.count))
+            }
+            state.order[kind.rawValue] = order
         }
-        state.order[kind.rawValue] = order
-        try state.save(env.paths)
     }
 }

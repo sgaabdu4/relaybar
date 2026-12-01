@@ -410,11 +410,11 @@ extension PoolJoin {
                     result.notes.append(.t3Kept)
                 }
             }
+            if !installT3, found.t3Running, let existing = found.t3Path {
+                client.t3Binary = existing
+                checkpoint(client)
+            }
             if pairable, let t3 {
-                if !installT3 {
-                    client.t3Binary = t3
-                    checkpoint(client)
-                }
                 report(.link, .working)
                 progress("Linking T3 Code on \(host) to this Mac")
                 let outcome: PairOutcome
