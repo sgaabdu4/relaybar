@@ -357,7 +357,7 @@ final class PoolController: NSObject {
                 let item = NSMenuItem(title: "Re-link T3 Code for \(host)", action: #selector(relinkT3Computer(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = host
-                subtitle(item, "T3 Code link expired. Click to re-link.", red: true)
+                subtitle(item, "T3 Code link expired", red: true)
                 return item
             }
             return items + [.separator()]
