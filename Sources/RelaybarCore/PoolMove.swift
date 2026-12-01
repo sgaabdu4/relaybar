@@ -69,9 +69,7 @@ public struct PoolMoveReport: Equatable, Sendable {
 
 extension PoolSetup {
     func updateState(_ change: (inout PoolState) -> Void) throws {
-        guard var state = PoolState.load(env.paths) else { return }
-        change(&state)
-        try state.save(env.paths)
+        _ = try PoolState.update(env.paths, change)
     }
 
     public func move(

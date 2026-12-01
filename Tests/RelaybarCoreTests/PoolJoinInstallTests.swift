@@ -1436,13 +1436,17 @@ extension PoolJoinTests {
         #expect(PoolState.load(harness.paths)?.linuxClients.first?.t3Session == "s-1")
 
         let midPollCancelBox = TaskBox()
+        let midPollReady = DispatchSemaphore(value: 0)
         let midPollRecorder = Recorder()
         let midPollWatch = Watch([.confirms(1)])
         midPollRecorder.respond = { command in
             let text = remoteScript(command)
             if text.contains("auth session list --json") {
                 let out = midPollWatch.sessions()
-                if out.contains("s-1") { midPollCancelBox.cancel() }
+                if out.contains("s-1") {
+                    midPollReady.wait()
+                    midPollCancelBox.cancel()
+                }
                 return CommandResult(output: out)
             }
             if text.contains("auth pairing list --json") { return CommandResult(output: midPollWatch.pairings()) }
@@ -1460,6 +1464,7 @@ extension PoolJoinTests {
             try await midPollSetup.relinkT3(host: "workbox", hooks: PoolAddHooks(pause: { _ in }))
         }
         midPollCancelBox.set { midPollTask.cancel() }
+        midPollReady.signal()
         let midPollCancelled = try await midPollTask.value
         #expect(midPollCancelled == .notLinked)
         #expect(PoolState.load(harness.paths)?.linuxClients.first?.t3Session == "s-1")
@@ -1470,11 +1475,20 @@ extension PoolJoinTests {
             existingSkipped,
             FakeClientHost(probe: FakeClientHost.probe + "\nt3path:/usr/local/bin/t3\nt3svc:yes", pair: "no link\n"))
         let skippedResult = try await PoolJoin.linuxClient(
-            host: "laptop", hub: "homebox", accessKey: "abc", options: PoolAddOptions(t3Channel: .nightly),
+            host: "laptop", hub: "homebox", accessKey: "abc", options: PoolAddOptions(t3Channel: nil),
             hooks: PoolAddHooks(linkFailed: { _ in false }, pause: { _ in }), run: existingSkipped.runner)
-        #expect(skippedResult.link == .notLinked)
+        #expect(skippedResult.link == .notTried)
         #expect(skippedResult.client.t3Binary == "/usr/local/bin/t3")
         #expect(skippedResult.client.canLinkT3)
+
+        var unlinkedClient = PoolLinuxClient(host: "firstlink")
+        unlinkedClient.t3Binary = "/usr/local/bin/t3"
+        try PoolState.update(harness.paths) { $0.linuxClients.append(unlinkedClient) }
+        let firstLinkFail = try await failSetup.relinkT3(
+            host: "firstlink",
+            hooks: PoolAddHooks(pair: { failOpens.add($0) }, linkFailed: { _ in false }, pause: { _ in }))
+        #expect(firstLinkFail == .notLinked)
+        #expect(failOpens.urls.isEmpty)
 
         let cancelWatch = Watch([.never])
         let box = TaskBox()

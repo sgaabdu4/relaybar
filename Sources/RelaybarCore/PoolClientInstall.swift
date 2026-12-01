@@ -348,8 +348,7 @@ extension PoolJoin {
         hooks.report(.link, .working)
         let outcome: PairOutcome
         let t3 = t3Path(for: client)
-        let require = client.t3Session != nil
-        do { outcome = try await pair(remote, t3: t3, requireConfirmation: require, hooks: hooks) } catch is CancellationError {
+        do { outcome = try await pair(remote, t3: t3, requireConfirmation: true, hooks: hooks) } catch is CancellationError {
             outcome = .notLinked
         }
         switch outcome {

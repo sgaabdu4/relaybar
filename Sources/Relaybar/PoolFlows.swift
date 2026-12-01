@@ -480,7 +480,6 @@ extension PoolController {
     private func performRelinkT3(_ host: String) async {
         busy = true
         defer { busy = false }
-        while fetching { try? await Task.sleep(nanoseconds: 100_000_000) }
         let title = "Re-linking \(host)"
         let panel = PoolAddPanel(host: host, hub: hostName, title: title)
         panel.show()
@@ -505,13 +504,9 @@ extension PoolController {
             outcome = try await work.value
         }
         panel.close()
-        guard worked, case .linked(let session) = outcome else { return }
-        if session != nil {
-            clearExpiredT3(host: host)
-            app.note("\(host) is linked to T3 Code", "Its chats can now connect from this Mac.", mark: .saved, closesAfter: 5)
-        } else {
-            app.note("Confirm \(host) in T3 Code", "Finish pairing in T3 Code on this Mac.", mark: nil, closesAfter: 5)
-        }
+        guard worked, case .linked(let session) = outcome, session != nil else { return }
+        clearExpiredT3(host: host)
+        app.note("\(host) is linked to T3 Code", "Its chats can now connect from this Mac.", mark: .saved, closesAfter: 5)
     }
 
     @objc func removeComputer(_ sender: NSMenuItem) {
