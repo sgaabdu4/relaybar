@@ -123,11 +123,12 @@ extension PoolSetup {
             PoolOrder.plan(kind: kind, members: members, saved: state.order[kind.rawValue] ?? [], mode: state.orderMode)
         }
         try await PoolOrder.apply(plans.flatMap(\.changes), management: management)
-        guard var latest = PoolState.load(env.paths) else { return plans }
-        for plan in plans where latest.orderMode == state.orderMode && latest.order[plan.kind.rawValue] == state.order[plan.kind.rawValue] {
-            latest.order[plan.kind.rawValue] = plan.savedOrder
+        _ = try PoolState.update(env.paths) { latest in
+            for plan in plans
+            where latest.orderMode == state.orderMode && latest.order[plan.kind.rawValue] == state.order[plan.kind.rawValue] {
+                latest.order[plan.kind.rawValue] = plan.savedOrder
+            }
         }
-        try latest.save(env.paths)
         return plans
     }
 

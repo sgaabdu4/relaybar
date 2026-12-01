@@ -107,11 +107,11 @@ final class PoolController: NSObject {
         checkingT3Links = true
         let setup = PoolSetup(env: environment())
         Task {
-            let expired = await Task.detached { await setup.expiredT3Hosts() }.value
+            let expired = await Task.detached { await setup.expiredT3Links() }.value
             checkingT3Links = false
             let current = self.state?.linuxClients ?? []
             let sessions = Dictionary(uniqueKeysWithValues: current.compactMap { client in client.t3Session.map { (client.host, $0) } })
-            expiredT3Hosts = expired.filter { sessions[$0] != nil }
+            expiredT3Hosts = expired.filter { sessions[$0.host] == $0.session }.map(\.host)
             notifyExpiredT3(sessions: sessions)
         }
     }
