@@ -29,9 +29,9 @@ public enum LoginItem {
     public static func onLaunch(bundleURL: URL, home: URL, alreadyApplied: Bool, status: Status) -> Action {
         guard !alreadyApplied, isInstalledApp(bundleURL, home: home) else { return .skip }
         switch status {
-        case .notRegistered: return .register
+        // macOS returns .notFound before an app has a Background Task Management record.
+        case .notRegistered, .notFound: return .register
         case .enabled, .requiresApproval: return .markHandled
-        case .notFound: return .skip
         }
     }
 }

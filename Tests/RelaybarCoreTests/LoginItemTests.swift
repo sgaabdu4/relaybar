@@ -21,11 +21,13 @@ import Testing
         #expect(LoginItem.onLaunch(bundleURL: systemApp, home: home, alreadyApplied: true, status: .notRegistered) == .skip)
         #expect(LoginItem.onLaunch(bundleURL: systemApp, home: home, alreadyApplied: false, status: .enabled) == .markHandled)
         #expect(LoginItem.onLaunch(bundleURL: systemApp, home: home, alreadyApplied: false, status: .requiresApproval) == .markHandled)
-        #expect(LoginItem.onLaunch(bundleURL: systemApp, home: home, alreadyApplied: false, status: .notFound) == .skip)
+        #expect(LoginItem.onLaunch(bundleURL: systemApp, home: home, alreadyApplied: false, status: .notFound) == .register)
+        #expect(LoginItem.onLaunch(bundleURL: systemApp, home: home, alreadyApplied: true, status: .notFound) == .skip)
 
         for skipped in [mountedDMG, downloads, translocated, devBuild, nested, traversal, notBundle] {
             #expect(LoginItem.isInstalledApp(skipped, home: home) == false, "\(skipped.path)")
             #expect(LoginItem.onLaunch(bundleURL: skipped, home: home, alreadyApplied: false, status: .notRegistered) == .skip)
+            #expect(LoginItem.onLaunch(bundleURL: skipped, home: home, alreadyApplied: false, status: .notFound) == .skip)
         }
     }
 }
