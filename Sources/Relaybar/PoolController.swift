@@ -17,6 +17,11 @@ final class PoolController: NSObject {
     private(set) var movedOffer: PoolJoinOffer?
     private let movedGap: TimeInterval = 300
     private var lastMovedScan = Date.distantPast
+    private let t3LinkGap: TimeInterval = 3600
+    private var lastT3LinkCheck = Date.distantPast
+    private var checkingT3Links = false
+    private(set) var expiredT3Hosts: [String] = []
+    private var notifiedExpiredT3: [String: String] = [:]
     private var lastSettle = Date.distantPast
     private var settling = false
     private var passwordSkipped = false
@@ -65,12 +70,14 @@ final class PoolController: NSObject {
                 await autoSwitch()
             }
             refresh(force: true)
+            checkT3Links(force: true)
         }
     }
 
     func tick() {
         refresh()
         scanIfDue()
+        checkT3Links()
     }
 
     func clearCache() {
@@ -80,6 +87,43 @@ final class PoolController: NSObject {
         reachable = true
         reachReason = nil
         statuses = [:]
+        expiredT3Hosts = []
+        notifiedExpiredT3 = [:]
+        lastT3LinkCheck = Date.distantPast
+    }
+
+    func clearExpiredT3(host: String) {
+        expiredT3Hosts.removeAll { $0 == host }
+        notifiedExpiredT3[host] = nil
+    }
+
+    func checkT3Links(force: Bool = false) {
+        guard T3Code.isInstalled, !busy, !checkingT3Links, let state, state.linuxClients.contains(where: { $0.t3Session != nil }) else {
+            if state?.linuxClients.contains(where: { $0.t3Session != nil }) != true { expiredT3Hosts = [] }
+            return
+        }
+        guard force || Date().timeIntervalSince(lastT3LinkCheck) >= t3LinkGap else { return }
+        lastT3LinkCheck = Date()
+        checkingT3Links = true
+        let setup = PoolSetup(env: environment())
+        Task {
+            let expired = await Task.detached { await setup.expiredT3Hosts() }.value
+            checkingT3Links = false
+            let current = self.state?.linuxClients ?? []
+            let sessions = Dictionary(uniqueKeysWithValues: current.compactMap { client in client.t3Session.map { (client.host, $0) } })
+            expiredT3Hosts = expired.filter { sessions[$0] != nil }
+            notifyExpiredT3(sessions: sessions)
+        }
+    }
+
+    private func notifyExpiredT3(sessions: [String: String]) {
+        guard !busy, !signing, !openingSignIn, session?.active != true else { return }
+        for host in expiredT3Hosts {
+            guard let id = sessions[host], notifiedExpiredT3[host] != id else { continue }
+            notifiedExpiredT3[host] = id
+            confirm(.t3Relink(host: host))
+            return
+        }
     }
 
     func menuOpened() {
@@ -308,6 +352,16 @@ final class PoolController: NSObject {
             subtitle(item, "Click to connect this Mac")
             return [item, .separator()]
         }
+        if !busy, T3Code.isInstalled, !expiredT3Hosts.isEmpty {
+            let items = expiredT3Hosts.map { host -> NSMenuItem in
+                let item = NSMenuItem(title: "Re-link T3 Code for \(host)", action: #selector(relinkT3Computer(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = host
+                subtitle(item, "T3 Code link expired. Click to re-link.", red: true)
+                return item
+            }
+            return items + [.separator()]
+        }
         guard !busy, state == nil, let offer = offers.first else { return [] }
         let item = NSMenuItem(title: "Use combined accounts", action: #selector(useOffer(_:)), keyEquivalent: "")
         item.target = self
@@ -373,7 +427,7 @@ final class PoolController: NSObject {
         if !computers.isEmpty {
             menu.addItem(.separator())
             menu.addItem(.sectionHeader(title: "Computers"))
-            for computer in computers { menu.addItem(computerItem(computer.host)) }
+            for computer in computers { menu.addItem(computerItem(computer)) }
         }
         menu.addItem(.separator())
         if state?.ssh != nil { menu.addItem(action("Add a computer…", #selector(addComputer))) }
@@ -393,13 +447,23 @@ final class PoolController: NSObject {
         return item
     }
 
-    private func computerItem(_ host: String) -> NSMenuItem {
+    private func computerItem(_ client: PoolLinuxClient) -> NSMenuItem {
+        let host = client.host
+        let menu = NSMenu()
+        if T3Code.isInstalled, client.canLinkT3 {
+            let relink = NSMenuItem(
+                title: client.t3Session != nil ? "Re-link T3 Code" : "Link T3 Code",
+                action: #selector(relinkT3Computer(_:)), keyEquivalent: "")
+            relink.target = self
+            relink.representedObject = host
+            menu.addItem(relink)
+        }
         let remove = NSMenuItem(title: "Remove \(host)…", action: #selector(removeComputer(_:)), keyEquivalent: "")
         remove.target = self
         remove.representedObject = host
-        let menu = NSMenu()
         menu.addItem(remove)
         let item = NSMenuItem(title: host, action: nil, keyEquivalent: "")
+        if expiredT3Hosts.contains(host) { subtitle(item, "T3 Code link expired", red: true) }
         item.submenu = menu
         return item
     }

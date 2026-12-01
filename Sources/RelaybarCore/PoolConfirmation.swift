@@ -2,6 +2,7 @@ public struct PoolConfirmation: Equatable, Sendable {
     public enum Action: Equatable, Sendable {
         case openT3
         case tailscale
+        case relinkT3(String)
         case undo
         case dismiss
     }
@@ -56,6 +57,12 @@ public struct PoolConfirmation: Equatable, Sendable {
         return make(
             title: "Your accounts now run on \(host ?? "this Mac")", detail: offer ? done + "\n" + askAway : done, offer: offer,
             primary: nil, secondary: nil, seconds: 12, warning: note)
+    }
+
+    public static func t3Relink(host: String) -> PoolConfirmation {
+        PoolConfirmation(
+            title: "T3 Code link expired for \(host)", detail: "Re-link to show its chats in T3 Code on this Mac.",
+            primary: .relinkT3(host), secondary: .dismiss, closesAfter: nil, warning: nil)
     }
 
     private static let askAway = "Use it away from home too?"

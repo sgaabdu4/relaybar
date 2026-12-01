@@ -36,6 +36,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
         reload()
         pool.start()
+        applyDefaultLoginItem()
         timer = Timer.scheduledTimer(withTimeInterval: idleInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -522,10 +523,37 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tint == .plain ? .systemGray : tint.color
     }
 
+    private func applyDefaultLoginItem() {
+        let defaults = UserDefaults.standard
+        let service = SMAppService.mainApp
+        let action = LoginItem.onLaunch(
+            bundleURL: Bundle.main.bundleURL, home: FileManager.default.homeDirectoryForCurrentUser,
+            alreadyApplied: defaults.bool(forKey: LoginItem.defaultAppliedKey), status: Self.loginStatus(service.status))
+        switch action {
+        case .register:
+            if (try? service.register()) != nil { defaults.set(true, forKey: LoginItem.defaultAppliedKey) }
+        case .markHandled:
+            defaults.set(true, forKey: LoginItem.defaultAppliedKey)
+        case .skip:
+            break
+        }
+    }
+
+    private static func loginStatus(_ status: SMAppService.Status) -> LoginItem.Status {
+        switch status {
+        case .notRegistered: .notRegistered
+        case .enabled: .enabled
+        case .requiresApproval: .requiresApproval
+        case .notFound: .notFound
+        @unknown default: .notFound
+        }
+    }
+
     @objc private func toggleLogin() {
         let service = SMAppService.mainApp
         do {
             if service.status == .enabled { try service.unregister() } else { try service.register() }
+            UserDefaults.standard.set(true, forKey: LoginItem.defaultAppliedKey)
         } catch {
             show("Could not change the login setting", error.localizedDescription)
         }

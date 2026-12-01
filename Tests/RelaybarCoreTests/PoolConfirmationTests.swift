@@ -92,4 +92,16 @@ import Testing
         #expect(note.detail == PoolMove.doneText(target: nil, computers: [], old: "oldbox", pending: true))
         #expect(note.warning == "Check this.")
     }
+
+    @Test func t3RelinkOfferStaysOpenWithRelinkAndNotNow() {
+        let note = PoolConfirmation.t3Relink(host: "workbox")
+        #expect(note.title == "T3 Code link expired for workbox")
+        #expect(note.detail == "Re-link to show its chats in T3 Code on this Mac.")
+        #expect(note.detail.contains("\n") == false)
+        #expect(note.detail.count <= 60)
+        #expect(note.primary == .relinkT3("workbox"))
+        #expect(note.secondary == .dismiss)
+        #expect(note.closesAfter == nil)
+        #expect(note.warning == nil)
+    }
 }

@@ -63,6 +63,7 @@ public struct PoolLinuxClient: Codable, Equatable, Sendable {
     public var createdFolders: [String] = []
     public var needsRepoint = false
     public var loginsReplaced: Bool { kept.contains { $0.edited } }
+    public var canLinkT3: Bool { t3Session != nil || t3Installed || t3Service || t3Binary != nil }
 
     public init(host: String, folders: [String] = [], linger: Bool = false) {
         self.host = host
