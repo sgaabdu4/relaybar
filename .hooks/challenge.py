@@ -6,13 +6,19 @@ import re
 import shlex
 import subprocess
 import tempfile
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from change_size import size_verdict
+from change_size import _committed_change, size_verdict
 from models import HOSTS, challenge_order_for, cli_flags, trusted_base_ref
-from plans import default_branch_point
+from plan_tests import plan_text_unchanged
+from plans import _git_output, default_branch_point, is_plan_path, plan_status
 from process_group import run_in_group
+
+if TYPE_CHECKING:
+    from shipping import ShippingPolicy
 
 TIMEOUT_SECONDS = 1800
 VERDICTS = {"VERDICT: clean": "clean", "VERDICT: findings": "findings"}
@@ -231,15 +237,74 @@ def earlier_reviews(root: Path, revision: str) -> list[tuple[str, str, str]]:
     return [(commit, *found[commit]) for commit in found]
 
 
+def _blob_text(root: Path, revision: str, name: str) -> str | None:
+    spec = f"{revision}:{name}"
+    result = subprocess.run(
+        ["git", "cat-file", "blob", spec],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    return result.stdout if result.returncode == 0 else None
+
+
+def _plan_diff_entries(
+    status: Sequence[str],
+) -> tuple[list[tuple[str, str]], list[str]]:
+    kept: list[tuple[str, str]] = []
+    deleted: list[str] = []
+    for kind, name in zip(status[0::2], status[1::2], strict=False):
+        if not name or not is_plan_path(Path(name)):
+            continue
+        if kind[:1] == "D":
+            deleted.append(name)
+        else:
+            kept.append((kind, name))
+    return kept, deleted
+
+
+def _deleted_plan_blobs(
+    root: Path,
+    point: str,
+    changed: Sequence[tuple[str, str]],
+    deleted: Sequence[str],
+) -> list[str]:
+    if not deleted or not any(kind[:1] == "A" for kind, _ in changed):
+        return []
+    return [
+        blob for old in deleted if (blob := _blob_text(root, point, old)) is not None
+    ]
+
+
+def _is_unedited_plan(
+    root: Path,
+    point: str,
+    kind: str,
+    name: str,
+    after: str,
+    deleted_blobs: Sequence[str],
+) -> bool:
+    if kind[:1] == "A":
+        return any(plan_text_unchanged(old, after) for old in deleted_blobs)
+    return plan_text_unchanged(_blob_text(root, point, name), after)
+
+
 def declined_findings(root: Path, point: str, revision: str) -> list[str]:
     """The `finding :: reason` part of each `Review declined:` line in the plans this branch changes."""
-    names = git_text(root, "diff", "--name-only", point, revision).splitlines()
+    raw = git_text(
+        root, "diff", "--name-status", "--no-renames", "-z", point, revision
+    ).split("\0")
+    changed, deleted = _plan_diff_entries(raw)
+    deleted_blobs = _deleted_plan_blobs(root, point, changed, deleted)
     prefix = "Review declined:"
     lines = [
         line.strip().lstrip("-* ").strip()
-        for name in names
-        if Path(name).name == "PLAN.md" and (root / name).is_file()
-        for line in (root / name).read_text(errors="replace").splitlines()
+        for kind, name in changed
+        if (text := _blob_text(root, revision, name)) is not None
+        and not _is_unedited_plan(root, point, kind, name, text, deleted_blobs)
+        for line in text.splitlines()
     ]
     return [
         line.removeprefix(prefix).strip()
@@ -461,15 +526,21 @@ def challenge(root: Path, base: str | None, host: str | None) -> int:
     return 1 if outcome.startswith("not done") else 0
 
 
-def unanswered_findings(root: Path, record: dict[str, str], revision: str) -> list[str]:
+def unanswered_findings(
+    root: Path,
+    record: dict[str, str],
+    revision: str,
+    *,
+    point: str | None = None,
+) -> list[str]:
     """The `file:line` of each finding in the reviewer's text that no `Review declined:` line in the plans names."""
     output = Path(record.get("output", ""))
     text = output.read_text(errors="replace") if output.is_file() else ""
     found = dict.fromkeys(
         match[1] for line in text.splitlines() if (match := FINDING_START.match(line))
     )
-    point = default_branch_point(root)
-    declined = declined_findings(root, point, revision) if point else []
+    branch_start = default_branch_point(root) if point is None else point
+    declined = declined_findings(root, branch_start, revision) if branch_start else []
     if not found:
         return [] if declined else ["findings that name no file and line"]
     answered = {
@@ -480,9 +551,15 @@ def unanswered_findings(root: Path, record: dict[str, str], revision: str) -> li
     return [item for item in found if item not in answered]
 
 
-def shipping_note(root: Path, revision: str) -> str | None:
+def shipping_note(
+    root: Path,
+    revision: str,
+    *,
+    point: str | None = None,
+    verdict: tuple[bool, str] | None = None,
+) -> str | None:
     """The line shipping prints for a big change; raises when its review is missing."""
-    small, reason = size_verdict(root)
+    small, reason = size_verdict(root) if verdict is None else verdict
     if small:
         return None
     path = store(root, revision).with_suffix(".json")
@@ -492,16 +569,16 @@ def shipping_note(root: Path, revision: str) -> str | None:
             "review. Run `python3 .hooks/hard-eng.py challenge` first."
         )
     record = json.loads(path.read_text())
-    point = default_branch_point(root)
-    if point is not None and record.get("covers") != point:
+    branch_start = default_branch_point(root) if point is None else point
+    if branch_start is not None and record.get("covers") != branch_start:
         raise ValueError(
             f"This change is big ({reason}) and the review of revision {revision} does not "
-            f"cover the whole branch from {point}. Run `python3 .hooks/hard-eng.py challenge` first."
+            f"cover the whole branch from {branch_start}. Run `python3 .hooks/hard-eng.py challenge` first."
         )
     if record["outcome"].startswith("not done"):
         return f"independent review {record['outcome']}"
     if record["outcome"] == "findings" and (
-        open_findings := unanswered_findings(root, record, revision)
+        open_findings := unanswered_findings(root, record, revision, point=branch_start)
     ):
         raise ValueError(
             f"The independent review of revision {revision} found problems that nothing answers: "
@@ -513,3 +590,143 @@ def shipping_note(root: Path, revision: str) -> str | None:
     if fresh := record.get("fresh"):
         return f"{fresh_review(record['reviewer']).capitalize()} (other agents failed: {fresh}): {record['outcome']}"
     return f"Independent review by {record['reviewer']}: {record['outcome']}"
+
+
+EXCLUDED_PUSH_BRANCHES = frozenset(
+    {
+        "refs/heads/main",
+        "refs/heads/master",
+        "refs/heads/develop",
+        "refs/heads/hard-eng/update",
+    }
+)
+
+
+def _is_shallow(root: Path) -> bool:
+    try:
+        return git_text(root, "rev-parse", "--is-shallow-repository") == "true"
+    except (subprocess.CalledProcessError, OSError):
+        return False
+
+
+def _has_complete_plan_at(root: Path, revision: str) -> bool:
+    try:
+        top = _git_output(root, "ls-tree", "--name-only", "-z", revision).split("\0")
+    except (subprocess.CalledProcessError, OSError):
+        return True
+    candidates = [name for name in top if name and is_plan_path(Path(name))]
+    if "features" in top:
+        try:
+            nested = _git_output(
+                root, "ls-tree", "-r", "--name-only", "-z", revision, "--", "features"
+            ).split("\0")
+        except (subprocess.CalledProcessError, OSError):
+            return True
+        candidates.extend(name for name in nested if name and is_plan_path(Path(name)))
+    return any(
+        (text := _blob_text(root, revision, name)) is not None
+        and plan_status(text) == "Complete"
+        for name in candidates
+    )
+
+
+def _check_shallow_boundary(root: Path, revision: str, base_branch: str) -> None:
+    if _is_shallow(root) and _has_complete_plan_at(root, revision):
+        raise ValueError(
+            "Cannot verify branch history for challenge on a shallow clone; "
+            "run `git fetch --unshallow` and "
+            f"`git fetch origin {base_branch}:refs/remotes/origin/{base_branch}` first."
+        )
+
+
+def branch_point(
+    root: Path,
+    revision: str,
+    base_branch: str,
+    resolve_base_tip: Callable[[], str | None] | None = None,
+) -> str | None:
+    """Local merge base of `revision` with `origin/<base_branch>`, `<base_branch>`, or lazily resolved release base tip."""
+    for reference in (f"origin/{base_branch}", base_branch):
+        try:
+            point = git_text(root, "merge-base", revision, reference)
+        except (subprocess.CalledProcessError, OSError):
+            continue
+        return None if point == revision else point
+    if resolve_base_tip is not None:
+        try:
+            tip = resolve_base_tip()
+        except (subprocess.CalledProcessError, OSError, ValueError):
+            tip = None
+        if tip is not None:
+            try:
+                point = git_text(root, "merge-base", revision, tip)
+            except (subprocess.CalledProcessError, OSError):
+                pass
+            else:
+                return None if point == revision else point
+    _check_shallow_boundary(root, revision, base_branch)
+    return None
+
+
+def _has_clean_challenge(root: Path, revision: str, point: str) -> bool:
+    path = store(root, revision).with_suffix(".json")
+    if not path.is_file():
+        return False
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(record, dict)
+        and record.get("outcome") == "clean"
+        and record.get("covers") == point
+        and isinstance(record.get("reviewer"), str)
+    )
+
+
+def _edited_complete_plan(
+    root: Path,
+    point: str,
+    revision: str,
+    kind: str,
+    name: str,
+    deleted_blobs: Sequence[str],
+) -> bool:
+    after = _blob_text(root, revision, name)
+    if after is None or plan_status(after) != "Complete":
+        return False
+    return not _is_unedited_plan(root, point, kind, name, after, deleted_blobs)
+
+
+def enforce_push_challenge(
+    root: Path,
+    revision: str,
+    target: str,
+    policy: "ShippingPolicy",
+    base: str | None,
+    resolve_base_tip: Callable[[], str | None] | None = None,
+) -> None:
+    """Refuse pushing a big change with an edited Complete plan unless `challenge` passed for `revision`."""
+    if (
+        set(revision) == {"0"}
+        or base is None
+        or not target.startswith("refs/heads/")
+        or target in EXCLUDED_PUSH_BRANCHES
+        or target == f"refs/heads/{policy['base']}"
+    ):
+        return
+    point = branch_point(root, revision, policy["base"], resolve_base_tip)
+    if point is None or _has_clean_challenge(root, revision, point):
+        return
+    status, counts = _committed_change(root, point, revision)
+    changed_plans, deleted_plans = _plan_diff_entries(status)
+    deleted_blobs = _deleted_plan_blobs(root, point, changed_plans, deleted_plans)
+    if not changed_plans or not any(
+        _edited_complete_plan(root, point, revision, kind, name, deleted_blobs)
+        for kind, name in changed_plans
+    ):
+        return
+    verdict = size_verdict(root, revision=revision, point=point, diff=(status, counts))
+    if verdict[0]:
+        return
+    shipping_note(root, revision, point=point, verdict=verdict)
