@@ -1308,9 +1308,11 @@ extension PoolJoinTests {
         badHost.t3Session = "sess-badhost"
         var unlinked = PoolLinuxClient(host: "box-unlinked")
         unlinked.t3Installed = true
+        var legacyEntries = PoolLinuxClient(host: "box-entries")
+        legacyEntries.t3Entries = true
         let plain = PoolLinuxClient(host: "box-plain")
 
-        #expect(active.canLinkT3 && expired.canLinkT3 && unlinked.canLinkT3 && !plain.canLinkT3)
+        #expect(active.canLinkT3 && expired.canLinkT3 && unlinked.canLinkT3 && legacyEntries.canLinkT3 && !plain.canLinkT3)
         #expect(PoolJoin.t3Path(for: active) == "/usr/local/bin/t3")
         #expect(PoolJoin.t3Path(for: unsafePath) == "$HOME/.local/bin/t3")
         #expect(PoolJoin.t3Path(for: traversalPath) == "$HOME/.local/bin/t3")
