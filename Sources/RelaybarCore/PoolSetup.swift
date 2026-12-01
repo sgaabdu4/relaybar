@@ -10,6 +10,7 @@ public enum PoolSetupError: Error, Equatable, LocalizedError {
     case notCombining
     case hubIsThisMac
     case accessKeyMissing
+    case computerNotFound(String)
 
     public var errorDescription: String? {
         switch self {
@@ -26,6 +27,8 @@ public enum PoolSetupError: Error, Equatable, LocalizedError {
                 "The helper runs on this Mac, and other computers cannot reach it from here. Combine accounts on a home computer to use them on other computers."
         case .accessKeyMissing:
             return "Relaybar cannot read the access key from the Keychain. Choose Stop combining, then combine your accounts again."
+        case .computerNotFound(let host):
+            return "Relaybar does not track \(host). Add it first, then try again."
         case .helperNotConfirmed(let host):
             return
                 "Something other than the helper from \(host) answered. Nothing was kept. Check that the helper runs on \(host), then try again."
@@ -200,6 +203,43 @@ public struct PoolSetup: Sendable {
         let removal = PoolJoin.forgetLinuxClient(client, hubRoutes: state.hubRoutes, run: env.run)
         try dropComputer(host: host)
         return removal
+    }
+
+    public func expiredT3Hosts() async -> [String] {
+        guard let state = PoolState.load(env.paths) else { return [] }
+        let clients = state.linuxClients.filter { $0.t3Session != nil && (try? PoolHubPicker.validate($0.host)) != nil }
+        guard !clients.isEmpty else { return [] }
+        let run = env.run
+        return await withTaskGroup(of: (Int, String?).self) { group in
+            for (index, client) in clients.enumerated() {
+                group.addTask {
+                    let status = PoolJoin.t3LinkStatus(PoolRemote(host: client.host, run: run), client: client)
+                    return (index, status == .expired ? client.host : nil)
+                }
+            }
+            var expired: [(Int, String)] = []
+            for await (index, host) in group { if let host { expired.append((index, host)) } }
+            return expired.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+    }
+
+    @discardableResult
+    public func relinkT3(host typed: String, hooks: PoolAddHooks? = nil) async throws -> PoolT3RelinkResult {
+        guard let state = PoolState.load(env.paths) else { throw PoolSetupError.notCombining }
+        let host = try PoolHubPicker.validate(typed)
+        guard let client = state.linuxClients.first(where: { $0.host == host }) else { throw PoolSetupError.computerNotFound(host) }
+        let remote = PoolRemote(host: host, run: env.run)
+        let result = try await PoolJoin.relinkT3(remote, client: client, hooks: hooks ?? PoolAddHooks(pause: env.pause))
+        if case .linked(let newSession) = result, let newSession,
+            var latest = PoolState.load(env.paths),
+            let index = latest.linuxClients.firstIndex(where: { $0.host == host })
+        {
+            let previous = latest.linuxClients[index]
+            latest.linuxClients[index].t3Session = newSession
+            try latest.save(env.paths)
+            if let old = previous.t3Session, old != newSession { _ = PoolJoin.revokeT3Link(remote, client: previous) }
+        }
+        return result
     }
 
     private func dropComputer(host: String) throws {

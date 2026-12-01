@@ -1286,6 +1286,196 @@ extension PoolJoinTests {
         #expect(PoolInstallSite.codex.url == "https://chatgpt.com/codex/install.sh")
         #expect(PoolTailscaleComputer.installURL == "https://tailscale.com/install.sh")
     }
+
+    @Test func checksWhetherAT3CodeLinkExpiredWithoutFalsePositives() async throws {
+        let harness = try Harness()
+        var active = PoolLinuxClient(host: "box-active")
+        active.t3Session = "sess-active"
+        active.t3Binary = "/usr/local/bin/t3"
+        var expired = PoolLinuxClient(host: "box-expired")
+        expired.t3Session = "sess-expired"
+        var offline = PoolLinuxClient(host: "box-offline")
+        offline.t3Session = "sess-offline"
+        var badJSON = PoolLinuxClient(host: "box-badjson")
+        badJSON.t3Session = "sess-bad"
+        var unsafePath = PoolLinuxClient(host: "box-unsafe")
+        unsafePath.t3Session = "sess-unsafe"
+        unsafePath.t3Binary = "/usr/bin/t3; rm -rf /"
+        var traversalPath = PoolLinuxClient(host: "box-traversal")
+        traversalPath.t3Session = "sess-trav"
+        traversalPath.t3Binary = "/usr/local/../bin/t3"
+        var badHost = PoolLinuxClient(host: "-oProxyCommand=evil")
+        badHost.t3Session = "sess-badhost"
+        var unlinked = PoolLinuxClient(host: "box-unlinked")
+        unlinked.t3Installed = true
+        let plain = PoolLinuxClient(host: "box-plain")
+
+        #expect(active.canLinkT3 && expired.canLinkT3 && unlinked.canLinkT3 && !plain.canLinkT3)
+        #expect(PoolJoin.t3Path(for: active) == "/usr/local/bin/t3")
+        #expect(PoolJoin.t3Path(for: unsafePath) == "$HOME/.local/bin/t3")
+        #expect(PoolJoin.t3Path(for: traversalPath) == "$HOME/.local/bin/t3")
+        #expect(PoolJoin.t3Shell(for: unsafePath) == "\"$HOME/.local/bin/t3\"")
+
+        var state = PoolState(ssh: "homebox")
+        state.linuxClients = [active, expired, offline, badJSON, unsafePath, badHost, unlinked, plain]
+        try state.save(harness.paths)
+
+        harness.recorder.respond = { command in
+            guard command.executable == "/usr/bin/ssh" else { return CommandResult() }
+            let host = command.arguments.drop(while: { $0 != "--" }).dropFirst().first ?? ""
+            switch host {
+            case "box-active":
+                return CommandResult(output: #"[{"sessionId":"sess-active","client":{"label":"Relaybar"}}]"#)
+            case "box-expired":
+                return CommandResult(output: #"[{"sessionId":"other-mac","client":{"label":"Relaybar"}}]"#)
+            case "box-offline":
+                return CommandResult(status: 255, error: "Connection timed out")
+            case "box-badjson":
+                return CommandResult(output: "not-json\n")
+            case "box-unsafe":
+                return CommandResult(output: "[]")
+            default:
+                return CommandResult()
+            }
+        }
+
+        let setup = PoolSetup(env: harness.env())
+        let found = await setup.expiredT3Hosts()
+        #expect(found == ["box-expired", "box-unsafe"])
+        #expect(
+            harness.recorder.commands.contains {
+                $0.arguments.contains("box-active") && plainScript($0).contains("\"/usr/local/bin/t3\" auth session list --json")
+            })
+        #expect(
+            harness.recorder.commands.contains {
+                $0.arguments.contains("box-unsafe") && plainScript($0).contains("\"$HOME/.local/bin/t3\" auth session list --json")
+            })
+        #expect(!harness.recorder.commands.contains { $0.arguments.contains("-oProxyCommand=evil") })
+        #expect(!harness.recorder.commands.contains { $0.arguments.contains("box-unlinked") })
+        #expect(!harness.recorder.commands.contains { $0.arguments.contains("box-plain") })
+        #expect(PoolJoin.t3LinkStatus(PoolRemote(host: "box-unlinked", run: harness.recorder.runner), client: unlinked) == .unknown)
+    }
+
+    @Test func relinksAnExpiredT3CodeSessionAndUpdatesPoolStateSafely() async throws {
+        let harness = try Harness()
+        let setup = PoolSetup(env: harness.env())
+
+        let missingState = await #expect(throws: PoolSetupError.self) { try await setup.relinkT3(host: "workbox") }
+        #expect(missingState == .notCombining)
+
+        var state = PoolState(ssh: "homebox")
+        state.order = ["claude": ["a@example.com"]]
+        state.steps = [.remoteHelper, .linuxClient]
+        var client = PoolLinuxClient(host: "workbox")
+        client.t3Installed = true
+        client.t3Session = "old-session"
+        state.linuxClients = [client]
+        try state.save(harness.paths)
+
+        let unknownHost = await #expect(throws: PoolSetupError.self) { try await setup.relinkT3(host: "other") }
+        #expect(unknownHost == .computerNotFound("other"))
+        #expect(unknownHost?.errorDescription?.contains("other") == true)
+
+        let watch = Watch([.confirms(2)])
+        let opens = Opens()
+        let log = AddLog()
+        let paths = harness.paths
+        harness.recorder.respond = { command in
+            guard command.executable == "/usr/bin/ssh" else { return CommandResult() }
+            let text = remoteScript(command)
+            if text.contains("auth session list --json") { return CommandResult(output: watch.sessions()) }
+            if text.contains("auth pairing list --json") { return CommandResult(output: watch.pairings()) }
+            if text.contains("pair --label") {
+                watch.pairStarted()
+                if var concurrent = PoolState.load(paths) {
+                    concurrent.pausing = ["claude:a@example.com"]
+                    try? concurrent.save(paths)
+                }
+                return CommandResult(output: FakeClientHost.pairOutput)
+            }
+            return CommandResult()
+        }
+        let hooks = PoolAddHooks(
+            plan: log.hooks.plan, report: log.hooks.report, pair: { opens.add($0) }, linkFailed: { _ in false }, pause: { _ in })
+        let linked = try await setup.relinkT3(host: "workbox", hooks: hooks)
+        #expect(linked == .linked(session: "s-1"))
+        #expect(log.plan == [.link])
+        #expect(log.last(.link) == .done)
+        #expect(opens.urls.map(\.scheme) == ["t3code"])
+        let saved = try #require(PoolState.load(harness.paths))
+        #expect(saved.linuxClients.first?.t3Session == "s-1")
+        #expect(saved.pausing == ["claude:a@example.com"])
+        #expect(saved.order == ["claude": ["a@example.com"]])
+        #expect(harness.recorder.commands.map(plainScript).contains { $0.contains("auth session revoke 'old-session'") })
+
+        let failRecorder = Recorder()
+        failRecorder.respond = { command in
+            let text = remoteScript(command)
+            if text.contains("auth session list --json") { return CommandResult(output: "[]") }
+            if text.contains("pair --label") { return CommandResult(output: "no link\n") }
+            return CommandResult()
+        }
+        let failSetup = PoolSetup(
+            env: PoolEnvironment(
+                home: harness.home.root, uid: 501, run: failRecorder.runner, http: harness.http.client, trash: { _ in },
+                script: harness.script, t3Installed: true, pause: { _ in }))
+        let failLog = AddLog()
+        let notLinked = try await failSetup.relinkT3(
+            host: "workbox",
+            hooks: PoolAddHooks(plan: failLog.hooks.plan, report: failLog.hooks.report, linkFailed: { _ in false }, pause: { _ in }))
+        #expect(notLinked == .notLinked)
+        #expect(failLog.last(.link) == .problem("Not linked"))
+        #expect(PoolState.load(harness.paths)?.linuxClients.first?.t3Session == "s-1")
+
+        let cancelWatch = Watch([.never])
+        let box = TaskBox()
+        let cancelRecorder = Recorder()
+        cancelRecorder.respond = { command in
+            let text = remoteScript(command)
+            if text.contains("auth session list --json") { return CommandResult(output: cancelWatch.sessions()) }
+            if text.contains("auth pairing list --json") { return CommandResult(output: cancelWatch.pairings()) }
+            if text.contains("pair --label") {
+                cancelWatch.pairStarted()
+                return CommandResult(output: FakeClientHost.pairOutput)
+            }
+            return CommandResult()
+        }
+        let cancelSetup = PoolSetup(
+            env: PoolEnvironment(
+                home: harness.home.root, uid: 501, run: cancelRecorder.runner, http: harness.http.client, trash: { _ in },
+                script: harness.script, t3Installed: true, pause: { _ in }))
+        let task = Task {
+            try await cancelSetup.relinkT3(
+                host: "workbox",
+                hooks: PoolAddHooks(
+                    report: { stage, stageState in if stage == .link, stageState == .yourTurn { box.cancel() } },
+                    pause: { _ in try? await Task.sleep(nanoseconds: 10_000_000) }))
+        }
+        box.set { task.cancel() }
+        let cancelled = try await task.value
+        #expect(cancelled == .notLinked)
+        #expect(PoolState.load(harness.paths)?.linuxClients.first?.t3Session == "s-1")
+
+        let stoppedWatch = Watch([.confirms(1)])
+        let stopRecorder = Recorder()
+        stopRecorder.respond = { command in
+            let text = remoteScript(command)
+            if text.contains("auth session list --json") { return CommandResult(output: stoppedWatch.sessions()) }
+            if text.contains("auth pairing list --json") { return CommandResult(output: stoppedWatch.pairings()) }
+            if text.contains("pair --label") {
+                stoppedWatch.pairStarted()
+                PoolFile.remove(paths.state)
+                return CommandResult(output: FakeClientHost.pairOutput)
+            }
+            return CommandResult()
+        }
+        let stopSetup = PoolSetup(
+            env: PoolEnvironment(
+                home: harness.home.root, uid: 501, run: stopRecorder.runner, http: harness.http.client, trash: { _ in },
+                script: harness.script, t3Installed: true, pause: { _ in }))
+        _ = try await stopSetup.relinkT3(host: "workbox", hooks: PoolAddHooks(pause: { _ in }))
+        #expect(PoolState.load(harness.paths) == nil)
+    }
 }
 
 final class Tally: @unchecked Sendable {

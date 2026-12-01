@@ -157,6 +157,7 @@ extension PoolController {
         switch action {
         case .openT3: Toast.Choice(title: "Open T3 Code", run: { T3Code.open() })
         case .tailscale: Toast.Choice(title: "Set Up Tailscale…", run: { [weak self] in self?.setUpTailscale() })
+        case .relinkT3(let host): Toast.Choice(title: "Re-link", run: { [weak self] in self?.startRelinkT3(host) })
         case .undo: Toast.Choice(title: "Undo", run: { [weak self] in self?.undoCombining() })
         case .dismiss: Toast.Choice(title: "Not Now", run: { [weak self] in afterNotNow.map { self?.confirm($0) } })
         case nil: nil
@@ -462,7 +463,50 @@ extension PoolController {
         }
         panel.close()
         guard worked, let added else { return }
+        clearExpiredT3(host: host)
         PoolDialogs.addedComputer(host: host, result: added)
+    }
+
+    @objc func relinkT3Computer(_ sender: NSMenuItem) {
+        guard let host = sender.representedObject as? String else { return }
+        startRelinkT3(host)
+    }
+
+    func startRelinkT3(_ host: String) {
+        guard isFree else { return }
+        Task { await performRelinkT3(host) }
+    }
+
+    private func performRelinkT3(_ host: String) async {
+        busy = true
+        defer { busy = false }
+        let title = "Re-linking \(host)"
+        let panel = PoolAddPanel(host: host, hub: hostName, title: title)
+        panel.show()
+        let setup = PoolSetup(env: environment())
+        let hooks = PoolAddHooks(
+            plan: { stages in DispatchQueue.main.async { MainActor.assumeIsolated { panel.plan(stages) } } },
+            report: { stage, stageState in DispatchQueue.main.async { MainActor.assumeIsolated { panel.set(stage, stageState) } } },
+            pair: { link in
+                guard PoolJoin.isPairLink(link) else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        panel.rememberPairLink(link)
+                        _ = NSWorkspace.shared.open(link)
+                    }
+                }
+            },
+            linkFailed: { name in await MainActor.run { PoolDialogs.linkFailed(host: name) } })
+        var outcome: PoolT3RelinkResult?
+        let worked = await attempt(host: host, title: title, panel: panel) {
+            let work = Task.detached { try await setup.relinkT3(host: host, hooks: hooks) }
+            panel.onCancel = { work.cancel() }
+            outcome = try await work.value
+        }
+        panel.close()
+        guard worked, case .linked = outcome else { return }
+        clearExpiredT3(host: host)
+        app.note("\(host) is linked to T3 Code", "Its chats can now connect from this Mac.", mark: .saved, closesAfter: 5)
     }
 
     @objc func removeComputer(_ sender: NSMenuItem) {
@@ -501,6 +545,7 @@ extension PoolController {
             }
         }
         panel.close()
+        clearExpiredT3(host: host)
         if removal?.hubKeyProblem != nil { showKeysLeft(hub: state?.ssh ?? "the home computer", names: [host]) }
         if removal?.lingerStays == true { await releaseLinger([host]) }
         if removal?.t3LinkStays == true { showT3LinkStays([host]) }

@@ -90,12 +90,12 @@ final class PoolAddPanel: NSObject, PoolWorkPanel {
     private var link: URL?
     var onCancel: () -> Void = {}
 
-    init(host: String, hub: String) {
+    init(host: String, hub: String, title: String? = nil) {
         self.host = host
         self.hub = hub
         super.init()
         panel.level = .floating
-        panel.title = "Setting up \(host)"
+        panel.title = title ?? "Setting up \(host)"
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         steps.orientation = .vertical
@@ -117,15 +117,29 @@ final class PoolAddPanel: NSObject, PoolWorkPanel {
         waitText.textColor = .secondaryLabelColor
         for button in [copy, again, cancel] {
             button.controlSize = .small
-            button.bezelStyle = .rounded
+            button.isBordered = false
+            button.wantsLayer = true
+            button.layer?.cornerRadius = 5
             button.target = self
+            button.widthAnchor.constraint(equalToConstant: 82).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 22).isActive = true
         }
+        for button in [copy, cancel] {
+            button.layer?.borderWidth = 1
+            button.layer?.borderColor = NSColor.separatorColor.cgColor
+            button.contentTintColor = .labelColor
+        }
+        again.layer?.backgroundColor = Theme.primaryButtonFill.cgColor
+        again.attributedTitle = NSAttributedString(
+            string: "Open Again",
+            attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: Theme.primaryButtonText])
+        again.keyEquivalent = "\r"
         copy.action = #selector(copyPressed)
         again.action = #selector(againPressed)
         cancel.action = #selector(cancelPressed)
         let gap = NSView()
         gap.setContentHuggingPriority(.init(1), for: .horizontal)
-        waiting.setViews([waitText, gap, copy, again, cancel], in: .leading)
+        waiting.setViews([waitText, gap, cancel, copy, again], in: .leading)
         waiting.orientation = .horizontal
         waiting.alignment = .centerY
         waiting.spacing = 6
@@ -211,10 +225,18 @@ final class PoolAddPanel: NSObject, PoolWorkPanel {
     }
 
     func show() {
+        refreshButtonColors()
         resize()
         if !panel.isVisible { panel.center() }
         NSApp.activate()
         panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func refreshButtonColors() {
+        panel.effectiveAppearance.performAsCurrentDrawingAppearance {
+            for button in [copy, cancel] { button.layer?.borderColor = NSColor.separatorColor.cgColor }
+            again.layer?.backgroundColor = Theme.primaryButtonFill.cgColor
+        }
     }
 
     func showSetup(title: String, message: String) {

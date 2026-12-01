@@ -127,9 +127,19 @@ struct PoolClientProbe {
     private func path(after prefix: String) -> String? {
         guard let line = lines.first(where: { $0.hasPrefix(prefix) }) else { return nil }
         let path = String(line.dropFirst(prefix.count))
-        let safe = path.hasPrefix("/") && path.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "/._-+".contains($0)) }
-        return safe ? path : nil
+        return PoolJoin.isSafeT3Path(path) ? path : nil
     }
+}
+
+public enum PoolT3LinkStatus: Equatable, Sendable {
+    case active
+    case expired
+    case unknown
+}
+
+public enum PoolT3RelinkResult: Equatable, Sendable {
+    case linked(session: String?)
+    case notLinked
 }
 
 extension PoolJoin {
@@ -292,10 +302,46 @@ extension PoolJoin {
         }
     }
 
+    static func isSafeT3Path(_ path: String) -> Bool {
+        path.hasPrefix("/") && !path.split(separator: "/").contains("..")
+            && path.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "/._-+".contains($0)) }
+    }
+
+    static func t3Path(for client: PoolLinuxClient) -> String {
+        if let binary = client.t3Binary, isSafeT3Path(binary) { return binary }
+        return "$HOME/.local/bin/t3"
+    }
+
+    static func t3Shell(for client: PoolLinuxClient) -> String {
+        if let binary = client.t3Binary, isSafeT3Path(binary) { return Shell.quote(binary) }
+        return "\"$HOME/.local/bin/t3\""
+    }
+
+    static func t3LinkStatus(_ remote: PoolRemote, client: PoolLinuxClient) -> PoolT3LinkStatus {
+        guard let id = client.t3Session, !id.isEmpty else { return .unknown }
+        guard let sessions = t3Sessions(remote, t3: t3Path(for: client)) else { return .unknown }
+        return sessions[id] != nil ? .active : .expired
+    }
+
+    static func relinkT3(_ remote: PoolRemote, client: PoolLinuxClient, hooks: PoolAddHooks) async throws -> PoolT3RelinkResult {
+        hooks.plan([.link])
+        hooks.report(.link, .working)
+        let outcome: PairOutcome
+        do { outcome = try await pair(remote, t3: t3Path(for: client), hooks: hooks) } catch is CancellationError { outcome = .notLinked }
+        switch outcome {
+        case .linked(let session):
+            hooks.report(.link, .done)
+            return .linked(session: session)
+        case .notLinked:
+            hooks.report(.link, .problem("Not linked"))
+            return .notLinked
+        }
+    }
+
     static func revokeT3Link(_ remote: PoolRemote, client: PoolLinuxClient) -> Bool {
         guard let id = client.t3Session else { return true }
         let safe = id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }
-        let binary = client.t3Binary.map { Shell.quote($0) } ?? "\"$HOME/.local/bin/t3\""
+        let binary = t3Shell(for: client)
         guard safe else { return false }
         let script = "t3=\(binary); if [ -x \"$t3\" ]; then \"$t3\" auth session revoke \(Shell.quote(id)) </dev/null; fi"
         return remote.run(PoolSSH.command(host: remote.host, script: script, limit: 60)).succeeded
