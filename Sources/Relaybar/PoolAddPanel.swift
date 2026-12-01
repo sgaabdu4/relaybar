@@ -112,6 +112,7 @@ final class PoolAddPanel: NSObject, PoolWorkPanel {
         box.borderWidth = 1
         box.borderColor = .separatorColor
         box.fillColor = .controlBackgroundColor
+        box.contentViewMargins = .zero
         box.contentView = list
         waitText.font = .systemFont(ofSize: 12)
         waitText.textColor = .secondaryLabelColor
@@ -196,7 +197,7 @@ final class PoolAddPanel: NSObject, PoolWorkPanel {
         }
         if stage == .link {
             rows[stage]?.retitle(state == .yourTurn ? "Confirm in T3 Code" : title(stage))
-            if state == .yourTurn { showWaiting("Waiting for you in T3 Code", copyable: false) } else { hideSignIn() }
+            if state == .yourTurn { showWaiting("", copyable: false) } else { hideSignIn() }
         }
         resize()
     }
@@ -213,6 +214,7 @@ final class PoolAddPanel: NSObject, PoolWorkPanel {
 
     private func showWaiting(_ text: String, copyable: Bool) {
         waitText.stringValue = text
+        waitText.isHidden = text.isEmpty
         copy.isHidden = !copyable
         waiting.isHidden = false
         rule.isHidden = false
