@@ -23,6 +23,8 @@ Single source: `PoolJoin.t3Path(for:)` in `Sources/RelaybarCore/PoolClientInstal
 Blockers: None.
 Handoff: Approval
 Authority: Autonomous mode approved by user on 2026-12-01 with explicit choices: Relaybar menu bar note + menu actions (no macOS Notification Center permission prompt), least-clicks flow, automatic Login Item registration on first launch from Applications, autonomous execution through plan/preview/build/verification, and delivery via PR, merge to `main`, and local install (`./build.sh --install`).
+Review declined: Revoking a freshly confirmed session on mid-poll Cancel :: Clicking Cancel in Relaybar must return immediately without mutating `pool.json` or issuing extra blocking SSH revocations; once T3 Code Desktop already holds the pairing link, a user who clicks Confirm in T3 Code at or after Cancel creates a session on the server regardless, which T3 Code Settings manages directly.
+Review declined: Showing Link T3 Code for legacy pre-update computers with no saved T3 metadata :: Older `pool.json` entries where T3 pairing was skipped have no saved T3 binary, install, service, or session fields, so Relaybar cannot distinguish them from non-T3 Linux machines without probing every computer over SSH on menu open; showing Link T3 Code only when T3 metadata exists (`canLinkT3`) avoids cluttering non-T3 computers with a broken action.
 
 ## Acceptance + steps
 
