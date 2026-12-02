@@ -78,7 +78,16 @@ struct PoolAPITests {
                         [
                             "name": "codex-cred-quota.json", "auth_index": "idx-1", "provider": "codex", "email": "a@example.com",
                             "disabled": false, "status": "error", "requires_sign_in": false, "quota_blocked": true,
-                            "cooldowns": [["scope": "credential", "reason": "credential_quota", "remaining_seconds": 1200]],
+                            "cooldowns": [
+                                [
+                                    "scope": "credential", "reason": "credential_quota",
+                                    "retry_at": "2099-01-05T05:01:18Z", "remaining_seconds": 1200,
+                                ],
+                                [
+                                    "scope": "model", "model_key": "gpt-6-luna", "reason": "quota",
+                                    "retry_at": "2099-01-05T05:01:18Z", "remaining_seconds": 1200,
+                                ],
+                            ],
                         ],
                         [
                             "name": "ag-quota.json", "auth_index": "idx-2", "provider": "antigravity", "email": "b@example.com",
@@ -86,17 +95,45 @@ struct PoolAPITests {
                             "cooldowns": [["scope": "credential", "reason": "quota", "remaining_seconds": 600]],
                         ],
                         [
-                            "name": "claude-model.json", "auth_index": "idx-3", "provider": "claude", "email": "c@example.com",
+                            "name": "codex-mixed-time.json", "auth_index": "idx-3", "provider": "codex", "email": "c@example.com",
+                            "disabled": false, "status": "error", "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [
+                                [
+                                    "scope": "credential", "reason": "credential_quota",
+                                    "retry_at": "2099-01-05T05:01:18Z", "remaining_seconds": 1200,
+                                ],
+                                [
+                                    "scope": "model", "model_key": "gpt-spark", "reason": "quota",
+                                    "retry_at": "2099-01-06T05:01:18Z", "remaining_seconds": 87600,
+                                ],
+                            ],
+                        ],
+                        [
+                            "name": "claude-mixed-reason.json", "auth_index": "idx-4", "provider": "claude", "email": "d@example.com",
+                            "disabled": false, "status": "error", "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [
+                                [
+                                    "scope": "credential", "reason": "credential_quota",
+                                    "retry_at": "2099-01-05T05:01:18Z", "remaining_seconds": 1200,
+                                ],
+                                [
+                                    "scope": "model", "model_key": "claude-old", "reason": "not_found",
+                                    "retry_at": "2099-01-05T05:01:18Z", "remaining_seconds": 1200,
+                                ],
+                            ],
+                        ],
+                        [
+                            "name": "claude-model.json", "auth_index": "idx-5", "provider": "claude", "email": "e@example.com",
                             "disabled": false, "status": "error", "requires_sign_in": false, "quota_blocked": true,
                             "cooldowns": [["scope": "model", "model_key": "claude-opus", "reason": "quota", "remaining_seconds": 600]],
                         ],
                         [
-                            "name": "claude-cf.json", "auth_index": "idx-4", "provider": "claude", "email": "d@example.com",
+                            "name": "claude-cf.json", "auth_index": "idx-6", "provider": "claude", "email": "f@example.com",
                             "disabled": false, "status": "error", "requires_sign_in": false, "quota_blocked": true,
                             "cooldowns": [["scope": "credential", "reason": "cloudflare_challenge", "remaining_seconds": 120]],
                         ],
                         [
-                            "name": "codex-legacy.json", "auth_index": "idx-5", "provider": "codex", "email": "e@example.com",
+                            "name": "codex-legacy.json", "auth_index": "idx-7", "provider": "codex", "email": "g@example.com",
                             "disabled": false, "status": "error", "requires_sign_in": false, "quota_blocked": true,
                         ],
                     ]
@@ -106,7 +143,7 @@ struct PoolAPITests {
         }
         let management = api(http)
         let list = try await management.credentials()
-        #expect(list.map(\.credentialQuotaCooldown) == [true, true, false, false, false])
+        #expect(list.map(\.credentialQuotaCooldown) == [true, true, false, false, false, false, false])
 
         try await management.resetCooldown(authIndex: "idx-1")
         let reset = try #require(http.requests.last)

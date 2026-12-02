@@ -74,20 +74,14 @@ public enum PoolUsage {
         return usage
     }
 
-    static func hasFreshQuota(_ result: FetchResult) -> Bool {
-        guard case .ok(let session, let weekly, let extras) = result else { return false }
-        let windows = [session, weekly].compactMap { $0 } + extras.map(\.window)
-        return !windows.isEmpty && windows.allSatisfy { $0.left >= PoolOrder.lowPercent }
-    }
-
     public static func fetch(management: PoolManagement, credentials: [PoolCredential]) async -> [PoolMember] {
         await withTaskGroup(of: (Int, PoolMember).self) { group in
             for (index, credential) in credentials.enumerated() {
                 group.addTask {
                     guard !credential.disabled, !credential.needsSignIn else { return (index, member(credential, result: nil)) }
-                    let result = await management.usage(of: credential)
+                    let (result, hasFreshQuota) = await management.usageCheck(of: credential)
                     var current = credential
-                    if current.quotaBlocked, current.credentialQuotaCooldown, hasFreshQuota(result),
+                    if current.quotaBlocked, current.credentialQuotaCooldown, hasFreshQuota,
                         (try? await management.resetCooldown(authIndex: current.authIndex)) != nil
                     {
                         current = current.clearingQuotaCooldown()

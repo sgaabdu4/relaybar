@@ -102,7 +102,7 @@ public struct PoolCredential: Equatable, Sendable {
 
     func clearingQuotaCooldown() -> PoolCredential {
         PoolCredential(
-            name: name, authIndex: authIndex, email: email, kind: kind, disabled: disabled, status: "active", modified: modified,
+            name: name, authIndex: authIndex, email: email, kind: kind, disabled: disabled, status: status, modified: modified,
             priority: priority, requiresSignIn: requiresSignIn, quotaBlocked: false, credentialQuotaCooldown: false)
     }
 
@@ -188,17 +188,34 @@ public struct PoolManagement: Sendable {
             else { return nil }
             let email = (file["email"] as? String) ?? (file["account"] as? String) ?? ""
             let cooldowns = file["cooldowns"] as? [[String: Any]] ?? []
-            let credentialQuotaCooldown = cooldowns.contains { cooldown in
-                cooldown["scope"] as? String == "credential"
-                    && ["credential_quota", "quota"].contains(cooldown["reason"] as? String ?? "")
-            }
             return PoolCredential(
                 name: name, authIndex: authIndex, email: email, kind: kind, disabled: file["disabled"] as? Bool ?? false,
                 status: file["status"] as? String ?? "", modified: file["modtime"] as? String ?? "",
                 priority: (file["priority"] as? NSNumber)?.intValue ?? 0,
                 requiresSignIn: file["requires_sign_in"] as? Bool,
                 quotaBlocked: file["quota_blocked"] as? Bool ?? false,
-                credentialQuotaCooldown: credentialQuotaCooldown)
+                credentialQuotaCooldown: Self.isPureCredentialQuotaCooldown(cooldowns))
+        }
+    }
+
+    private static func isPureCredentialQuotaCooldown(_ cooldowns: [[String: Any]]) -> Bool {
+        let quotaReasons: Set<String> = ["credential_quota", "quota"]
+        let credentialEntries = cooldowns.filter { $0["scope"] as? String == "credential" }
+        guard credentialEntries.count == 1, let credential = credentialEntries.first,
+            quotaReasons.contains(credential["reason"] as? String ?? "")
+        else { return false }
+        let credentialRetryAt = credential["retry_at"] as? String
+        let credentialRemaining = (credential["remaining_seconds"] as? NSNumber)?.intValue
+        return cooldowns.allSatisfy { entry in
+            guard quotaReasons.contains(entry["reason"] as? String ?? "") else { return false }
+            if let credentialRetryAt {
+                return (entry["retry_at"] as? String) == credentialRetryAt
+            }
+            if let credentialRemaining {
+                guard let entryRemaining = (entry["remaining_seconds"] as? NSNumber)?.intValue else { return false }
+                return abs(entryRemaining - credentialRemaining) <= 1
+            }
+            return true
         }
     }
 
@@ -219,23 +236,36 @@ public struct PoolManagement: Sendable {
     }
 
     public func usage(of credential: PoolCredential) async -> FetchResult {
-        if credential.kind == .antigravity { return await antigravityUsage(of: credential) }
+        await usageCheck(of: credential).result
+    }
+
+    func usageCheck(of credential: PoolCredential) async -> (result: FetchResult, hasFreshQuota: Bool) {
+        if credential.kind == .antigravity { return await antigravityUsageCheck(of: credential) }
         let url =
             credential.kind == .claude ? "https://api.anthropic.com/api/oauth/usage" : "https://chatgpt.com/backend-api/wham/usage"
         var headers = ["Authorization": "Bearer $TOKEN$", "User-Agent": "Relaybar/1.0"]
         if credential.kind == .claude { headers["anthropic-beta"] = "oauth-2025-04-20" }
         let body: [String: Any] = ["auth_index": credential.authIndex, "method": "GET", "url": url, "header": headers]
         guard let json = try? await call("POST", "requests/api-call", body: body), let status = json["status_code"] as? Int else {
-            return .failed
+            return (.failed, false)
         }
         let retry = ((json["header"] as? [String: Any])?["Retry-After"] as? [String])?.first
-        return UsageParser.response(
-            status: status, body: Data((json["body"] as? String ?? "").utf8), retryAfter: retry,
+        let data = Data((json["body"] as? String ?? "").utf8)
+        let result = UsageParser.response(
+            status: status, body: data, retryAfter: retry,
             parse: credential.kind == .claude ? UsageParser.claude : UsageParser.codex)
+        guard status == 200, let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (result, false)
+        }
+        let fresh =
+            credential.kind == .claude
+            ? UsageParser.claudeHasFreshQuota(parsed, minLeft: PoolOrder.lowPercent)
+            : UsageParser.codexHasFreshQuota(parsed, minLeft: PoolOrder.lowPercent)
+        return (result, fresh)
     }
 
-    private func antigravityUsage(of credential: PoolCredential) async -> FetchResult {
-        await AntigravityAPI.fetchQuota(token: "$TOKEN$") { url, headers, data in
+    private func antigravityUsageCheck(of credential: PoolCredential) async -> (result: FetchResult, hasFreshQuota: Bool) {
+        await AntigravityAPI.fetchQuotaCheck(token: "$TOKEN$", minLeft: PoolOrder.lowPercent) { url, headers, data in
             let body: [String: Any] = [
                 "auth_index": credential.authIndex, "method": "POST", "url": url, "header": headers, "data": data,
             ]
