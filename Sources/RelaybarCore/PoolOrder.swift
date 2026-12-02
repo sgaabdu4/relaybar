@@ -17,6 +17,8 @@ public enum PoolOrder {
     public static let lowPercent = 10
 
     public static func nearlyUsedUp(_ member: PoolMember) -> Bool {
+        guard serving(member) else { return false }
+        if member.credential.quotaBlocked { return true }
         guard case .active(let session, let weekly, _) = member.state else { return false }
         return [session, weekly].contains { ($0?.left ?? 100) < lowPercent }
     }

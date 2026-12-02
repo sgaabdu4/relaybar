@@ -91,4 +91,68 @@ struct PoolUsageTests {
         #expect(http.requests.count == 2)
         #expect(!http.requests.contains { $0.url.host == "ipinfo.io" })
     }
+
+    @Test func keepsPollingQuotaBlockedMembersAndFlagsExpiredOnes() async throws {
+        let http = FakeHTTP()
+        http.handler = { request in
+            if request.url.path == "/v8/management/credentials" {
+                return ok([
+                    "files": [
+                        [
+                            "name": "claude-quota@example.com.json", "auth_index": "idx-claude-quota", "provider": "claude",
+                            "email": "quota@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true, "recovery_stage": "quota_blocked",
+                        ],
+                        [
+                            "name": "codex-quota@example.com.json", "auth_index": "idx-codex-quota", "provider": "codex",
+                            "email": "quota@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true, "recovery_stage": "quota_blocked",
+                        ],
+                        [
+                            "name": "claude-reauth@example.com.json", "auth_index": "idx-reauth", "provider": "claude",
+                            "email": "reauth@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": true, "quota_blocked": false, "recovery_stage": "sign_in_required",
+                        ],
+                        [
+                            "name": "claude-401@example.com.json", "auth_index": "idx-401", "provider": "claude",
+                            "email": "expired@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": false, "recovery_stage": "loaded",
+                        ],
+                    ]
+                ])
+            }
+            let sent = (try? JSONSerialization.jsonObject(with: request.body ?? Data())) as? [String: Any]
+            switch sent?["auth_index"] as? String {
+            case "idx-claude-quota":
+                return ok(["status_code": 200, "body": #"{"seven_day":{"utilization":100.0,"resets_at":"2099-01-02T00:00:00Z"}}"#])
+            case "idx-codex-quota":
+                return ok([
+                    "status_code": 200,
+                    "body": #"{"rate_limit":{"primary_window":{"used_percent":11,"reset_at":4070908800,"limit_window_seconds":604800}}}"#,
+                ])
+            case "idx-401":
+                return ok(["status_code": 401, "body": "{}"])
+            default:
+                return ok(["status_code": 500, "body": "{}"])
+            }
+        }
+        let management = PoolManagement(secret: "s", http: http.client)
+        let credentials = try await management.credentials()
+        let members = await PoolUsage.fetch(management: management, credentials: credentials)
+        #expect(members.count == 4)
+        if case .active(_, let weekly, _) = members[0].state {
+            #expect(weekly?.left == 0)
+        } else {
+            Issue.record("expected quota-blocked Claude member to stay active, got \(members[0].state)")
+        }
+        if case .active(_, let weekly, _) = members[1].state {
+            #expect(weekly?.left == 89)
+        } else {
+            Issue.record("expected quota-blocked Codex member to stay active, got \(members[1].state)")
+        }
+        #expect(members[2].state == .signedOut)
+        #expect(members[3].state == .signedOut)
+        let polled = http.requests.filter { $0.url.path == "/v8/management/requests/api-call" }
+        #expect(polled.count == 3)
+    }
 }

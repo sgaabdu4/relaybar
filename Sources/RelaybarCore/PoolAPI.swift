@@ -79,10 +79,12 @@ public struct PoolCredential: Equatable, Sendable {
     public let status: String
     public let modified: String
     public let priority: Int
+    public let requiresSignIn: Bool?
+    public let quotaBlocked: Bool
 
     public init(
         name: String, authIndex: String, email: String, kind: PoolKind, disabled: Bool, status: String, modified: String = "",
-        priority: Int = 0
+        priority: Int = 0, requiresSignIn: Bool? = nil, quotaBlocked: Bool = false
     ) {
         self.name = name
         self.authIndex = authIndex
@@ -92,9 +94,15 @@ public struct PoolCredential: Equatable, Sendable {
         self.status = status
         self.modified = modified
         self.priority = priority
+        self.requiresSignIn = requiresSignIn
+        self.quotaBlocked = quotaBlocked
     }
 
-    public var needsSignIn: Bool { ["error", "expired", "unauthorized", "invalid"].contains(status) }
+    public var needsSignIn: Bool {
+        if requiresSignIn == true { return true }
+        if status == "error" { return requiresSignIn == nil }
+        return ["expired", "unauthorized", "invalid"].contains(status)
+    }
 }
 
 public enum OAuthStatus: Equatable, Sendable {
@@ -174,7 +182,9 @@ public struct PoolManagement: Sendable {
             return PoolCredential(
                 name: name, authIndex: authIndex, email: email, kind: kind, disabled: file["disabled"] as? Bool ?? false,
                 status: file["status"] as? String ?? "", modified: file["modtime"] as? String ?? "",
-                priority: (file["priority"] as? NSNumber)?.intValue ?? 0)
+                priority: (file["priority"] as? NSNumber)?.intValue ?? 0,
+                requiresSignIn: file["requires_sign_in"] as? Bool,
+                quotaBlocked: file["quota_blocked"] as? Bool ?? false)
         }
     }
 

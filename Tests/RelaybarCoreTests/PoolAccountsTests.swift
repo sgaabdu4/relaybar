@@ -141,6 +141,27 @@ struct PoolAccountsTests {
         #expect(!withSignedOut[0].canPause)
     }
 
+    @Test func treatsQuotaBlockedAccountsAsActiveAndPausable() {
+        let healthy = PoolCredential(
+            name: "claude-ann@example.com.json", authIndex: "ann", email: "ann@example.com", kind: .claude, disabled: false,
+            status: "active", requiresSignIn: false, quotaBlocked: false)
+        let quotaBlocked = PoolCredential(
+            name: "claude-bob@example.com.json", authIndex: "bob", email: "bob@example.com", kind: .claude, disabled: false,
+            status: "error", requiresSignIn: false, quotaBlocked: true)
+        let members = [
+            PoolUsage.member(healthy, result: .ok(session: nil, weekly: Window(used: 58, resetsAt: nil))),
+            PoolUsage.member(quotaBlocked, result: .ok(session: nil, weekly: Window(used: 100, resetsAt: nil))),
+        ]
+        let rows = PoolAccounts.rows(accounts: [ann, bob], members: members)
+        #expect(rows.map(\.state) == [.active, .active])
+        #expect(rows.allSatisfy({ $0.canPause }))
+        #expect(PoolAccounts.canPause(healthy.name, in: [healthy, quotaBlocked]))
+        let reauth = PoolCredential(
+            name: "claude-bob@example.com.json", authIndex: "bob", email: "bob@example.com", kind: .claude, disabled: false,
+            status: "error", requiresSignIn: true, quotaBlocked: false)
+        #expect(!PoolAccounts.canPause(healthy.name, in: [healthy, reauth]))
+    }
+
     @Test func offersNewAccounts() {
         let offers = PoolAccounts.offers(known: [ann.id], current: [ann, bob, cat])
         #expect(offers.map(\.title) == ["Add Bob to All accounts?", "Add Cat to All accounts?"])
