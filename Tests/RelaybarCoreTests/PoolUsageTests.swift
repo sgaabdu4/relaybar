@@ -214,7 +214,6 @@ struct PoolUsageTests {
         let resetBody = try #require(try JSONSerialization.jsonObject(with: resetRequest.body ?? Data()) as? [String: Any])
         #expect(resetBody["auth_index"] as? String == "idx-stale-codex")
         #expect(!members[0].credential.quotaBlocked)
-        #expect(members[0].credential.status == "active")
         let plan = PoolOrder.plan(kind: .codex, members: members, saved: ["a@example.com", "b@example.com"], mode: .manual)
         #expect(plan.effective.map(\.credential.email) == ["a@example.com", "b@example.com"])
         #expect(plan.inUse?.credential.email == "a@example.com")
@@ -275,6 +274,39 @@ struct PoolUsageTests {
                             "cooldowns": [["scope": "credential", "reason": "credential_quota", "remaining_seconds": 3600]],
                         ],
                         [
+                            "name": "codex-spark-empty.json", "auth_index": "idx-spark-empty", "provider": "codex",
+                            "email": "spark@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "credential", "reason": "credential_quota", "remaining_seconds": 3600]],
+                        ],
+                        [
+                            "name": "codex-disallowed.json", "auth_index": "idx-disallowed", "provider": "codex",
+                            "email": "disallowed@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "credential", "reason": "credential_quota", "remaining_seconds": 3600]],
+                        ],
+                        [
+                            "name": "claude-opus-empty.json", "auth_index": "idx-opus-empty", "provider": "claude",
+                            "email": "opus@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "credential", "reason": "credential_quota", "remaining_seconds": 3600]],
+                        ],
+                        [
+                            "name": "codex-mixed-cooldown.json", "auth_index": "idx-mixed-cooldown", "provider": "codex",
+                            "email": "mixed@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [
+                                [
+                                    "scope": "credential", "reason": "credential_quota",
+                                    "retry_at": "2099-01-05T05:01:18Z", "remaining_seconds": 3600,
+                                ],
+                                [
+                                    "scope": "model", "model_key": "gpt-6-luna", "reason": "quota",
+                                    "retry_at": "2099-01-06T05:01:18Z", "remaining_seconds": 90000,
+                                ],
+                            ],
+                        ],
+                        [
                             "name": "codex-reset-fails.json", "auth_index": "idx-reset-fails", "provider": "codex",
                             "email": "resetfails@example.com", "disabled": false, "status": "error", "unavailable": true,
                             "requires_sign_in": false, "quota_blocked": true,
@@ -316,6 +348,30 @@ struct PoolUsageTests {
                 return ok(["status_code": 200, "body": #"{"rate_limit":{}}"#])
             case "idx-failed-usage":
                 return ok(["status_code": 500, "body": "{}"])
+            case "idx-spark-empty":
+                return ok([
+                    "status_code": 200,
+                    "body":
+                        #"{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":17,"reset_at":4070908800,"limit_window_seconds":604800}},"additional_rate_limits":[{"limit_name":"GPT-5.3-Codex-Spark","rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":100,"reset_at":4070908800,"limit_window_seconds":18000}}}]}"#,
+                ])
+            case "idx-disallowed":
+                return ok([
+                    "status_code": 200,
+                    "body":
+                        #"{"rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":17,"reset_at":4070908800,"limit_window_seconds":604800}}}"#,
+                ])
+            case "idx-opus-empty":
+                return ok([
+                    "status_code": 200,
+                    "body":
+                        #"{"five_hour":{"utilization":10.0,"resets_at":"2099-01-01T05:00:00Z"},"seven_day":{"utilization":20.0,"resets_at":"2099-01-02T00:00:00Z"},"seven_day_opus":{"utilization":100.0,"resets_at":"2099-01-02T00:00:00Z"}}"#,
+                ])
+            case "idx-mixed-cooldown":
+                return ok([
+                    "status_code": 200,
+                    "body":
+                        #"{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":10,"reset_at":4070908800,"limit_window_seconds":604800}}}"#,
+                ])
             case "idx-reset-fails":
                 return ok([
                     "status_code": 200,

@@ -77,11 +77,19 @@ public enum AntigravityAPI {
         token: String,
         send: (_ url: String, _ headers: [String: String], _ body: String) async -> (status: Int, retryAfter: String?, body: Data)?
     ) async -> FetchResult {
+        await fetchQuotaCheck(token: token, minLeft: PoolOrder.lowPercent, send: send).result
+    }
+
+    static func fetchQuotaCheck(
+        token: String,
+        minLeft: Int,
+        send: (_ url: String, _ headers: [String: String], _ body: String) async -> (status: Int, retryAfter: String?, body: Data)?
+    ) async -> (result: FetchResult, hasFreshQuota: Bool) {
         let requestHeaders = headers(token: token)
         var project: String?
         for url in loadCodeAssistURLs {
             guard let response = await send(url, requestHeaders, loadCodeAssistBody) else { continue }
-            if response.status == 401 || response.status == 403 { return .expired }
+            if response.status == 401 || response.status == 403 { return (.expired, false) }
             if (200..<300).contains(response.status) {
                 project = UsageParser.antigravityProject(response.body)
                 break
@@ -106,10 +114,15 @@ public enum AntigravityAPI {
                 }
             }
         }
-        if !bodies.isEmpty { return UsageParser.antigravityQuotaSummary(bodies) }
-        if authFailed { return .expired }
-        if wasLimited { return .rateLimited(retryAfter: limitedRetry) }
-        return .failed
+        if !bodies.isEmpty {
+            return (
+                UsageParser.antigravityQuotaSummary(bodies),
+                UsageParser.antigravityHasFreshQuota(bodies, minLeft: minLeft)
+            )
+        }
+        if authFailed { return (.expired, false) }
+        if wasLimited { return (.rateLimited(retryAfter: limitedRetry), false) }
+        return (.failed, false)
     }
 
     public static func findAgy(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
@@ -301,11 +314,67 @@ public enum UsageParser {
         return .ok(session: window("session", legacy: "five_hour"), weekly: window("weekly_all", legacy: "seven_day"))
     }
 
+    public static func claudeHasFreshQuota(_ json: [String: Any], minLeft: Int) -> Bool {
+        var windows: [Window] = []
+        for limit in json["limits"] as? [[String: Any]] ?? [] {
+            if let percent = (limit["percent"] as? NSNumber)?.doubleValue {
+                windows.append(Window(used: percent, resetsAt: isoDate(limit["resets_at"])))
+            }
+        }
+        for value in json.values {
+            guard let limit = value as? [String: Any], let percent = (limit["utilization"] as? NSNumber)?.doubleValue else { continue }
+            windows.append(Window(used: percent, resetsAt: isoDate(limit["resets_at"])))
+        }
+        return !windows.isEmpty && windows.allSatisfy { $0.left >= minLeft }
+    }
+
     public static func codex(_ json: [String: Any]) -> FetchResult {
         let limits = json["rate_limit"] as? [String: Any] ?? [:]
         return split(
             ["primary_window", "secondary_window"].compactMap { limits[$0] as? [String: Any] },
             used: "used_percent", reset: "reset_at", length: { ($0["limit_window_seconds"] as? NSNumber)?.doubleValue ?? 604_800 })
+    }
+
+    public static func codexHasFreshQuota(_ json: [String: Any], minLeft: Int) -> Bool {
+        var limitObjects: [[String: Any]] = []
+        for key in ["rate_limit", "rateLimit", "code_review_rate_limit", "codeReviewRateLimit"] {
+            if let object = json[key] as? [String: Any] { limitObjects.append(object) }
+        }
+        for key in ["additional_rate_limits", "additionalRateLimits"] {
+            if let list = json[key] as? [[String: Any]] {
+                for item in list {
+                    limitObjects.append((item["rate_limit"] as? [String: Any]) ?? (item["rateLimit"] as? [String: Any]) ?? item)
+                }
+            } else if let map = json[key] as? [String: Any] {
+                for value in map.values {
+                    guard let item = value as? [String: Any] else { continue }
+                    limitObjects.append((item["rate_limit"] as? [String: Any]) ?? (item["rateLimit"] as? [String: Any]) ?? item)
+                }
+            }
+        }
+        var windows: [Window] = []
+        for limits in limitObjects {
+            if limits["allowed"] as? Bool == false || limits["limit_reached"] as? Bool == true
+                || limits["limitReached"] as? Bool == true
+            {
+                return false
+            }
+            for key in ["primary_window", "secondary_window", "primaryWindow", "secondaryWindow"] {
+                guard let entry = limits[key] as? [String: Any],
+                    let percent = (entry["used_percent"] as? NSNumber)?.doubleValue
+                        ?? (entry["usedPercent"] as? NSNumber)?.doubleValue
+                else { continue }
+                let resetsAt = ((entry["reset_at"] as? NSNumber) ?? (entry["resetAt"] as? NSNumber))
+                    .map { Date(timeIntervalSince1970: $0.doubleValue) }
+                windows.append(Window(used: percent, resetsAt: resetsAt))
+            }
+        }
+        if let modelUsage = json["model_usage"] as? [String: Any] {
+            for value in modelUsage.values {
+                if let entry = value as? [String: Any], entry["available"] as? Bool == false { return false }
+            }
+        }
+        return !windows.isEmpty && windows.allSatisfy { $0.left >= minLeft }
     }
 
     public static func codexLog(_ data: Data) -> FetchResult? {
@@ -379,6 +448,18 @@ public enum UsageParser {
         let weekly = pooled["gemini-weekly"]
         guard session != nil || weekly != nil || !extras.isEmpty else { return .failed }
         return .ok(session: session, weekly: weekly, extras: extras)
+    }
+
+    public static func antigravityHasFreshQuota(_ bodies: [Data], minLeft: Int) -> Bool {
+        let groupLists = bodies.compactMap(antigravityGroups)
+        guard !groupLists.isEmpty else { return false }
+        var windows: [Window] = []
+        for group in groupLists.joined() {
+            for bucket in group["buckets"] as? [[String: Any]] ?? [] {
+                if let window = antigravityWindow(bucket) { windows.append(window) }
+            }
+        }
+        return !windows.isEmpty && windows.allSatisfy { $0.left >= minLeft }
     }
 
     public static func isAntigravityAuthFailure(_ text: String) -> Bool {
