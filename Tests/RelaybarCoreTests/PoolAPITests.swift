@@ -31,6 +31,44 @@ struct PoolAPITests {
         #expect(try await api(http).credentials().isEmpty)
     }
 
+    @Test func decodesSignInAndQuotaFlagsFromCredentials() async throws {
+        let http = FakeHTTP()
+        http.handler = { _ in
+            ok([
+                "files": [
+                    [
+                        "name": "claude-quota.json", "auth_index": "1", "provider": "claude", "email": "a@example.com",
+                        "disabled": false, "status": "error", "requires_sign_in": false, "quota_blocked": true,
+                    ],
+                    [
+                        "name": "claude-reauth.json", "auth_index": "2", "provider": "claude", "email": "b@example.com",
+                        "disabled": false, "status": "active", "requires_sign_in": true, "quota_blocked": false,
+                    ],
+                    [
+                        "name": "codex-expired.json", "auth_index": "3", "provider": "codex", "email": "c@example.com",
+                        "disabled": false, "status": "expired", "requires_sign_in": false, "quota_blocked": false,
+                    ],
+                    [
+                        "name": "claude-legacy-error.json", "auth_index": "4", "provider": "claude", "email": "d@example.com",
+                        "disabled": false, "status": "error",
+                    ],
+                ]
+            ])
+        }
+        let list = try await api(http).credentials()
+        #expect(list.count == 4)
+        #expect(list[0].requiresSignIn == false)
+        #expect(list[0].quotaBlocked)
+        #expect(!list[0].needsSignIn)
+        #expect(list[1].requiresSignIn == true)
+        #expect(!list[1].quotaBlocked)
+        #expect(list[1].needsSignIn)
+        #expect(list[2].needsSignIn)
+        #expect(list[3].requiresSignIn == nil)
+        #expect(!list[3].quotaBlocked)
+        #expect(list[3].needsSignIn)
+    }
+
     @Test func pausesResumesAndSignsOut() async throws {
         let http = FakeHTTP()
         http.handler = { _ in ok(["status": "ok"]) }

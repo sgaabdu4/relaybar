@@ -6,11 +6,12 @@ import Testing
 struct PoolOrderTests {
     private func member(
         _ email: String, kind: PoolKind = .claude, priority: Int = 0, session: Double = 20, weekly: Double = 20, resets: Date? = nil,
-        disabled: Bool = false, status: String = "active", weeklyResets: Date? = nil
+        disabled: Bool = false, status: String = "active", weeklyResets: Date? = nil, requiresSignIn: Bool? = nil,
+        quotaBlocked: Bool = false
     ) -> PoolMember {
         let credential = PoolCredential(
             name: "\(kind.rawValue)-\(email).json", authIndex: email, email: email, kind: kind, disabled: disabled, status: status,
-            priority: priority)
+            priority: priority, requiresSignIn: requiresSignIn, quotaBlocked: quotaBlocked)
         return PoolUsage.member(
             credential,
             result: .ok(session: Window(used: session, resetsAt: resets), weekly: Window(used: weekly, resetsAt: weeklyResets)))
@@ -57,6 +58,26 @@ struct PoolOrderTests {
         #expect(emails(exactlyTen) == ["a@example.com", "b@example.com"])
         let alone = PoolOrder.plan(kind: .claude, members: [member("a@example.com", session: 99)], saved: [])
         #expect(emails(alone) == ["a@example.com"])
+    }
+
+    @Test func demotesQuotaBlockedAccountsBehindHealthyPeers() {
+        let blocked = member(
+            "a@example.com", kind: .codex, weekly: 11, status: "error", weeklyResets: days(1), requiresSignIn: false, quotaBlocked: true)
+        let healthy = member(
+            "b@example.com", kind: .codex, weekly: 40, status: "active", weeklyResets: days(5), requiresSignIn: false, quotaBlocked: false)
+        let saved = ["a@example.com", "b@example.com"]
+        let manual = PoolOrder.plan(kind: .codex, members: [blocked, healthy], saved: saved, mode: .manual, now: now)
+        #expect(emails(manual) == ["b@example.com", "a@example.com"])
+        #expect(manual.inUse?.credential.email == "b@example.com")
+        let automatic = PoolOrder.plan(kind: .codex, members: [blocked, healthy], saved: saved, mode: .automatic, now: now)
+        #expect(emails(automatic) == ["b@example.com", "a@example.com"])
+        #expect(automatic.inUse?.credential.email == "b@example.com")
+        let alone = PoolOrder.plan(kind: .codex, members: [blocked], saved: ["a@example.com"], mode: .manual, now: now)
+        #expect(emails(alone) == ["a@example.com"])
+        #expect(alone.inUse?.credential.email == "a@example.com")
+        let pausedBlocked = member(
+            "p@example.com", kind: .codex, disabled: true, status: "disabled", requiresSignIn: false, quotaBlocked: true)
+        #expect(!PoolOrder.nearlyUsedUp(pausedBlocked))
     }
 
     @Test func returnsItAfterReset() {
