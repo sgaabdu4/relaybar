@@ -69,6 +69,57 @@ struct PoolAPITests {
         #expect(list[3].needsSignIn)
     }
 
+    @Test func decodesCredentialQuotaCooldownAndResetsCooldown() async throws {
+        let http = FakeHTTP()
+        http.handler = { request in
+            if request.url.path == "/v8/management/credentials" {
+                return ok([
+                    "files": [
+                        [
+                            "name": "codex-cred-quota.json", "auth_index": "idx-1", "provider": "codex", "email": "a@example.com",
+                            "disabled": false, "status": "error", "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "credential", "reason": "credential_quota", "remaining_seconds": 1200]],
+                        ],
+                        [
+                            "name": "ag-quota.json", "auth_index": "idx-2", "provider": "antigravity", "email": "b@example.com",
+                            "disabled": false, "status": "error", "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "credential", "reason": "quota", "remaining_seconds": 600]],
+                        ],
+                        [
+                            "name": "claude-model.json", "auth_index": "idx-3", "provider": "claude", "email": "c@example.com",
+                            "disabled": false, "status": "error", "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "model", "model_key": "claude-opus", "reason": "quota", "remaining_seconds": 600]],
+                        ],
+                        [
+                            "name": "claude-cf.json", "auth_index": "idx-4", "provider": "claude", "email": "d@example.com",
+                            "disabled": false, "status": "error", "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "credential", "reason": "cloudflare_challenge", "remaining_seconds": 120]],
+                        ],
+                        [
+                            "name": "codex-legacy.json", "auth_index": "idx-5", "provider": "codex", "email": "e@example.com",
+                            "disabled": false, "status": "error", "requires_sign_in": false, "quota_blocked": true,
+                        ],
+                    ]
+                ])
+            }
+            return ok(["status": "ok", "auth_index": "idx-1", "models": []])
+        }
+        let management = api(http)
+        let list = try await management.credentials()
+        #expect(list.map(\.credentialQuotaCooldown) == [true, true, false, false, false])
+
+        try await management.resetCooldown(authIndex: "idx-1")
+        let reset = try #require(http.requests.last)
+        #expect(reset.method == "POST")
+        #expect(reset.url.path == "/v8/management/routing/cooldown/reset")
+        #expect(reset.headers["Authorization"] == "Bearer msecret")
+        let body = try #require(try JSONSerialization.jsonObject(with: reset.body ?? Data()) as? [String: Any])
+        #expect(body["auth_index"] as? String == "idx-1")
+
+        http.handler = { _ in HTTPResponse(status: 404, body: Data()) }
+        await #expect(throws: PoolError.rejected(404)) { try await management.resetCooldown(authIndex: "idx-1") }
+    }
+
     @Test func pausesResumesAndSignsOut() async throws {
         let http = FakeHTTP()
         http.handler = { _ in ok(["status": "ok"]) }

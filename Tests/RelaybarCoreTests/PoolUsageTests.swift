@@ -155,4 +155,183 @@ struct PoolUsageTests {
         let polled = http.requests.filter { $0.url.path == "/v8/management/requests/api-call" }
         #expect(polled.count == 3)
     }
+
+    @Test func clearsStaleCredentialQuotaCooldownWhenLiveUsageHasRoom() async throws {
+        let http = FakeHTTP()
+        http.handler = { request in
+            if request.url.path == "/v8/management/credentials" {
+                return ok([
+                    "files": [
+                        [
+                            "name": "codex-a@example.com.json", "auth_index": "idx-stale-codex", "provider": "codex",
+                            "email": "a@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true, "recovery_stage": "quota_blocked",
+                            "cooldowns": [
+                                [
+                                    "scope": "credential", "reason": "credential_quota",
+                                    "retry_at": "2099-01-05T05:01:18Z", "remaining_seconds": 215000,
+                                ],
+                                [
+                                    "scope": "model", "model_key": "gpt-6-luna", "reason": "quota",
+                                    "retry_at": "2099-01-05T05:01:18Z", "remaining_seconds": 215000,
+                                ],
+                            ],
+                        ],
+                        [
+                            "name": "codex-b@example.com.json", "auth_index": "idx-healthy-codex", "provider": "codex",
+                            "email": "b@example.com", "disabled": false, "status": "active", "unavailable": false,
+                            "requires_sign_in": false, "quota_blocked": false, "cooldowns": [],
+                        ],
+                    ]
+                ])
+            }
+            if request.url.path == "/v8/management/routing/cooldown/reset" {
+                return ok(["status": "ok", "auth_index": "idx-stale-codex", "models": ["gpt-6-luna"]])
+            }
+            let sent = (try? JSONSerialization.jsonObject(with: request.body ?? Data())) as? [String: Any]
+            switch sent?["auth_index"] as? String {
+            case "idx-stale-codex":
+                return ok([
+                    "status_code": 200,
+                    "body": #"{"rate_limit":{"primary_window":{"used_percent":17,"reset_at":4070908800,"limit_window_seconds":604800}}}"#,
+                ])
+            case "idx-healthy-codex":
+                return ok([
+                    "status_code": 200,
+                    "body": #"{"rate_limit":{"primary_window":{"used_percent":40,"reset_at":4070908800,"limit_window_seconds":604800}}}"#,
+                ])
+            default:
+                return ok(["status_code": 500, "body": "{}"])
+            }
+        }
+        let management = PoolManagement(secret: "s", http: http.client)
+        let credentials = try await management.credentials()
+        let members = await PoolUsage.fetch(management: management, credentials: credentials)
+        let resets = http.requests.filter { $0.url.path == "/v8/management/routing/cooldown/reset" }
+        #expect(resets.count == 1)
+        let resetRequest = try #require(resets.first)
+        #expect(resetRequest.method == "POST")
+        let resetBody = try #require(try JSONSerialization.jsonObject(with: resetRequest.body ?? Data()) as? [String: Any])
+        #expect(resetBody["auth_index"] as? String == "idx-stale-codex")
+        #expect(!members[0].credential.quotaBlocked)
+        #expect(members[0].credential.status == "active")
+        let plan = PoolOrder.plan(kind: .codex, members: members, saved: ["a@example.com", "b@example.com"], mode: .manual)
+        #expect(plan.effective.map(\.credential.email) == ["a@example.com", "b@example.com"])
+        #expect(plan.inUse?.credential.email == "a@example.com")
+    }
+
+    @Test func keepsGenuineModelOrFailedCooldownsBlocked() async throws {
+        let http = FakeHTTP()
+        http.handler = { request in
+            if request.url.path == "/v8/management/credentials" {
+                return ok([
+                    "files": [
+                        [
+                            "name": "claude-exhausted.json", "auth_index": "idx-exhausted", "provider": "claude",
+                            "email": "exhausted@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "credential", "reason": "credential_quota", "remaining_seconds": 9000]],
+                        ],
+                        [
+                            "name": "claude-low.json", "auth_index": "idx-low", "provider": "claude",
+                            "email": "low@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "credential", "reason": "credential_quota", "remaining_seconds": 9000]],
+                        ],
+                        [
+                            "name": "claude-low-session.json", "auth_index": "idx-low-session", "provider": "claude",
+                            "email": "lowsession@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "credential", "reason": "credential_quota", "remaining_seconds": 9000]],
+                        ],
+                        [
+                            "name": "claude-model-only.json", "auth_index": "idx-model-only", "provider": "claude",
+                            "email": "model@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "model", "model_key": "claude-opus", "reason": "quota", "remaining_seconds": 900]],
+                        ],
+                        [
+                            "name": "claude-challenge.json", "auth_index": "idx-challenge", "provider": "claude",
+                            "email": "challenge@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "credential", "reason": "cloudflare_challenge", "remaining_seconds": 300]],
+                        ],
+                        [
+                            "name": "ag-extra-empty.json", "auth_index": "idx-ag-extra", "provider": "antigravity",
+                            "email": "ag@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "credential", "reason": "quota", "remaining_seconds": 3600]],
+                        ],
+                        [
+                            "name": "codex-empty-windows.json", "auth_index": "idx-empty-win", "provider": "codex",
+                            "email": "empty@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "credential", "reason": "credential_quota", "remaining_seconds": 3600]],
+                        ],
+                        [
+                            "name": "codex-failed-usage.json", "auth_index": "idx-failed-usage", "provider": "codex",
+                            "email": "failed@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "credential", "reason": "credential_quota", "remaining_seconds": 3600]],
+                        ],
+                        [
+                            "name": "codex-reset-fails.json", "auth_index": "idx-reset-fails", "provider": "codex",
+                            "email": "resetfails@example.com", "disabled": false, "status": "error", "unavailable": true,
+                            "requires_sign_in": false, "quota_blocked": true,
+                            "cooldowns": [["scope": "credential", "reason": "credential_quota", "remaining_seconds": 3600]],
+                        ],
+                    ]
+                ])
+            }
+            if request.url.path == "/v8/management/routing/cooldown/reset" {
+                return HTTPResponse(status: 404, body: Data())
+            }
+            let sent = (try? JSONSerialization.jsonObject(with: request.body ?? Data())) as? [String: Any]
+            let url = sent?["url"] as? String ?? ""
+            switch sent?["auth_index"] as? String {
+            case "idx-exhausted":
+                return ok(["status_code": 200, "body": #"{"seven_day":{"utilization":100.0,"resets_at":"2099-01-02T00:00:00Z"}}"#])
+            case "idx-low":
+                return ok([
+                    "status_code": 200,
+                    "body":
+                        #"{"five_hour":{"utilization":20.0,"resets_at":"2099-01-01T05:00:00Z"},"seven_day":{"utilization":91.0,"resets_at":"2099-01-02T00:00:00Z"}}"#,
+                ])
+            case "idx-low-session":
+                return ok([
+                    "status_code": 200,
+                    "body":
+                        #"{"five_hour":{"utilization":91.0,"resets_at":"2099-01-01T05:00:00Z"},"seven_day":{"utilization":10.0,"resets_at":"2099-01-02T00:00:00Z"}}"#,
+                ])
+            case "idx-model-only", "idx-challenge":
+                return ok(["status_code": 200, "body": #"{"seven_day":{"utilization":10.0,"resets_at":"2099-01-02T00:00:00Z"}}"#])
+            case "idx-ag-extra":
+                if url.contains("loadCodeAssist") { return ok(["status_code": 200, "body": "{}"]) }
+                return ok([
+                    "status_code": 200,
+                    "body":
+                        #"{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.9},{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.8}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-5h","window":"5h","remainingFraction":0.9},{"bucketId":"3p-weekly","window":"weekly","remainingFraction":0.0,"resetTime":"2099-01-05T00:00:00Z"}]}]}"#,
+                ])
+            case "idx-empty-win":
+                return ok(["status_code": 200, "body": #"{"rate_limit":{}}"#])
+            case "idx-failed-usage":
+                return ok(["status_code": 500, "body": "{}"])
+            case "idx-reset-fails":
+                return ok([
+                    "status_code": 200,
+                    "body": #"{"rate_limit":{"primary_window":{"used_percent":10,"reset_at":4070908800,"limit_window_seconds":604800}}}"#,
+                ])
+            default:
+                return ok(["status_code": 500, "body": "{}"])
+            }
+        }
+        let management = PoolManagement(secret: "s", http: http.client)
+        let credentials = try await management.credentials()
+        let members = await PoolUsage.fetch(management: management, credentials: credentials)
+        let resets = http.requests.filter { $0.url.path == "/v8/management/routing/cooldown/reset" }
+        #expect(resets.count == 1)
+        let attempted = try #require(resets.first.flatMap { try? JSONSerialization.jsonObject(with: $0.body ?? Data()) as? [String: Any] })
+        #expect(attempted["auth_index"] as? String == "idx-reset-fails")
+        #expect(members.allSatisfy { $0.credential.quotaBlocked })
+    }
 }

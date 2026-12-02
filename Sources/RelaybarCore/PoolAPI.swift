@@ -81,10 +81,11 @@ public struct PoolCredential: Equatable, Sendable {
     public let priority: Int
     public let requiresSignIn: Bool?
     public let quotaBlocked: Bool
+    public let credentialQuotaCooldown: Bool
 
     public init(
         name: String, authIndex: String, email: String, kind: PoolKind, disabled: Bool, status: String, modified: String = "",
-        priority: Int = 0, requiresSignIn: Bool? = nil, quotaBlocked: Bool = false
+        priority: Int = 0, requiresSignIn: Bool? = nil, quotaBlocked: Bool = false, credentialQuotaCooldown: Bool = false
     ) {
         self.name = name
         self.authIndex = authIndex
@@ -96,6 +97,13 @@ public struct PoolCredential: Equatable, Sendable {
         self.priority = priority
         self.requiresSignIn = requiresSignIn
         self.quotaBlocked = quotaBlocked
+        self.credentialQuotaCooldown = credentialQuotaCooldown
+    }
+
+    func clearingQuotaCooldown() -> PoolCredential {
+        PoolCredential(
+            name: name, authIndex: authIndex, email: email, kind: kind, disabled: disabled, status: "active", modified: modified,
+            priority: priority, requiresSignIn: requiresSignIn, quotaBlocked: false, credentialQuotaCooldown: false)
     }
 
     public var needsSignIn: Bool {
@@ -179,12 +187,18 @@ public struct PoolManagement: Sendable {
                 let kind = (file["provider"] as? String).flatMap(PoolKind.init(rawValue:))
             else { return nil }
             let email = (file["email"] as? String) ?? (file["account"] as? String) ?? ""
+            let cooldowns = file["cooldowns"] as? [[String: Any]] ?? []
+            let credentialQuotaCooldown = cooldowns.contains { cooldown in
+                cooldown["scope"] as? String == "credential"
+                    && ["credential_quota", "quota"].contains(cooldown["reason"] as? String ?? "")
+            }
             return PoolCredential(
                 name: name, authIndex: authIndex, email: email, kind: kind, disabled: file["disabled"] as? Bool ?? false,
                 status: file["status"] as? String ?? "", modified: file["modtime"] as? String ?? "",
                 priority: (file["priority"] as? NSNumber)?.intValue ?? 0,
                 requiresSignIn: file["requires_sign_in"] as? Bool,
-                quotaBlocked: file["quota_blocked"] as? Bool ?? false)
+                quotaBlocked: file["quota_blocked"] as? Bool ?? false,
+                credentialQuotaCooldown: credentialQuotaCooldown)
         }
     }
 
@@ -194,6 +208,10 @@ public struct PoolManagement: Sendable {
 
     public func setPriority(name: String, priority: Int) async throws {
         _ = try await call("PATCH", "credentials/fields", body: ["name": name, "priority": priority])
+    }
+
+    public func resetCooldown(authIndex: String) async throws {
+        _ = try await call("POST", "routing/cooldown/reset", body: ["auth_index": authIndex])
     }
 
     public func signOut(name: String) async throws {
