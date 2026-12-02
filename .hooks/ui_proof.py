@@ -42,9 +42,6 @@ SURFACE_ROUTES = re.compile(
 )
 ROUTE_TOKEN = re.compile(r"/[^\s,]*")
 ROUTE_PARAM = re.compile(r"(\[[^\]/]+\])")
-PLAN_PATH_TOKEN = re.compile(
-    r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*-]+)+/?|[A-Za-z0-9_.-]+/"
-)
 TEMPLATE_MARKUP = re.compile(r"""(?:^|[\s`'">])</?[a-z][\w-]*(?:\s[^<>]*)?/?>""")
 STRING_LITERAL = re.compile(r"""(["'])(?:(?!\1)[^\\\n]|\\.)+\1""")
 UX_SECTION = re.compile(r"(?ms)^## ux_reference\n(.*?)(?=^## |\Z)")
@@ -156,9 +153,13 @@ def reference_section(plan_text: str) -> str:
 
 
 def reference_problem(
-    plan_text: str, visible: list[str], body: str, unchanged_note: bool
+    plan_text: str,
+    visible: list[str],
+    body: str,
+    unchanged_note: bool,
+    judged: str = "",
 ) -> str | None:
-    """A not-applicable ux_reference, or the PR note `UI appearance: unchanged`, on a visible change."""
+    """A not-applicable ux_reference, or the PR note `UI appearance: unchanged`, on a visible change. `judged` names the plan and why it answers for these files."""
     if not visible:
         return None
     reference = reference_section(plan_text)
@@ -167,48 +168,16 @@ def reference_problem(
     )
     if NOT_APPLICABLE.match(reference) and not UNCHANGED_LINE.match(reference):
         return (
-            f"the branch changes what users see ({named}), but ux_reference says N/A; "
+            f"the branch changes what users see ({named}), but ux_reference says N/A{judged}; "
             "write the real reference, or `N/A — unchanged: ![Before](<file>) ![After](<file>) — <screen and state>` "
             "with equal captures of the base and the head"
         )
     if unchanged_note and not UNCHANGED_LINE.match(reference):
         return (
             f"`UI appearance: unchanged` on a visible change ({named}) stands only beside the plan line "
-            "`N/A — unchanged: ![Before](<file>) ![After](<file>) — <screen and state>`"
+            f"`N/A — unchanged: ![Before](<file>) ![After](<file>) — <screen and state>`{judged}"
         )
     return None
-
-
-def plan_owns_visible(text: str, visible: list[str]) -> list[str]:
-    """The visible files that the plan names, by path, by folder or by glob."""
-    tokens = set(PLAN_PATH_TOKEN.findall(text))
-    owned: list[str] = []
-    for name in visible:
-        if name in text or any(
-            (token.endswith("/") and name.startswith(token))
-            or fnmatch.fnmatchcase(name, token)
-            for token in tokens
-        ):
-            owned.append(name)
-    return owned
-
-
-def plans_reference_problem(
-    plans: list[str], visible: list[str], body: str = "", unchanged_note: bool = False
-) -> str | None:
-    """The reference problem of the changed plans on a visible change: with several plans, each plan that names a visible file is judged on those files, and otherwise one plan that fits all of them is enough."""
-    if not plans:
-        return None
-    for text in plans:
-        owned = plan_owns_visible(text, visible)
-        if (len(plans) == 1 or owned) and (
-            problem := reference_problem(text, owned or visible, body, unchanged_note)
-        ):
-            return problem
-    problems = [
-        reference_problem(text, visible, body, unchanged_note) for text in plans
-    ]
-    return None if None in problems else problems[0]
 
 
 def browser_record_files(root: Path) -> list[tuple[Path, dict[str, object]]]:
@@ -626,10 +595,11 @@ def look_problem(
     after: list[bytes],
     plan_rel: str = "",
     plan_digest: str = "",
-    full_read: str | None = None,
+    read_point: str | None = None,
 ) -> str | None:
-    """A clean look record for this head that covers each After image, and a PR block that matches it; with `full_read` (the commit where the branch left the base, or empty when unknown), also one look run on this branch that read all of them with no reuse."""
-    from look_records import full_read_problem, records_for
+    """A clean look record for this head that covers each After image, and a PR block that matches it; with `read_point` (the commit where the branch left the base, or empty when unknown), also a clean look read of each of them on this branch."""
+    from look_passes import clean_read_problem
+    from look_records import records_for
 
     records = records_for(root, head)
     if not records:
@@ -640,11 +610,11 @@ def look_problem(
     ]
     if None not in problems:
         return problems[0]
-    if full_read is None:
+    if read_point is None:
         return None
     backing = records[problems.index(None)]
-    return full_read_problem(
-        root, head, backing, [sha256(data) for data in after], full_read
+    return clean_read_problem(
+        root, head, backing, [sha256(data) for data in after], read_point
     )
 
 
@@ -663,7 +633,7 @@ def evidence_problem(
     routes: Sequence[str] = (),
     plan_rel: str = "",
     plan_digest: str = "",
-    full_read: str | None = None,
+    read_point: str | None = None,
     changed_ui: Sequence[str] = (),
 ) -> str | None:
     native_paths = list(dict.fromkeys((*visible, *changed_ui)))
@@ -673,7 +643,7 @@ def evidence_problem(
     ) and (problem := measured_problem(root, head, after, routes)):
         return problem
     if problem := look_problem(
-        root, head, body, after, plan_rel, plan_digest, full_read
+        root, head, body, after, plan_rel, plan_digest, read_point
     ):
         return problem
     if backing_record_is_web(
@@ -704,10 +674,10 @@ def ship_problem(
     base_sha: str | None = None,
     plan_rel: str = "",
     plan_digest: str = "",
-    full_read: bool = False,
+    count_reads: bool = False,
     downloaded: dict[str, bytes] | None = None,
 ) -> str | None:
-    """What the PR lacks of screen evidence for its visible changes; None when the checks pass. `full_read` also needs one look run on this branch, after it left the base, that read every After image with no reuse."""
+    """What the PR lacks of screen evidence for its visible changes; None when the checks pass. `count_reads` also needs a clean look read of every After image on this branch, after it left the base."""
     from gate_config import generated_sources
     from ship_evidence import UI_APPEARANCE_UNCHANGED
 
@@ -767,7 +737,9 @@ def ship_problem(
         surface_routes(plan_text),
         plan_rel,
         verified_digest,
-        merge_base(root, base_ref, head=head, base_sha=base_sha) if full_read else None,
+        merge_base(root, base_ref, head=head, base_sha=base_sha)
+        if count_reads
+        else None,
         changed_ui,
     )
 
@@ -977,7 +949,7 @@ def ui_evidence(
                     base_sha=getattr(pull, "base_sha", None),
                     plan_rel=plan_rel,
                     plan_digest=plan_digest,
-                    full_read=merged is None,
+                    count_reads=merged is None,
                     downloaded=downloaded,
                 )
             except ValueError as error:
