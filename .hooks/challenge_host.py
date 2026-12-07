@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import shlex
+import time
 from typing import TYPE_CHECKING
 
 from challenge import (
@@ -23,6 +24,7 @@ from challenge import (
     say_fix,
     store,
 )
+from challenge_carry import carried, carry_note
 from plans import default_branch_point
 
 if TYPE_CHECKING:
@@ -147,7 +149,7 @@ def not_ready(
         return (
             f"--base {base} has no completed independent review; run it without --base"
         )
-    if (start or default_branch_point(root)) is None:
+    if (start := start or default_branch_point(root)) is None:
         return "the branch point with the default branch cannot be found; pass --base"
     if git_text(root, "status", "--porcelain", "--untracked-files=all"):
         return (
@@ -155,7 +157,46 @@ def not_ready(
             "checkout that stays as it is; commit them, remove them or have Git ignore "
             f"them first, or run `{COMMAND} --local`"
         )
-    return ""
+    from plan_texts import changed_plan_texts, decided_in
+
+    try:
+        decided_in(changed_plan_texts(root, start, "HEAD"))
+    except ValueError as error:
+        return str(error)
+    return look_first(root, base)
+
+
+def look_first(root: Path, base: str | None) -> str:
+    """Why a new review waits on `look`: the branch changes what a screen shows and no clean look record backs HEAD. Look runs first, so a fix for a look item cannot make the review out of date."""
+    from local_ui_proof import local_visible_context
+
+    context = local_visible_context(root, base)
+    if context is None:
+        return ""
+    import look
+    from look_records import records_for
+    from plans import usability_rules
+    from ui_proof import look_base_problem
+
+    head, visible = context[0], context[4]
+    design = look.design_state(root)
+    wanted = [name for name, _ in usability_rules()]
+    if any(
+        look_base_problem(record, head, design, wanted) is None
+        for record in records_for(root, head)
+    ):
+        return ""
+    return (
+        f"this branch changes screens ({', '.join(visible[:3])}), and `look` has no "
+        f"clean record for this commit ({head[:12]}). Capture After screenshots of every "
+        "screen that shows a change of this branch, including each screen that "
+        "uses a changed component, with `python3 .hooks/hard-eng.py browser "
+        "capture`, run `python3 "
+        ".hooks/hard-eng.py look <those screenshot files>`, and for each item that it reports, do what `look` says. "
+        "Commit the fixes, capture all of those screens again, "
+        "and run `look` on the new screenshots. Repeat until `look` is clean for the newest commit. Then run "
+        f"`{COMMAND}` again"
+    )
 
 
 def own_requests(root: Path) -> list[tuple[Path, dict[str, object]]]:
@@ -249,7 +290,7 @@ def asked_point(asked: dict[str, object]) -> tuple[str | None, str | None]:
 
 def shown(root: Path, revision: str) -> bool:
     """Print the completed review of the whole branch at this revision, when there is one."""
-    if record := finished(root, revision):
+    if record := finished(root, revision) or carried(root, revision):
         announce(
             record["reviewer"],
             revision,
@@ -257,12 +298,22 @@ def shown(root: Path, revision: str) -> bool:
             record.get("fresh", ""),
             record.get("via", ""),
         )
+        if note := carry_note(record):
+            print(note)
         say_fix(root, revision, record["outcome"])
     return bool(record)
 
 
+def at_branch_point(root: Path, base: str | None) -> bool:
+    """Whether no `--base` is given, or it names the branch point itself, which asks for the review of the whole branch."""
+    point = default_branch_point(root)
+    return base is None or (point is not None and covered_point(root, base)[0] == point)
+
+
 def ask(root: Path, base: str | None, host: str | None) -> int:
     current = host_for(host)
+    if at_branch_point(root, base):
+        base = None
     revision = git_text(root, "rev-parse", "HEAD")
     if reviews_here(root, revision):
         raise refusal("this session reviews this revision, so it asks for no review")
@@ -320,10 +371,13 @@ def task(root: Path, token: str) -> int:
     if problem := task_problem(root, asked, mine):
         raise refusal(problem)
     revision, start = str(asked["revision"]), asked["start"]
-    point = (start if isinstance(start, str) else None) or default_branch_point(root)
+    branch = default_branch_point(root)
+    point = (start if isinstance(start, str) else None) or branch
     if point is None:
         raise refusal("the branch point cannot be found")
-    taken = json.dumps({**asked, "reviewer": mine, "snapshot": snapshot(root)})
+    taken = json.dumps(
+        {**asked, "reviewer": mine, "snapshot": snapshot(root), "taken": time.time()}
+    )
     try:
         path.write_text(taken)
     except OSError as error:
@@ -333,7 +387,7 @@ def task(root: Path, token: str) -> int:
             "in the checkout"
         ) from error
     with contextlib.redirect_stdout(io.StringIO()):
-        prompt = prompt_for(root, point, revision)
+        prompt = prompt_for(root, point, revision, branch=branch)
     here = shlex.quote(str(root))
     print(prompt + HAND_IN.format(root=here, command=COMMAND, token=token))
     return 0
@@ -368,7 +422,7 @@ def answer(root: Path, token: str, text: str) -> int:
     theirs = asked["asker"] if isinstance(asked["asker"], dict) else {}
     reviewer = reviewer_of(mine, theirs)
     covers = asked["covers"] if isinstance(asked["covers"], str) else None
-    return save(
+    code = save(
         root,
         (str(asked["revision"]), covers),
         reviewer,
@@ -376,6 +430,11 @@ def answer(root: Path, token: str, text: str) -> int:
         SAME_AGENT if reviewer == asked["host"] else "",
         VIA,
     )
+    if isinstance(taken := asked.get("taken"), float):
+        from ship_status import record_step
+
+        record_step(root, "challenge", time.time() - taken)
+    return code
 
 
 def host_review(
@@ -395,7 +454,10 @@ def host_review(
             raise refusal("this session reviews this revision, so it starts no review")
         for path, _ in own_requests(root):
             path.unlink()
-        if base is None and shown(root, revision):
+        if at_branch_point(root, base) and shown(root, revision):
             return 0
+        if problem := look_first(root, base):
+            print(f"Independent review at {revision}: not started: {problem}")
+            return 1
         return challenge(root, base, host)
     return ask(root, base, host)

@@ -1,9 +1,10 @@
 """Decide whether a branch change is small enough to need no plan."""
 
 import json
-import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
+from typing import cast
 
 from dependency_graph import owner_language
 from gate_config import SOURCE_FILE, Group, changed_files, parse_config
@@ -29,7 +30,16 @@ from plans import (
     release_references,
     validate_plan,
 )
-from project_files import GIT_LISTING, KEPT, keep, keeping
+from project_files import (
+    GIT_LISTING,
+    KEPT,
+    MCP_FILES,
+    PIN_TABLE,
+    SKILL_SUBMODULES,
+    keep,
+    keeping,
+    parallel_map,
+)
 
 NO_CHANGE = "no change"
 MAX_SMALL_LINES = 20
@@ -233,8 +243,7 @@ def _revision_update_written(
 ) -> set[str]:
     import tempfile
 
-    from ci_setup import setup_written
-    from update import proven_installed, shared_sources
+    from update import update_wrote
 
     with tempfile.TemporaryDirectory(prefix="hard-eng-rev-update-") as temporary:
         tree = Path(temporary) / "rev"
@@ -250,11 +259,7 @@ def _revision_update_written(
         except (subprocess.CalledProcessError, OSError):
             return set()
         try:
-            installed = proven_installed(tree, point, names, *found)
-            if not installed:
-                return set()
-            sources = shared_sources(*found)
-            return installed | setup_written(tree, point, names - installed, sources)
+            return update_wrote(tree, point, names, found)
         finally:
             subprocess.run(
                 [*worktree, "remove", "--force", str(tree)],
@@ -274,13 +279,7 @@ def update_written(
     revision: str | None = None,
 ) -> set[str]:
     """Paths a verified Hard Eng update in this branch wrote, scaffold and setup edits alike."""
-    from ci_setup import setup_written
-    from update import (
-        maybe_installed,
-        proven_installed,
-        shared_sources,
-        update_since,
-    )
+    from update import maybe_installed, update_since, update_wrote
 
     if not any(maybe_installed(name) for name in names):
         return set()
@@ -291,24 +290,25 @@ def update_written(
         return _revision_update_written(root, point, names, found, revision)
     if (found := found or update_since(root, point)) is None:
         return set()
-    installed = proven_installed(root, point, names, *found)
-    if not installed:
-        return set()
-    sources = shared_sources(*found)
-    return installed | setup_written(root, point, names - installed, sources)
+    return update_wrote(root, point, names, found)
 
 
 def update_only(root: Path, base: str, changed: set[str]) -> bool:
     """Whether a clean tree holds only files a verified Hard Eng update wrote."""
-    from update import maybe_installed, update_since
+    from source_trees import tell_unproven
+    from update import maybe_installed, update_since, update_wrote
 
-    if not any(maybe_installed(name) for name in changed):
+    if not any(map(maybe_installed, changed)):
         return False
     if (found := update_since(root, base)) is None:
         return False
     if _git_output(root, "status", "--porcelain"):
         return False
-    return not changed - update_written(root, base, changed, found)
+    try:
+        return update_wrote(root, base, changed, found, whole=True) == changed
+    except (ValueError, TypeError) as error:
+        tell_unproven(error)
+        return False
 
 
 def update_needs_no_plan(
@@ -369,38 +369,37 @@ def _is_dependency_file(path: PurePosixPath) -> bool:
     )
 
 
-def _ci_dependency_bot() -> bool:
-    from pr_text import DEPENDENCY_BOTS
-
-    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get(
-        "GITHUB_EVENT_NAME"
-    ) not in {"pull_request", "pull_request_target"}:
-        return False
-    event_path = os.environ.get("GITHUB_EVENT_PATH", "")
-    if not event_path:
-        return False
-    try:
-        event = json.loads(Path(event_path).read_text())
-    except (OSError, ValueError):
-        return False
-    pull = event.get("pull_request") if isinstance(event, dict) else None
-    user = pull.get("user") if isinstance(pull, dict) else None
-    login = user.get("login") if isinstance(user, dict) else None
-    return isinstance(login, str) and login in DEPENDENCY_BOTS
+def _pin_file(name: str) -> bool:
+    """A file that holds the tool pins the bump job moves: the pin table or a workflow."""
+    return name == PIN_TABLE or (name.startswith(".github/") and name.endswith(".yml"))
 
 
-def dependency_bot_needs_no_plan(changed: set[str], explicit_stage: bool) -> bool:
-    """Exempt verified dependency bots in CI when every changed file is a dependency manifest or lockfile."""
+def _bump_candidate(name: str) -> bool:
+    """A first look by path alone: a dependency file, an MCP file, a pin file or a skill submodule."""
+    return (
+        _is_dependency_file(PurePosixPath(name))
+        or name in MCP_FILES
+        or _pin_file(name)
+        or name.startswith(SKILL_SUBMODULES)
+    )
+
+
+def dependency_bump_needs_no_plan(
+    root: Path, base: str | None, changed: set[str], explicit_stage: bool
+) -> bool:
+    """A change of only dependency versions or pins needs no plan, whoever made it; every CI gate still runs on it."""
     if (
         explicit_stage
+        or base is None
         or not changed
-        or not _ci_dependency_bot()
-        or not all(_is_dependency_file(PurePosixPath(name)) for name in changed)
+        or not all(_bump_candidate(name) for name in changed)
     ):
         return False
-    print(
-        "Plan: dependency bot changed only dependency manifests/lockfiles; no plan needed."
-    )
+    from dependency_versions import versions_only
+
+    if not versions_only(root, base, changed):
+        return False
+    print("Plan: only dependency versions or pins changed; no plan needed.")
     return True
 
 
@@ -576,6 +575,14 @@ def size_verdict(
     names -= update_written(root, base_point, names, revision=revision)
     if not names:
         return True, "only files the verified Hard Eng update wrote"
+    if revision is None and (drifted := drifted_submodules(root, base_point, names)):
+        names -= drifted
+        if not names:
+            paths = " ".join(sorted(drifted))
+            return True, (
+                "only a submodule checkout differs from the commit that HEAD records, "
+                f"and nothing inside it changed; run `git submodule update --init -- {paths}`"
+            )
     return _verdict(
         root,
         base_point,
@@ -588,8 +595,38 @@ def size_verdict(
     )
 
 
+def drifted_submodules(root: Path, point: str, names: set[str]) -> set[str]:
+    """The submodule paths among `names` whose checkout is at another commit than HEAD records, with no change inside the checkout and none made by this branch."""
+    try:
+        declared = (root / ".gitmodules").read_text()
+    except OSError:
+        return set()
+    candidates = {name for name in names if f"path = {name}\n" in declared + "\n"}
+    if not candidates:
+        return set()
+    try:
+        listing = _git_output(root, "submodule", "status", "--", *sorted(candidates))
+        moved = {
+            line[1:].split(" ", 2)[1]
+            for line in listing.splitlines()
+            if line.startswith("+")
+        }
+        return {
+            name
+            for name in candidates & moved
+            if not _git_output(root, "-C", name, "status", "--porcelain")
+            and not _git_output(root, "diff", "--name-only", point, "HEAD", "--", name)
+        }
+    except (subprocess.CalledProcessError, OSError):
+        return set()
+
+
 def judged_point(root: Path) -> str | None:
     """The branch point that a check with no base judges from, once Hard Eng is on it; a first install keeps its own check."""
+    return keep("references", ("judged_point", str(root)), lambda: _judged_point(root))
+
+
+def _judged_point(root: Path) -> str | None:
     point = default_branch_point(root)
     if point is None:
         return None
@@ -827,22 +864,56 @@ def judged_plans(
     )
 
 
-def judged_stage(root: Path, base: str | None, stage: str | None) -> str:
-    """The stage that validate_plans reaches; a failing run is judged again without its reformatted old plans."""
+def judged_stage(
+    root: Path, base: str | None, stage: str | None, *, quick: bool = True
+) -> str:
+    """The stage that validate_plans reaches; a full check also runs the branch history, hotfix and parent progress checks beside it, which the hooks that run often skip; a pass is kept per state, so a repeat at that state reads no history. A failing run is judged again without its reformatted old plans."""
+    if quick:
+        with keeping("references"):
+            return _validated(root, base, stage)
+    from branch_cache import passed, remember, state_key
+
+    with keeping("references", "listings"):
+        point = base or judged_point(root)
+        key = None
+        if point is not None:
+            changed_files(root, point)
+            key = state_key(root, point, plan_files(root))
+        jobs = [lambda: _validated(root, base, stage)]
+        if not passed(key):
+            jobs += _history(root, point)
+        reached = cast(str, parallel_map(lambda job: job(), jobs)[0])
+        if len(jobs) > 1:
+            remember(key)
+        return reached
+
+
+def _history(root: Path, point: str | None) -> list[Callable[[], object]]:
+    from plan_hotfix import hotfix_problem
+    from plan_order import order_problem
+    from plan_progress import progress_check
+
+    return [
+        lambda: order_problem(root, point),
+        lambda: hotfix_problem(root, point),
+        lambda: progress_check(root, point),
+    ]
+
+
+def _validated(root: Path, base: str | None, stage: str | None) -> str:
     from plans import validate_plans
 
-    with keeping("references"):
-        try:
-            return validate_plans(root, base, stage)
-        except ValueError:
-            point = base or judged_point(root)
-            changed = changed_files(root, point or "HEAD") or set()
-            changed |= released_plans(root, base)
-            found = reformatted_plans(root, point, changed)
-            if not found:
-                raise
-            KEPT["references"][("reformatted", str(root))] = found
-            return validate_plans(root, base, stage)
+    try:
+        return validate_plans(root, base, stage)
+    except ValueError:
+        point = base or judged_point(root)
+        changed = changed_files(root, point or "HEAD") or set()
+        changed |= released_plans(root, base)
+        found = reformatted_plans(root, point, changed)
+        if not found:
+            raise
+        KEPT["references"][("reformatted", str(root))] = found
+        return validate_plans(root, base, stage)
 
 
 def plan_tests(root: Path, base: str | None) -> set[str]:
@@ -894,24 +965,24 @@ def commits_problem(count: int) -> str | None:
     )
 
 
-def commit_note(root: Path) -> None:
-    """Warn, never refuse, when the branch nears or passes the HE-PR-COMMITS cap."""
-    point = default_branch_point(root)
+def commit_note(root: Path, base: str | None = None) -> str:
+    """Warn, never refuse, when the branch nears or passes the HE-PR-COMMITS cap; empty when it does not. A clone with no local base refs counts from the base that the caller resolved."""
+    point = default_branch_point(root) or base
     if point is None:
-        return
+        return ""
     try:
         count = int(_git_output(root, "rev-list", "--count", f"{point}..HEAD"))
     except (subprocess.CalledProcessError, OSError, ValueError):
-        return
+        return ""
     if count < WARN_PR_COMMITS:
-        return
+        return ""
     way = (
         "Move the oldest finished commits to a PR of their own and merge it first. "
         + JOIN_COMMITS
         if count > MAX_PR_COMMITS
         else "Ship this work soon, then continue on a new branch."
     )
-    print(
+    return (
         f"Hard Eng warning: this branch has {count} commits; ship refuses a PR "
         f"with more than {MAX_PR_COMMITS} (HE-PR-COMMITS). {way}"
     )

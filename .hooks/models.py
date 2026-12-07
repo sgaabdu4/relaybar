@@ -408,12 +408,16 @@ def load_models(
     return config
 
 
-def challenge_order_for(
+def reviewer_setup(
     host: str, root: Path | None = None, *, trusted_ref: str | None = None
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], dict[str, RoleConfig]]:
+    """The reviewer order of a host and the reasoning profile of each agent, from one load of the settings."""
     if host not in HOSTS:
         raise ValueError(f"Unknown host {host!r}; expected one of {', '.join(HOSTS)}")
-    return tuple(load_models(root, trusted_ref=trusted_ref)["challenge_order"][host])
+    config = load_models(root, trusted_ref=trusted_ref)
+    return tuple(config["challenge_order"][host]), {
+        name: config["hosts"][name]["reasoning"] for name in HOSTS
+    }
 
 
 def role_config(
@@ -443,6 +447,17 @@ def cli_flags(
             flags.extend(["-c", f"service_tier={cfg['service_tier']}"])
         return flags
     return ["--model", model, "--effort", effort]
+
+
+INPUT_BYTES = {"agy": 180_000}
+
+
+def too_long(host: str, prompt: str) -> str:
+    """Why a prompt cannot go to the host binary: it holds more UTF-8 bytes than the binary reads. agy 1.5.25 keeps the first 191,586 bytes of a message and drops the rest; a reviewer of a cut prompt judges without its end."""
+    limit, size = INPUT_BYTES.get(host), len(prompt.encode())
+    if limit is None or size <= limit:
+        return ""
+    return f"not done: {host} reads at most {limit:,} bytes of a prompt, and this one is {size:,} bytes"
 
 
 def session_note(root: Path, agent: str) -> str:

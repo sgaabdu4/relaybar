@@ -1,11 +1,11 @@
 """The end of the design review: the plan decisions that the reviewer judges with, which reads of a picture are closing reads, which pictures the change did not touch, and the items that do not count. Every item that does not count stays in the record and in the printed block, with its reason."""
 
-import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
+from decision_lines import plan_decisions
 from look_answer import (
     Item,
     fail_parts,
@@ -13,10 +13,10 @@ from look_answer import (
     reviewer_measured_names,
     with_opening,
 )
+from look_pictures import Picture, Pictures, same_picture, shown_picture
 from look_records import branch_records, on_branch
-from plans import SECTION_HEADING, split_rule_line
+from plans import split_rule_line
 
-DECISION = re.compile(r"Decision:\s*(\S.*?)\s+—\s+(\S.*)")
 NEW = "new in a closing read"
 UNTOUCHED = "picture not touched by this change"
 NONE_COUNTED = "no counted item; each Fail item is listed under not counted"
@@ -44,26 +44,9 @@ NO_POINT = (
 
 
 def decisions_of(rel: str, committed: bytes) -> list[str]:
-    """Each `Decision:` line of the ux_reference section of the committed plan, as `<plan>:<line> <the line>`. A Decision line needs the choice, then a dash and the maintainer's words or the place where it was approved; any other form is refused."""
-    lines = (
-        committed.decode("utf-8", errors="replace").replace("\r\n", "\n").split("\n")
-    )
-    found: list[str] = []
-    inside = False
-    for number, raw in enumerate(lines, 1):
-        if heading := SECTION_HEADING.match(raw + "\n"):
-            inside = heading[1].strip() == "ux_reference"
-            continue
-        line = raw.strip()
-        if not inside or not line.startswith("Decision:"):
-            continue
-        if not DECISION.fullmatch(line):
-            raise ValueError(
-                f"look: {rel}:{number}: a Decision line needs the choice, then ` — ` "
-                f"and the maintainer's words or the place where it was approved: {line}"
-            )
-        found.append(f"{rel}:{number} {line}")
-    return found
+    """Each `Decision:` line of the ux_reference section of the committed plan, as `<plan>:<line> <the line>`, read by the one reader that challenge also uses; a line that it refuses stops look."""
+    text = committed.decode("utf-8", errors="replace")
+    return [f"{place} {line}" for place, line, _ in plan_decisions(rel, text)]
 
 
 def decision_text(entry: str) -> str:
@@ -120,14 +103,14 @@ class Ends:
         return text
 
 
-def read_pictures(root: Path, head: str, point: str) -> set[str]:
+def read_pictures(root: Path, head: str, point: str, known: Pictures) -> set[Picture]:
     """The pictures that a run on this branch already read: an entry that its own run read, in a clean or findings record of a head after the branch point."""
-    found: set[str] = set()
+    found: set[Picture] = set()
     for _, record in branch_records(root, head):
         if point and on_branch(root, str(record["head"]), point):
             continue
         found.update(
-            str(item.get("picture") or item.get("file"))
+            known.entry(item)
             for item in cast(list[dict[str, object]], record.get("images", []))
             if item.get("read") is True and "carried_from" not in item
         )
@@ -154,29 +137,25 @@ def ends_of(
     point: str,
     pictures: list[tuple[str, str, str]],
     earlier: list[tuple[str, str]],
+    known: Pictures,
 ) -> Ends:
-    """The ends of a run on these pictures, (frame, file name, digest) each, with the earlier points that the run rechecks. A picture is its file name, which a capture again after a fix keeps, and the route of its capture when it has one, since every route can take the default name."""
-    from ui_proof import browser_record_files
-
+    """The ends of a run on these pictures, (frame, file name, digest) each, with the earlier points that the run rechecks. A frame is in a closing read when a run on this branch read the same picture (see `Pictures`)."""
     if not point:
         print(NO_POINT)
-    captures = [record for _, record in browser_record_files(root)]
-    routes = {
-        str(record["sha256"]): str(record.get("route") or "") for record in captures
-    }
-    ids = {
-        name: f"{file} {routes[digest]}" if routes.get(digest) else file
-        for name, file, digest in pictures
-    }
-    done = read_pictures(root, head, point)
+    ids = {name: known.picture(file, digest) for name, file, digest in pictures}
+    done = read_pictures(root, head, point, known)
     return Ends(
-        closing=frozenset(name for name, picture in ids.items() if picture in done),
+        closing=frozenset(
+            name
+            for name, picture in ids.items()
+            if any(same_picture(each, picture) for each in done)
+        ),
         untouched=frozenset(
             name
             for name, _, digest in pictures
-            if untouched(root, point, digest, captures)
+            if untouched(root, point, digest, known.captures)
         ),
-        ids=ids,
+        ids={name: shown_picture(picture) for name, picture in ids.items()},
         points=frozenset(
             (label, item.frame, folded(item.element))
             for label, text in earlier

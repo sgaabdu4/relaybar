@@ -147,6 +147,7 @@ def fetch_gitlab_pull(
         rebaseable=rebaseable,
         default_branch=_optional_text(proj, "default_branch", "GitLab project"),
         base_sha=None if base_sha_raw is None else _sha(base_sha_raw, "MR base"),
+        created_at=_optional_text(mr, "created_at", "MR"),
     )
     return pull, proj
 
@@ -646,9 +647,13 @@ def _verify_gitlab_files(
     files: list[dict[str, JsonValue]] | None,
     merged_sha: str | None,
 ) -> None:
-    from ship_scope import plan_in
+    from ship_scope import deferred_problem, plan_in
     from ui_proof import ui_evidence
 
+    if stage == "delivered" and (
+        problem := deferred_problem(resolved_root, resolved_plan, pull.base_ref)
+    ):
+        raise ShippingError(problem)
     if not (policy["ui_paths"] or (stage == "delivered" and resolved_plan is None)):
         return
     if files is None:
@@ -759,6 +764,7 @@ def verify_gitlab(root: Path, plan: Path | None, mr_url: str, stage: str) -> Shi
         review_bypass=False,
         rule_note=rule_note,
         method=method,
+        opened_at=pull.created_at,
     )
 
 

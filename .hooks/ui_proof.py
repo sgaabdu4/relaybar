@@ -285,6 +285,10 @@ def measure_verdict(root: Path, head: str, digests: list[str]) -> tuple[str, str
             f"{record['image']} has findings ({_finding_rules(record)})"
             for record in failed
         ) + "; fix the screen and capture it again"
+    from ui_drift import current_records, drift_problem
+
+    if drift := drift_problem(current_records(root, head, root)):
+        return "Fail", f"{drift}; fix the screens and capture them again"
     widths = sorted({int(str(record["width"])) for _, record in found})
     seen = ", ".join(map(str, widths[:-1]))
     where = f"{seen} and {widths[-1]}" if seen else str(widths[-1])
@@ -571,13 +575,14 @@ def _look_rules_problem(
 
 
 def look_base_problem(
-    record: dict[str, object], head: str, expected_design: str, wanted: list[str]
+    record: dict[str, object], head: str, design: tuple[str, bool], wanted: list[str]
 ) -> str | None:
+    expected_design, judged = design
     if record.get("outcome") != "clean":
         return f"Look review: the record for {head[:12]} is {record.get('outcome')}; fix the screen and run `look` again"
     if expected_design and record.get("design_doc") != expected_design:
         return "Look review: the record did not judge against the current DESIGN.md; run `look` again"
-    return _look_rules_problem(record, wanted, require_design=bool(expected_design))
+    return _look_rules_problem(record, wanted, require_design=judged)
 
 
 def look_record_problem(
@@ -595,9 +600,9 @@ def look_record_problem(
 
     if problem := _plan_mismatch(record, plan_rel, plan_digest):
         return problem
-    expected = look.design_hash(root, head) if root is not None else ""
+    design = look.design_state(root, head) if root is not None else ("", False)
     if problem := look_base_problem(
-        record, head, expected, [name for name, _ in usability_rules()]
+        record, head, design, [name for name, _ in usability_rules()]
     ):
         return problem
     images = cast(list[dict[str, object]], record.get("images", []))
@@ -653,7 +658,7 @@ def evidence_problem(
     body: str,
     after: list[bytes],
     visible: list[str],
-    routes: Sequence[str] = (),
+    routes: Sequence[str] | None = None,
     plan_rel: str = "",
     plan_digest: str = "",
     read_point: str | None = None,
@@ -663,8 +668,14 @@ def evidence_problem(
     verify_native = not visible
     if not is_native(
         native_paths, root, native_heads(head), verify_native=verify_native
-    ) and (problem := measured_problem(root, head, after, routes)):
-        return problem
+    ):
+        from ui_drift import library_file, screens_problem
+
+        library = None if routes is None else library_file(root, visible)
+        if problem := measured_problem(
+            root, head, after, routes or ()
+        ) or screens_problem(root, head, root, library, routes):
+            return problem
     if problem := look_problem(
         root, head, body, after, plan_rel, plan_digest, read_point
     ):
@@ -680,7 +691,7 @@ def evidence_problem(
         ),
         verify_native=verify_native,
     ):
-        return measured_problem(root, head, after, routes)
+        return measured_problem(root, head, after, routes or ())
     return None
 
 
@@ -760,6 +771,8 @@ def ship_problem(
     if not after:
         return None
     pr_files = {str(item["filename"]) for item in files}
+    reference = reference_section(plan_text)
+    visual = reference and not NOT_APPLICABLE.match(reference)
     verified_digest = plan_digest if plan_rel and plan_rel in pr_files else ""
     return evidence_problem(
         root,
@@ -767,7 +780,7 @@ def ship_problem(
         body,
         after,
         visible,
-        surface_routes(plan_text),
+        surface_routes(plan_text) if visual else None,
         plan_rel,
         verified_digest,
         merge_base(root, base_ref, head=head, base_sha=base_sha)

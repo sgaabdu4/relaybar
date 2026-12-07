@@ -56,6 +56,7 @@ class Shipment:
     review_bypass: bool = False
     rule_note: str | None = None
     method: str = "rebase"
+    opened_at: str | None = None
 
 
 class ShippingError(ValueError):
@@ -106,6 +107,7 @@ _PR_URL = re.compile(
 _GH_TIMEOUT = 30.0
 _GIT_TIMEOUT = 30.0
 _DELIVERY_TIMEOUT = 120.0
+FETCH_TIMEOUT = 120.0
 _THREADS_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){"
     "repository(owner:$owner,name:$name){pullRequest(number:$number){"
@@ -132,6 +134,7 @@ class _PullRequest:
     rebaseable: bool | None = field(compare=False)
     default_branch: str | None = field(default=None, compare=False)
     base_sha: str | None = field(default=None, compare=False)
+    created_at: str | None = field(default=None, compare=False)
 
 
 def _run(
@@ -163,9 +166,9 @@ def _run(
     return result.stdout
 
 
-def git(root: Path, *args: str) -> str:
+def git(root: Path, *args: str, timeout: float = _GIT_TIMEOUT) -> str:
     env = os.environ | {"PYTHONDONTWRITEBYTECODE": "1"}
-    return _run(root, "git", args, _GIT_TIMEOUT, env=env)
+    return _run(root, "git", args, timeout, env=env)
 
 
 def gh(root: Path, *args: str) -> str:
@@ -348,7 +351,7 @@ def _policy(raw: dict[str, JsonValue]) -> ShippingPolicy:
         "pre_push_seconds": _number(
             raw["pre_push_seconds"], "shipping pre_push_seconds"
         ),
-        # Zero skips pre-push mutation; the default caps it at two minutes.
+        # Zero skips the mutation report; the default caps it at two minutes.
         "pre_push_mutation_seconds": _number(
             raw.get("pre_push_mutation_seconds", 120), "pre_push_mutation_seconds", True
         ),
@@ -482,6 +485,7 @@ def _pull(root: Path, owner: str, name: str, number: int) -> _PullRequest:
         base_sha=(
             None if base.get("sha") is None else _sha(base.get("sha"), "PR base")
         ),
+        created_at=_optional_text(data, "created_at", "PR"),
     )
 
 
@@ -779,7 +783,7 @@ def _remote_sha(root: Path, base: str, remote_url: str) -> str:
 def _remote_base(root: Path, base: str, remote_url: str) -> str:
     expected = _remote_sha(root, base, remote_url)
     ref = f"refs/heads/{base}:refs/remotes/origin/{base}"
-    git(root, "fetch", "--no-tags", remote_url, ref)
+    git(root, "fetch", "--no-tags", remote_url, ref, timeout=FETCH_TIMEOUT)
     current = _remote_sha(root, base, remote_url)
     if current != expected:
         raise ShippingError("remote base changed during verification")
@@ -991,4 +995,5 @@ def _verify_github(root: Path, plan: Path | None, pr_url: str, stage: str) -> Sh
         review_bypass,
         rule_note,
         method,
+        pull.created_at,
     )

@@ -9,6 +9,8 @@ from collections.abc import Callable, Mapping
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
 
+from process_group import GIT_ENV_STRIP
+
 type Env = Mapping[str, str] | None
 type FilterGuard = Callable[[list[str], Path, str | None], None]
 
@@ -41,12 +43,6 @@ XCODE_SHELL_TOOLS = {
     **{name: name for name in XCODE_SYSTEM_BINARIES if name != "sh"},
     **{path: name for name, path in XCODE_SYSTEM_BINARIES.items() if name != "sh"},
 }
-GIT_ENV_STRIP = frozenset(
-    {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}
-    | {"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
-    | {"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS"}
-    | {"GIT_ICASE_PATHSPECS"}
-)
 XCODE_TEST_ACTIONS = frozenset({"test", "test-without-building"})
 XCODE_NON_TEST_FLAGS = frozenset(
     {"-version", "-help", "-usage", "-list", "-showsdks", "-dry-run", "-n"}
@@ -681,13 +677,6 @@ def _validate_xcode_with_bundles(
     raise _xcode_command_error(f"wrapper command {command[0]!r} is not allowed")
 
 
-def validate_xcode_performance_command(
-    command: list[str], directory: Path, reject_filters: FilterGuard, env: Env = None
-) -> list[str]:
-    pinned, _, _ = _validate_xcode_with_bundles(command, directory, reject_filters, env)
-    return pinned
-
-
 def prepare_performance_gate(
     scanner: str,
     command: list[str],
@@ -695,17 +684,14 @@ def prepare_performance_gate(
     language: str | None,
     reject_filters: FilterGuard,
     env: Env = None,
-    *,
-    clean_bundles: bool = True,
 ) -> list[str]:
     if scanner == "performance-xcode":
         pinned, bundles, rm_targets = _validate_xcode_with_bundles(
             command, directory, reject_filters, env
         )
-        if clean_bundles:
-            for target in sorted(rm_targets - bundles):
-                _reject_tracked_bundle(Path(target))
-            _clean_xcode_bundles(bundles, directory, env)
+        for target in sorted(rm_targets - bundles):
+            _reject_tracked_bundle(Path(target))
+        _clean_xcode_bundles(bundles, directory, env)
         return pinned
     reject_filters(command, directory, language)
     from gate_config import performance_suites

@@ -34,91 +34,38 @@ from process_group import (
     report_gate_edits,
 )
 from push_text import (
+    PUSH_REF,
+    PUSH_TARGET,
+    enforce_push_challenge,
     package_in_submodule,
     push_check,
     runner_text,
     spared,
     warn_push_budget,
 )
-from ship_record import SETTING_NAMES, forget_ship, record_ship
+from ship_record import forget_ship, record_ship
 from shipping import (
+    FETCH_TIMEOUT,
     Shipment,
     ShippingError,
     ShippingPolicy,
-    _compare,
     _pr_url,
     _pull,
     gh,
     git,
     load_policy,
-    merge_settings,
     pushed_policy,
     reading_newer_policy_keys,
     verify,
 )
 from submodules import update_submodules
-from tool_setup import DART_CACHE, TOOL_OWNER, temporary_root
-from update import require_current
+from tool_setup import DART_CACHE, TOOL_OWNER
+from update import freshness_notice
 
 OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 GITHUB_SSH_PREFIX = re.compile(r"(?:ssh://)?git@github\.com[:/]")
 
 DERIVED_DATA = Path.home() / "Library/Developer/Xcode/DerivedData"
-
-
-def rebase_step(base: str) -> str:
-    return (
-        f"GitHub cannot rebase this PR onto {base}, so nothing was merged. "
-        f"Rebase the branch on origin/{base} and push it with --force-with-lease. "
-        "If GitHub still cannot rebase it, cut its commits (HE-PR-COMMITS). "
-        "Then wait for the checks and run ship again."
-    )
-
-
-def _stale_rebase_report(root: Path, repository: str, base: str, head: str) -> bool:
-    """True when the branch is current with base and has no merge commit."""
-    try:
-        comparison = _compare(root, repository, base, head)
-    except ShippingError:
-        return False
-    commits = comparison.get("commits")
-    return (
-        type(comparison.get("behind_by")) is int
-        and comparison["behind_by"] == 0
-        and isinstance(commits, list)
-        and comparison.get("total_commits") == len(commits)
-        and all(
-            isinstance(commit, dict)
-            and isinstance(commit.get("parents"), list)
-            and len(commit["parents"]) <= 1
-            for commit in commits
-        )
-    )
-
-
-def rebase_problem(root: Path, repository: str, base: str, head: str) -> str | None:
-    """Why a PR GitHub cannot rebase is refused; None when the repository allows another method."""
-    try:
-        allowed = merge_settings(root, repository, SETTING_NAMES)
-    except ShippingError:
-        return rebase_step(base)
-    if allowed.get("rebaseMergeAllowed") is not False:
-        if _stale_rebase_report(root, repository, base, head):
-            return (
-                f"GitHub reports that it cannot rebase this PR onto {base}, but the "
-                f"branch is current with {base} and has no merge commit, so that "
-                "report can be stale. Close the pull request and open it again, wait "
-                "for the checks, then run ship again. If GitHub still cannot rebase "
-                "it, cut its commits (HE-PR-COMMITS)."
-            )
-        return rebase_step(base)
-    if any(allowed.get(name) is True for name in SETTING_NAMES[1:]):
-        return None
-    return (
-        "This repository does not allow rebase merges, and Hard Eng merges by "
-        "rebase only, so nothing was merged. Allow rebase merges in the "
-        "repository settings, then run ship again."
-    )
 
 
 def remote_base(root: Path, branch: str | None) -> str | None:
@@ -147,7 +94,15 @@ def remote_base(root: Path, branch: str | None) -> str | None:
         raise ValueError("Cannot resolve the current remote base")
     revision = advertised[0]
     if not known(root, revision):
-        git(root, "fetch", "--no-tags", "--no-write-fetch-head", "origin", revision)
+        git(
+            root,
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "origin",
+            revision,
+            timeout=FETCH_TIMEOUT,
+        )
     return revision
 
 
@@ -425,12 +380,21 @@ def post_checkout(checkout: Path) -> int:
 
 @contextmanager
 def snapshot(
-    root: Path, revision: str, environment: dict[str, str], prepare: bool = True
+    root: Path,
+    revision: str,
+    environment: dict[str, str],
+    prepare: bool = True,
+    ref: str = "",
 ) -> Generator[Path]:
-    """A copy of a revision; without `prepare` it holds only tracked files, and no hook runs."""
-    with tempfile.TemporaryDirectory(
-        prefix="hard-eng-push-", dir=temporary_root()
-    ) as temporary:
+    """A copy of a revision; without `prepare` it holds only tracked files, and no hook runs; `ref` is the local ref that the push names."""
+    from tidy_guards import copies_folder, owned
+
+    with (
+        tempfile.TemporaryDirectory(
+            prefix="hard-eng-push-", dir=copies_folder(root, environment)
+        ) as temporary,
+        owned(Path(temporary)),
+    ):
         checkout = Path(temporary) / "project"
         hooks = [] if prepare else ["-c", "core.hooksPath=/dev/null"]
         subprocess.run(
@@ -443,6 +407,7 @@ def snapshot(
             environment[TOOL_OWNER] = os.pathsep.join(
                 [str(checkout.resolve()), str(root.resolve())]
             )
+            environment[PUSH_REF] = ref
             dart_cache = str(Path(temporary) / "dart-cache")
             environment[DART_CACHE] = dart_cache
             environment["ANALYZER_STATE_LOCATION_OVERRIDE"] = dart_cache
@@ -489,7 +454,7 @@ def mutate(
     revision = git(root, "rev-parse", "HEAD").strip()
     limit = [] if seconds is None else ["--seconds", str(seconds)]
     with snapshot(root, revision, environment) as checkout:
-        if run_hard_eng(checkout, ["check", "--base", base], environment):
+        if run_hard_eng(checkout, ["check", "--base", base, "--full"], environment):
             print(
                 "Mutation testing needs passing checks; fix the failures above first."
             )
@@ -586,26 +551,23 @@ def push_checks(
     checkout: Path,
     environment: dict[str, str],
     base: str | None,
-    policy: ShippingPolicy,
     ci: bool,
     passed: bool,
+    target: str | None = None,
 ) -> int:
-    """The checks of one pushed revision; CI runs the full check when the base leaves it there, so only the commit secret scan stays."""
+    """The checks of one pushed revision; CI runs the full check and the mutation report when the base leaves them there, so only the commit secret scan stays."""
     if ci:
         scan = ["check", "--commit-secrets", *(["--base", base] if base else [])]
-        if returncode := run_hard_eng(checkout, scan, environment):
+        named = {PUSH_TARGET: target} if target and target != base else {}
+        if returncode := run_hard_eng(checkout, scan, environment | named):
             return returncode
         print(
             'Hard Eng: the full check is left to CI (shipping pre_push_checks "ci"); '
             "the pushed commits passed the secret scan.",
             flush=True,
         )
-        # Mutation runs on installed dependencies, which the quick check installs.
-        if base is None or not policy["pre_push_mutation_seconds"]:
-            return 0
-        check = push_check("", base, True)
-    else:
-        check = push_check(runner_text(checkout), base, passed)
+        return 0
+    check = push_check(runner_text(checkout), base, passed)
     if returncode := run_hard_eng(checkout, check, environment):
         return returncode
     return int(report_gate_edits(checkout, environment))
@@ -621,9 +583,25 @@ def pre_push(root: Path) -> int:
         raise
 
 
-def check_pushes(root: Path) -> int:
-    from challenge import enforce_push_challenge
+def with_look_problem(
+    root: Path, revision: str, base: str | None, error: ValueError
+) -> str:
+    """The missing review, plus the missing look records when this checkout is the pushed revision and clean."""
+    if os.environ.get("GITHUB_ACTIONS") or os.environ.get("CI"):
+        return str(error)
+    from local_ui_proof import local_ui_proof_problem
 
+    with suppress(ShippingError, ValueError, OSError):
+        if (
+            git(root, "rev-parse", "HEAD").strip() == revision
+            and not git(root, "status", "--porcelain").strip()
+            and (problem := local_ui_proof_problem(root, base))
+        ):
+            return f"{error}\nUI evidence: {problem}"
+    return str(error)
+
+
+def check_pushes(root: Path) -> int:
     started, mutating = time.monotonic(), 0.0
     remote_tips: dict[str, str | None] = {}
     base_environment: dict[str, str] | None = None
@@ -644,28 +622,36 @@ def check_pushes(root: Path) -> int:
         if set(revision) == {"0"}:
             continue
         resolve_tip = partial(_cached_remote_base, root, policy["base"], remote_tips)
-        enforce_push_challenge(root, revision, fields[2], policy, base, resolve_tip)
-        passed = spared(root, revision, base)
-        if passed and not policy["pre_push_mutation_seconds"]:
+        try:
+            enforce_push_challenge(root, revision, fields[2], policy, base, resolve_tip)
+        except ValueError as error:
+            raise ValueError(with_look_problem(root, revision, base, error)) from error
+        passed, earlier = spared(root, revision, base)
+        ci = base_leaves_checks_to_ci(root, policy, remote_tips)
+        mutates = bool(policy["pre_push_mutation_seconds"]) and not ci
+        if passed and not earlier and not (mutates and base is not None):
             continue
         if base_environment is None:
             warn_ssh(root)
             base_environment = snapshot_environment(root)
         environment = base_environment.copy()
-        ci = base_leaves_checks_to_ci(root, policy, remote_tips)
-        scan_only = (
-            ci
-            and (base is None or not policy["pre_push_mutation_seconds"])
-            and not package_in_submodule(root, revision)
-        )
-        with snapshot(root, revision, environment, not scan_only) as checkout:
+        scan_only = ci and not package_in_submodule(root, revision)
+        with snapshot(
+            root, revision, environment, not scan_only, fields[0]
+        ) as checkout:
             if returncode := push_checks(
-                checkout, environment, base, policy, ci, passed
+                checkout,
+                environment,
+                base,
+                ci,
+                passed,
+                remote_tips.get(policy["base"]) if ci else None,
             ):
                 if (number := stop_number(returncode)) is not None:
                     print(stopped_line(number), flush=True)
                 return returncode
-            if base is not None and (limit := policy["pre_push_mutation_seconds"]):
+            if mutates and base is not None:
+                limit = policy["pre_push_mutation_seconds"]
                 began = time.monotonic()
                 arguments = ["mutation", "--base", base, "--in-place"]
                 run_hard_eng(
@@ -724,6 +710,23 @@ def unchanged_checkout(shipment: Shipment) -> None:
     index_lock = Path(git(target, "rev-parse", "--git-path", "index.lock").strip())
     if (target / index_lock).exists():
         raise ValueError("Cleanup preserves a task with an active Git index lock")
+    if kept := checkout_work(target):
+        raise ValueError(
+            "Cleanup preserves modified, untracked or ignored work: "
+            + ", ".join(kept_groups(kept))
+            + ". In that worktree, `git status --ignored --untracked-files=all` lists "
+            "each file under those paths. Delete the generated files that nobody "
+            "needs and move the others out of the worktree. Copy an edited tracked file "
+            "out, then undo its edit. Then run cleanup again."
+        )
+    if git(target, "rev-parse", "HEAD").strip() != shipment.head_sha:
+        raise ValueError("Cleanup preserves commits added after the verified PR")
+
+
+def checkout_work(target: Path) -> list[str]:
+    """Each changed, untracked or ignored path that is not a file Hard Eng or the local stack placed."""
+    from worktree_cleanup import STACK_STATE
+
     main = Path(worktrees(target)[0]["worktree"])
     own = placed_by_hard_eng(main, target)
     status = git(
@@ -738,24 +741,14 @@ def unchanged_checkout(shipment: Shipment) -> None:
     kept = [
         line[3:]
         for line in status.splitlines()
-        if line not in own | {COMPILED_HOOKS, PROOF_FOLDER}
+        if line not in own | STACK_STATE | {COMPILED_HOOKS, PROOF_FOLDER}
         and not line.startswith(folders)
     ]
     if PROOF_FOLDER in status.splitlines():
         kept += other_proof_files(target)
     for folder in folders:
         kept += changed_copies(main, target, folder[3:])
-    if kept:
-        raise ValueError(
-            "Cleanup preserves modified, untracked or ignored work: "
-            + ", ".join(kept_groups(kept))
-            + ". In that worktree, `git status --ignored --untracked-files=all` lists "
-            "each file under those paths. Delete the generated files that nobody "
-            "needs and move the others out of the worktree. Copy an edited tracked file "
-            "out, then undo its edit. Then run cleanup again."
-        )
-    if git(target, "rev-parse", "HEAD").strip() != shipment.head_sha:
-        raise ValueError("Cleanup preserves commits added after the verified PR")
+    return kept
 
 
 SUBMODULE_STATUS = re.compile(r"^(.)[0-9a-f]+ (.+?)(?: \(.*\))?$")
@@ -863,6 +856,9 @@ def cleanup(coordinator: Path, shipment: Shipment) -> None:
     if tracking in references.splitlines():
         git(coordinator, "update-ref", "-d", tracking, shipment.head_sha)
     cleanup_guard(coordinator, shipment)
+    from worktree_cleanup import stop_stack, tidy
+
+    used = stop_stack(shipment.root, coordinator)
     # Git refuses any worktree with a submodule gitlink; the guard proved it clean.
     git(coordinator, "worktree", "remove", "--force", str(shipment.root))
     print(f"Removed task worktree {shipment.root}", flush=True)
@@ -874,6 +870,11 @@ def cleanup(coordinator: Path, shipment: Shipment) -> None:
         shipment.head_sha,
     )
     print(f"Removed local task branch {shipment.branch}", flush=True)
+    tidy(coordinator, shipment.merged_sha or shipment.base, used)
+    from temp_budget import remove_old_test_folders
+
+    if note := remove_old_test_folders():
+        print(note, flush=True)
 
 
 def merge(target: Path, plan: Path | None, shipment: Shipment, method: str) -> Shipment:
@@ -908,6 +909,8 @@ def merge(target: Path, plan: Path | None, shipment: Shipment, method: str) -> S
                 ),
             )
     except ShippingError as failure:
+        from ship_scope import rebase_problem
+
         if (
             method != "join"
             and _pull(target, *_pr_url(shipment.pr_url)).rebaseable is False
@@ -968,11 +971,11 @@ def run(
     plan_path = (target / plan).resolve() if plan else None
     if plan_path is not None and not plan_path.is_relative_to(target):
         raise ValueError("Use the selected task's plan inside its worktree")
-    if stage in {"ready", "merge"}:
-        require_current(target)
     with reading_newer_policy_keys() if stage == "cleanup" else nullcontext():
         shipment, landed = stage_proof(target, plan_path, pr_url, stage, verify)
     if stage in {"ready", "merge"} and not landed:
+        if notice := freshness_notice(target, shipment.opened_at):
+            print(notice)
         pass_review(shipment)
     if shipment.rule_note:
         print(shipment.rule_note)

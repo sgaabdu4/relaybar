@@ -32,6 +32,7 @@ GITLAB_GLOBAL_KEYS = frozenset(
     )
 )
 SAFE_FALSE = {False, "false", "False"}
+GATE_RECORD = "  cache:\n    key: hard-eng-gates-$CI_COMMIT_REF_SLUG\n    fallback_keys:\n      - hard-eng-gates-$CI_DEFAULT_BRANCH\n    paths:\n      - .git/hard-eng/gate-cache\n"
 ZERO_SHA = "0" * 40
 FIX = (
     "the Hard Eng GitLab CI job must be blocking and run on every merge request; "
@@ -99,14 +100,14 @@ SETUP_LINES = (
     'export BUN_INSTALL_CACHE_DIR="${BUN_INSTALL_CACHE_DIR:-$TOOL_ROOT/bun/cache}"',
     'export GITHUB_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"',
     'export BASE_SHA="${CI_MERGE_REQUEST_DIFF_BASE_SHA:-$CI_COMMIT_BEFORE_SHA}"',
-    'command -v mise >/dev/null 2>&1 || curl -fsSL https://mise.run | MISE_INSTALL_PATH="$TOOL_ROOT/bin/mise" sh',
-    'export PATH="$TOOL_ROOT/bin:$PATH"',
 )
 IMPACT_TOOLS_LINE = (
     "SDK_TOOLS=$(python3 -c 'import os, subprocess; "
     'r = subprocess.run(["python3", ".hooks/hard-eng.py", "impact", "--base", os.environ.get("BASE_SHA", "")], capture_output=True, text=True); '
     'd = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l); '
-    'print("uv@latest" if d.get("docs_only") == "true" else d.get("tools") or os.environ["DEFAULT_SDK_TOOLS"])\')'
+    't = "uv@{uv}" if d.get("docs_only") == "true" else d.get("tools") or os.environ["DEFAULT_SDK_TOOLS"]; '
+    'h = any(x.startswith("bun@") for x in t.split()); n = t.split() + [x for x in os.environ.get("EXTRA_SDK_TOOLS", "").split() if not (h and x.startswith("bun@"))]; '
+    'print(" ".join(n if any(x.startswith("bun@") for x in n) else n + ["bun@" + (d.get("bun") or "{bun}")]))\')'
 )
 PR_TEXT_COMMAND = (
     'python3 -I -c \'import sys; sys.path.insert(0, ".hooks"); '
@@ -118,16 +119,6 @@ def _budget_minutes(ci_seconds: float) -> int:
     return max(5, math.ceil(ci_seconds * 2 / 60))
 
 
-def _shard_count(config: GateConfig) -> int:
-    counts = [
-        gate["shards"]
-        for group in config.get("packages", [])
-        for gate in group.get("checks", [])
-        if isinstance(gate.get("shards"), int)
-    ]
-    return max(counts, default=0)
-
-
 def _runner_block(config: GateConfig) -> str:
     from ci_jobs import has_swift
 
@@ -137,11 +128,15 @@ def _runner_block(config: GateConfig) -> str:
 
 
 def _script_block(shard_arg: str, default_tools: str, extra_tools: str) -> str:
+    from tool_setup import TOOL_VERSIONS
+
     check_args = f" --shard {shard_arg}" if shard_arg else ""
     lines = [
         *SETUP_LINES,
-        IMPACT_TOOLS_LINE,
-        'read -r -a tools <<< "$SDK_TOOLS ${EXTRA_SDK_TOOLS:-}"',
+        f'[ -x "$TOOL_ROOT/mise-{TOOL_VERSIONS["mise"]}/mise" ] || curl -fsSL https://mise.run | MISE_VERSION=v{TOOL_VERSIONS["mise"]} MISE_INSTALL_PATH="$TOOL_ROOT/mise-{TOOL_VERSIONS["mise"]}/mise" sh',
+        f'export PATH="$TOOL_ROOT/mise-{TOOL_VERSIONS["mise"]}:$PATH"',
+        IMPACT_TOOLS_LINE.format(uv=TOOL_VERSIONS["uv"], bun=TOOL_VERSIONS["bun"]),
+        'read -r -a tools <<< "$SDK_TOOLS"',
         'mise --no-config install "${tools[@]}" &&',
         f'MISE_FETCH_REMOTE_VERSIONS_CACHE=1h mise --no-config exec "${{tools[@]}}" -- uv run --no-project --with pyyaml python .hooks/hard-eng.py check --base "$BASE_SHA"{check_args}',
     ]
@@ -161,11 +156,12 @@ def render_gitlab_ci(
 ) -> str:
     """Render a blocking .gitlab-ci.yml matching Hard Eng's policy and shards."""
     from ci_setup import workflow_extra_tools, workflow_tools
+    from shards import shard_count
 
     timeout = _budget_minutes(ci_seconds)
     default_tools = " ".join(workflow_tools(root, config))
     extra_tools = " ".join(workflow_extra_tools(root, config))
-    shards = _shard_count(config)
+    shards = shard_count(config)
     runner = _runner_block(config)
     stages = "  - verify\n  - merge\n" if shards else "  - verify\n"
     header = (
@@ -205,6 +201,7 @@ def render_gitlab_ci(
             "  stage: verify\n" + runner + f"  timeout: {timeout}m\n"
             "  interruptible: true\n"
             + _script_block("", default_tools, extra_tools)
+            + GATE_RECORD
             + fallow
             + "\n"
         )
@@ -214,6 +211,7 @@ def render_gitlab_ci(
         "  stage: verify\n" + runner + f"  timeout: {timeout}m\n"
         "  interruptible: true\n"
         + _script_block("rest", default_tools, extra_tools)
+        + GATE_RECORD
         + fallow
         + "\n"
     )
@@ -379,11 +377,13 @@ def _flatten_script(value: object) -> list[str]:
 
 
 def _merge_job_layer(merged: dict[object, object], layer: dict[object, object]) -> None:
-    parent_vars = merged.get("variables")
-    layer_vars = layer.get("variables")
-    merged.update(layer)
-    if isinstance(parent_vars, dict) and isinstance(layer_vars, dict):
-        merged["variables"] = {**parent_vars, **layer_vars}
+    for key, value in layer.items():
+        parent = merged.get(key)
+        if isinstance(parent, dict) and isinstance(value, dict):
+            combined = {**parent}
+            _merge_job_layer(combined, value)
+            value = combined
+        merged[key] = value
 
 
 def _resolve_job(
@@ -622,13 +622,13 @@ def _shell_tamper_hits(name: str, scope: str, text: str) -> list[str]:
 
 def _script_check_scopes(script_items: list[str]) -> tuple[set[str], list[str]]:
     from ci_jobs import (
+        HARD_ENG_CHECK_COMMAND,
         check_scope,
         ends_the_command,
         shell_runs_it,
         whole_check_arguments,
         without_comment,
     )
-    from ci_setup import HARD_ENG_CHECK_COMMAND
 
     scopes: set[str] = set()
     problems: list[str] = []
@@ -786,24 +786,30 @@ def _scan_gitlab_jobs(
     return found, scopes, words
 
 
+def _parse_pipeline(text: str) -> dict[object, object]:
+    """The pipeline mapping with its `!reference` values resolved. Raises ValueError or TypeError with the reason when it does not read, and ImportError without PyYAML."""
+    import yaml
+
+    try:
+        raw = _load_gitlab_yaml(text)
+    except yaml.YAMLError as error:
+        raise ValueError("cannot be read as YAML") from error
+    resolved = _resolve_references(raw, raw) if isinstance(raw, dict) else None
+    if not isinstance(resolved, dict):
+        raise TypeError("is not a GitLab CI configuration")
+    return resolved
+
+
 def gitlab_workflow_hits(
     name: str, text: str, *, require_sharded: bool = False
 ) -> list[str]:
     """Findings for a .gitlab-ci.yml that runs Hard Eng checks."""
     try:
-        import yaml
+        data = _parse_pipeline(text)
     except ImportError:
         return []
-    try:
-        raw_data = _load_gitlab_yaml(text)
-    except yaml.YAMLError:
-        return [f"{name}:1 cannot be read as YAML: {FIX}"]
-    if not isinstance(raw_data, dict):
-        return [f"{name}:1 is not a GitLab CI configuration: {FIX}"]
-    resolved = _resolve_references(raw_data, raw_data)
-    if not isinstance(resolved, dict):
-        return [f"{name}:1 is not a GitLab CI configuration: {FIX}"]
-    data = resolved
+    except (TypeError, ValueError) as error:
+        return [f"{name}:1 {error}: {FIX}"]
     found = _workflow_rules_hits(name, data) + _job_variable_hits(
         name, "pipeline", data
     )
@@ -838,6 +844,22 @@ def gitlab_workflow_hits(
     if not covered:
         found.append(f"{name}:1 holds no blocking Hard Eng check job: {FIX}")
     return found
+
+
+def gitlab_pipeline(
+    text: str,
+) -> tuple[dict[object, object], dict[str, dict[object, object]]] | None:
+    """The pipeline with its `!reference` values resolved, and its jobs with `extends` merged; None when it does not read."""
+    try:
+        data = _parse_pipeline(text)
+    except (ImportError, TypeError, ValueError):
+        return None
+    return data, _gitlab_jobs(data)
+
+
+def gitlab_script(*parts: object) -> str:
+    """The script lines of these `script` values, one per line."""
+    return "\n".join(line for part in parts for line in _flatten_script(part))
 
 
 def gitlab_ci_check_gap(root: Path, sharded: bool = False) -> str | None:

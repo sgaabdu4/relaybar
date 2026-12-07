@@ -9,18 +9,77 @@ from pathlib import Path
 from typing import cast
 
 from gate_config import JsonValue
+from ship_record import SETTING_NAMES
 from shipping import (
     _THREADS_QUERY,
     Delivery,
     ShippingError,
     ShippingPolicy,
+    _compare,
     _complete_nodes,
     _graphql_pull,
     _pull,
     _PullRequest,
     _stage_checks,
     load_policy,
+    merge_settings,
 )
+
+
+def rebase_step(base: str) -> str:
+    return (
+        f"GitHub cannot rebase this PR onto {base}, so nothing was merged. "
+        f"Rebase the branch on origin/{base} and push it with --force-with-lease. "
+        "If GitHub still cannot rebase it, cut its commits (HE-PR-COMMITS). "
+        "Then wait for the checks and run ship again."
+    )
+
+
+def _stale_rebase_report(root: Path, repository: str, base: str, head: str) -> bool:
+    """True when the branch is current with base and has no merge commit."""
+    try:
+        comparison = _compare(root, repository, base, head)
+    except ShippingError:
+        return False
+    commits = comparison.get("commits")
+    return (
+        type(comparison.get("behind_by")) is int
+        and comparison["behind_by"] == 0
+        and isinstance(commits, list)
+        and comparison.get("total_commits") == len(commits)
+        and all(
+            isinstance(commit, dict)
+            and isinstance(commit.get("parents"), list)
+            and len(commit["parents"]) <= 1
+            for commit in commits
+        )
+    )
+
+
+def rebase_problem(root: Path, repository: str, base: str, head: str) -> str | None:
+    """Why a PR GitHub cannot rebase is refused; None when the repository allows another method."""
+    try:
+        allowed = merge_settings(root, repository, SETTING_NAMES)
+    except ShippingError:
+        return rebase_step(base)
+    if allowed.get("rebaseMergeAllowed") is not False:
+        if _stale_rebase_report(root, repository, base, head):
+            return (
+                f"GitHub reports that it cannot rebase this PR onto {base}, but the "
+                f"branch is current with {base} and has no merge commit, so that "
+                "report can be stale. Close the pull request and open it again, wait "
+                "for the checks, then run ship again. If GitHub still cannot rebase "
+                "it, cut its commits (HE-PR-COMMITS)."
+            )
+        return rebase_step(base)
+    if any(allowed.get(name) is True for name in SETTING_NAMES[1:]):
+        return None
+    return (
+        "This repository does not allow rebase merges, and Hard Eng merges by "
+        "rebase only, so nothing was merged. Allow rebase merges in the "
+        "repository settings, then run ship again."
+    )
+
 
 DELIVERY_TARGET_LINE = re.compile(
     r"(?im)^\s*(?:[-*+]\s+)?Delivery target:\s*(PR|Merge|Deploy)\s*$"
@@ -28,6 +87,62 @@ DELIVERY_TARGET_LINE = re.compile(
 ONE_TARGET = (
     "Verification needs one Delivery target: PR, Merge or Deploy, alone on its line"
 )
+
+
+DEFERRED = re.compile(
+    r"(?i)\bafter\W+(?:\w+\W+){0,3}?(?:merg(?:e[sd]?|ing)|deploy\w*|releas(?:e[sd]?|ing)"
+    r"|launch\w*|go(?:es)?\s+live)\b"
+    r"|\b(?:on|at|during)\s+(?:the\s+)?(?:next\s+|first\s+)?deploy(?:ment)?\b"
+    r"|\bdeploy\s+(?:run|job|workflow|pipeline)\b"
+    r"|\bpost-(?:deploy|merge|release)\w*"
+    r"|\bonce\s+(?:it\s+is\s+|it's\s+)?(?:deployed|merged|released|live)\b"
+    r"|\bis\s+the\s+real\s+(?:[\w-]+\s+){0,3}?run\b"
+    r"|\blater\b(?!\s+(?:steps?|stages?|plans?|changes?|tasks?|PRs?|work|versions?)\b)"
+)
+
+
+def deferred_run(verification: str) -> str | None:
+    """The words of a `N/A — user` reason that put the real run off until a merge, deploy or later time."""
+    from plan_runs import REAL, USER_SKIP, run_line
+
+    try:
+        kind, text = run_line(verification, REAL, "Complete")
+    except ValueError:
+        return None
+    if kind != "N/A" or not USER_SKIP.match(text):
+        return None
+    found = DEFERRED.search(text)
+    return found[0] if found else None
+
+
+def deferred_problem(root: Path, plan: Path | None, base: str) -> str | None:
+    """Why delivery is not proven: the plan on the fetched base branch still puts the real run off."""
+    if plan is None:
+        return None
+    from plans import plan_sections
+    from shipping import git
+
+    name = plan.resolve().relative_to(root.resolve()).as_posix()
+    try:
+        text = git(root, "show", f"refs/remotes/origin/{base}:{name}")
+    except ShippingError:
+        return None
+    try:
+        verification = plan_sections(text).get("Verification", "")
+    except ValueError:
+        return None
+    words = deferred_run(verification)
+    if words is None:
+        return None
+    return (
+        f"the plan on {base} puts the real run off ('{words}'); run the changed "
+        "calls now in an approved test project, never production; change the "
+        "line to `Real service: "
+        "Passed — <service>: <what ran and what it returned>`, merge that plan "
+        f"change into {base} through a PR, then run ship again for this PR: "
+        "--stage delivered if --stage merge refused, else the stage that refused "
+        "(HE-REAL-SERVICE-RUN)"
+    )
 
 
 def plan_target(root: Path, plan: Path) -> tuple[Path, str]:
@@ -45,10 +160,11 @@ def plan_target(root: Path, plan: Path) -> tuple[Path, str]:
         if validate_plan(resolved_plan) != "Complete":
             raise ShippingError("shipping requires a Complete plan")
         from plan_controls import plan_root, tracked_problem
+        from plan_runs import staging_skip_problem
 
         if problem := tracked_problem(
             resolved_plan.read_text(), plan_root(resolved_plan)
-        ):
+        ) or staging_skip_problem(resolved_plan):
             raise ShippingError(problem)
         sections = plan_sections(resolved_plan.read_text())
     except ShippingError:
@@ -170,7 +286,6 @@ def ready_threads_and_text(
 ) -> None:
     from change_size import commits_problem
     from pr_text import body_problem, ready_problem
-    from ship_actions import rebase_problem
 
     threads = _complete_nodes(
         _graphql_pull(root, *identity, _THREADS_QUERY)[1].get("reviewThreads")
@@ -233,8 +348,14 @@ def verify_stage_files_and_checks(
     revision: str,
     merged_sha: str | None,
 ) -> None:
-    """Verify delivered files and UI evidence before reading required CI checks."""
+    """Verify delivered files and UI evidence before reading required CI checks; a release shows no screens, because each came in through a PR into the base that showed them."""
+    from ship_record import route
+
+    if stage == "delivered" and (
+        problem := deferred_problem(root, plan, pull.base_ref)
+    ):
+        raise ShippingError(problem)
     files = delivered_files(root, pull, identity, policy, plan, stage)
-    if policy["ui_paths"]:
+    if policy["ui_paths"] and route(root, pull, policy["base"]) != "release":
         _ui_evidence(root, pull, files, policy, plan, merged_sha)
     _stage_checks(root, repository, revision, policy, stage, pull.base_ref)

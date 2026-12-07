@@ -2,7 +2,6 @@
 
 import fcntl
 import os
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -11,9 +10,11 @@ import time
 import xml.etree.ElementTree as ET
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, TextIO
 
+import gate_config
 import gate_times
 import swift_setup
 from browser import add_browser_command
@@ -38,10 +39,8 @@ from forge import is_ci_env
 from gate_config import Gate, GateConfig, Group, Report, nonproduction_source
 from generated_marks import generated_sources
 from project_files import keeping, stop_keeping
-from project_setup import package_script_arguments as test_arguments
 from python_setup import (
-    leave_out_children,
-    pytest_options,
+    leave_out_tests,
     require_import_contract,
     validate_pyrefly,
 )
@@ -63,17 +62,6 @@ CONFIGURED: list[Group] = []
 CHANGED_DART: dict[str, list[str]] = {}
 RECORDING = threading.Event()
 TEST_REPORTS = {"python-tests", "lcov-tests", "dart-tests", "xcode-tests"}
-SUITE_FILTERS = {
-    "python": "--lf --last-failed --deselect --stepwise --sw --ignore --ignore-glob",
-    "javascript": "--test-only --test-name-pattern --test-skip-pattern --testNamePattern "
-    "--testPathPattern --testPathPatterns --testPathIgnorePatterns --grep --fgrep "
-    "--changed --onlyChanged --findRelatedTests --related --onlyFailures "
-    "--shard --project --selectProjects",
-    "dart": "--name --plain-name --tags --exclude-tags --total-shards --shard-index",
-    "deno": "--filter --ignore --changed --related --shard --retry "
-    "--permit-no-files --no-check --no-lock --no-config --no-run --fail-fast "
-    "-c --config --lock --lock-write --import-map --doc-only",
-}
 
 
 def validate_typing(
@@ -91,42 +79,6 @@ def validate_typing(
         from deno_setup import validate_deno_config
 
         validate_deno_config(directory, ROOT, children)
-
-
-def reject_test_filters(
-    command: list[str], directory: Path, language: str | None
-) -> None:
-    if language == "swift":
-        return swift_setup.reject_test_filters(command)
-    arguments = test_arguments(command, directory)
-    short_flags: tuple[str, ...] = ("-n", "-N", "-t", "-x")
-    if language == "python":
-        short_flags = ()
-        for index, argument in enumerate(arguments):
-            if Path(argument).name in {"pytest", "py.test"}:
-                arguments = arguments[index + 1 :]
-                arguments += shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))
-                arguments += pytest_options(directory)
-                short_flags = ("-k", "-m")
-                break
-    elif language == "javascript":
-        short_flags = ("-t", "-g", "-f")
-    elif language == "deno":
-        short_flags = ()
-    long_flags = SUITE_FILTERS.get(language or "", SUITE_FILTERS["dart"]).split()
-    for argument in arguments:
-        if (
-            argument.split("=", 1)[0] in long_flags
-            or argument.startswith(short_flags)
-            or (language == "python" and "::" in argument)
-        ):
-            raise ValueError(
-                f"Focused test selection is not allowed in the full-suite gate: {argument}"
-            )
-    if language == "deno":
-        from deno_setup import reject_deno_test_targets
-
-        reject_deno_test_targets(command, arguments)
 
 
 def production_files(
@@ -290,6 +242,8 @@ def prepare_reports(
         raise ValueError("Reports must be separate package files")
     report_path = paths[0]
     if tests:
+        from suite_filters import reject_test_filters
+
         coverage_path = paths[1]
         expected_sources = production_files(directory, group, groups=groups)
         reject_test_filters(command, directory, group["language"])
@@ -299,6 +253,7 @@ def prepare_reports(
         raise ValueError("Import Linter must run all configured contracts")
     if scanner in {"performance-junit", "performance-dart", "performance-xcode"}:
         from performance_reports import prepare_performance_gate
+        from suite_filters import reject_test_filters
 
         command = prepare_performance_gate(
             scanner, command, directory, group.get("language"), reject_test_filters
@@ -318,6 +273,8 @@ def run_gate(
     related_base: str | None = None,
 ) -> bool:
     """Run a gate under its own limit and record how long a pass took."""
+    import gate_memory
+    from gate_schedule import gate_memory_bytes
     from process_group import install_key, note_install
 
     key = gate_times.gate_key(group, gate, related_base)
@@ -326,15 +283,34 @@ def run_gate(
     OUTPUTS.pop(name, None)
     gate_times.STOPPED_AT_LIMIT.discard(key)
     files = CHANGED_DART.get(name)
-    if files is not None and changed_dart_pass(group, gate, files, limit, groups):
-        return False
+    if files is not None:
+        from dart_changed import changed_pass
+
+        if changed_pass(
+            gate,
+            files,
+            group["path"],
+            partial(passes_alone, group, timeout=limit, groups=groups),
+        ):
+            return False
     started = time.monotonic()
-    failed = run_limited_gate(group, gate, limit, output_lock, groups, related_base)
+    with gate_memory.tracking(key) if gate_memory_bytes(gate) else nullcontext():
+        failed = run_limited_gate(group, gate, limit, output_lock, groups, related_base)
+    if gate_config.cached_role(gate):
+        from gate_cache import skipped
+
+        if skipped():
+            gate_times.MEASURED.pop(key, None)
+            return False
     if not RECORDING.is_set():
         from debt import judge
 
         failed = judge(ROOT, group, gate, failed, OUTPUTS.get(name, ""))
     failed = gate_times.settle_gate_time(ROOT, key, failed, time.monotonic() - started)
+    if gate_config.cached_role(gate):
+        from gate_cache import settle
+
+        settle(failed)
     note_install(install_key(group), gate.get("role"), failed)
     if failed:
         FAILED_GATES.append(key)
@@ -344,45 +320,15 @@ def run_gate(
     return failed
 
 
-def changed_dart_pass(
-    group: Group,
-    gate: Gate,
-    files: list[str],
-    timeout: float,
-    groups: list[Group] | None,
+def passes_alone(
+    group: Group, gate: Gate, timeout: float, groups: list[Group] | None
 ) -> bool:
-    """A quick check passes the Dart analysis on its changed files alone; a finding there leaves the verdict, and each record, to the package run."""
-    from gate_schedule import DART_ANALYSIS
-
-    if gate["command"] not in DART_ANALYSIS:
-        return False
-    started = time.monotonic()
-    first: Gate = {**gate, "command": [*DART_ANALYSIS[0], *files]}
-    try:
-        command = prepare_command(group, first, timeout, groups)
-        with tempfile.TemporaryFile(mode="w+") as log:
-            passed = (
-                not files
-                or not run_projects(
-                    group, first, command, ROOT / group["path"], timeout, log, log
-                ).returncode
-            )
-    except (ImportError, OSError, TypeError, ValueError, subprocess.SubprocessError):
-        passed = False
-    if not passed:
-        print(
-            f"Dart analysis of the changed files @ {group['path']} did not pass; "
-            "the package analysis decides.",
-            flush=True,
+    command = prepare_command(group, gate, timeout, groups)
+    with tempfile.TemporaryFile(mode="w+") as log:
+        ran = run_projects(
+            group, gate, command, ROOT / group["path"], timeout, log, log
         )
-        return False
-    print(
-        f"PASS {gate['name']} (changed Dart files only: {len(files)}; elapsed "
-        f"{time.monotonic() - started:.3f}s) @ {group['path']}; "
-        "the full check analyses the package.",
-        flush=True,
-    )
-    return True
+    return not ran.returncode
 
 
 def run_projects(
@@ -402,6 +348,11 @@ def run_projects(
     projects: list[list[str]] = [[]]
     if gate.get("role") == "types" and group.get("language") == "javascript":
         projects = typescript_projects(ROOT, command, directory)
+    space = None
+    if gate.get("role") == "tests":
+        from temp_budget import budget_bytes
+
+        space = budget_bytes(gate)
     results = [
         run_gate_command(
             gate.get("role"),
@@ -410,6 +361,7 @@ def run_projects(
             timeout,
             stdout,
             stderr,
+            space,
         )
         for project in projects
     ]
@@ -496,38 +448,36 @@ def run_settled(
     streams: tuple[IO[str] | None, TextIO],
     report_path: Path | None,
 ) -> subprocess.CompletedProcess[bytes]:
-    """Run the gate. A Semgrep scan that is complete but for named files that it ran out of time on runs again, unchanged, up to three scans; a file fails only when no scan analysed it in full."""
-    from semgrep_report import SCANS, settle, timed_out
+    """Run the gate. A Semgrep scan that is complete but for named files that it ran out of time on runs again, up to three scans, with Semgrep's own `--include` for each left file, and each retry report folds into the first; a file fails only when no scan analysed it in full."""
+    from hot_paths import semgrep_retry_command
+    from semgrep_report import SCANS, merge_retry, timed_out
 
     result = run_projects(*owner, command, directory, timeout, *streams)
-    analysed: set[str] = set()
     scan = 1
     while (
         report_path is not None
         and not result.returncode
-        and (state := timed_out(report_path, directory))
+        and (left := timed_out(report_path, directory))
         and complete_log(streams[1])
     ):
-        left = state[0] - analysed
-        analysed |= state[1]
-        if not left or scan == SCANS:
-            settle(report_path, left)
-            if left:
-                print(
-                    f"Semgrep ran out of time on {', '.join(sorted(left))} in all {SCANS} scans",
-                    flush=True,
-                )
+        note = f"Semgrep ran out of time on {', '.join(sorted(left))}"
+        if scan == SCANS:
+            print(f"{note} in all {SCANS} scans", flush=True)
             break
         scan += 1
-        print(
-            f"Semgrep ran out of time on {', '.join(sorted(left))}; "
-            f"scan {scan} of {SCANS} with the same command",
-            flush=True,
-        )
+        print(f"{note}; scan {scan} of {SCANS}", flush=True)
         streams[1].seek(0)
         streams[1].truncate()
+        first = report_path.read_text()
         report_path.unlink()
-        result = run_projects(*owner, command, directory, timeout, *streams)
+        retry = semgrep_retry_command(command, left, directory)
+        try:
+            result = run_projects(*owner, retry, directory, timeout, *streams)
+        except BaseException:
+            report_path.write_text(first)
+            raise
+        clear = not result.returncode and complete_log(streams[1])
+        merge_retry(report_path, first, left, clear)
     return result
 
 
@@ -559,6 +509,7 @@ def run_limited_gate(
         from reports import (
             SCANNERS,
             emit_dart_test_failure,
+            judge_test_reports,
             related_command,
             scanner_result,
         )
@@ -573,7 +524,7 @@ def run_limited_gate(
             )
         command = leave_out_copies(
             ROOT,
-            leave_out_children(ROOT, command, group, gate),
+            leave_out_tests(ROOT, command, group, gate, related_base is not None),
             group,
             every_group(groups),
             timeout,
@@ -584,6 +535,20 @@ def run_limited_gate(
         command, coverage_path = shard_command(
             group, gate, command, coverage_path, timeout
         )
+        if gate_config.cached_role(gate):
+            from gate_cache import cached_command
+
+            if (
+                command := cached_command(
+                    ROOT,
+                    (group, gate),
+                    command,
+                    (directory, report_path),
+                    bool(related_base) or RECORDING.is_set(),
+                    started,
+                )
+            ) is None:
+                return False
         capture = (tests and kind == "dart-tests" and report.get("stdout", True)) or (
             scanner and report.get("stdout") is True
         )
@@ -619,18 +584,11 @@ def run_limited_gate(
             report_args = (gate, report_path, command, directory, timeout)
             unfixed = scanner_result(result.returncode, scanner, *report_args)
         from process_group import parallel_hint, stopped_note
-        from reports import check_coverage, completed_tests
 
-        if (
-            result.returncode == 0
-            and tests
-            and coverage_path is not None
-            and report_path is not None
-            and not completed_tests(report_path, kind)
-        ):
-            raise ValueError("No tests actually ran (empty or entirely skipped report)")
         if result.returncode == 0 and coverage_path is not None:
-            check_coverage(coverage_path, kind, directory, expected_sources)
+            judge_test_reports(
+                (report_path, coverage_path), kind, tests, directory, expected_sources
+            )
         stop = stopped_note(result.returncode)
         print(
             f"{'PASS' if result.returncode == 0 or unfixed else 'FAIL'} {gate['name']} "
@@ -681,7 +639,7 @@ def proven_elsewhere(base: str | None, quick: bool = False) -> bool:
 
         if head := reused_pull_request(ROOT, base):
             print(
-                f"Commit {head} passed the required checks on this exact tree; "
+                f"Commit {head} passed the required checks and covers this change; "
                 "not repeating them.",
                 flush=True,
             )
@@ -692,6 +650,8 @@ def proven_elsewhere(base: str | None, quick: bool = False) -> bool:
 @keeping("freshness")
 def run_gates(groups: list[Group], timeout: float, related: str | None) -> bool | None:
     """Gate chains of separate packages overlap; None when dependency setup failed."""
+    import gate_memory
+    from compiler_twin import same_compiler
     from gate_config import parse_config
     from gate_schedule import run_checks
 
@@ -699,13 +659,23 @@ def run_gates(groups: list[Group], timeout: float, related: str | None) -> bool 
     FAILED_GATES.clear()
     config = parse_config((ROOT / "hard-eng.gates.json").read_text())
     CONFIGURED[:] = config["packages"]
-    return run_checks(
+    peaks, observed = gate_memory.scheduling(ROOT, related)
+    twin = None if RECORDING.is_set() else partial(same_compiler, ROOT)
+    result = run_checks(
         [(group, gate) for group in groups for gate in group["checks"]],
         lambda group, gate: run_gate(
             group, gate, timeout, output_lock, groups, related
         ),
         config["packages"],
+        peaks,
+        observed,
+        twin,
+        lambda group, gate: FAILED_GATES.append(
+            gate_times.gate_key(group, gate, related)
+        ),
     )
+    gate_memory.report_peaks(ROOT, related)
+    return result
 
 
 def merging_in_workflow(shard: str | None) -> bool:
@@ -725,14 +695,16 @@ def check(
     languages: LanguageFilter = NO_LANGUAGES,
     shard: str | None = None,
     static: bool = False,
+    full: bool = False,
 ) -> int:
     import plans
     from ci_setup import push_base, require_ci_base
     from gate_config import load_groups, parse_config
     from gate_times import gate_budget
     from process_group import (
-        ci_edits,
+        ci_duties,
         clean_start,
+        leaves_full_check_to_ci,
         read_installed,
         record_pass,
         save_installed,
@@ -757,7 +729,8 @@ def check(
     with check_lock(ROOT) as lock:
         installed = read_installed(lock, ROOT)
         partial = (
-            quick
+            (ci_owned := leaves_full_check_to_ci(ROOT, quick, full, shard))
+            or quick
             or languages != NO_LANGUAGES
             or not dependents
             or related_tests
@@ -771,7 +744,7 @@ def check(
             workflow_checked=merging_in_workflow(shard),
         )
         groups = quick_groups(
-            language_groups(every, languages), quick, installed, static
+            language_groups(every, languages), quick, installed, static, ci_owned
         )
         if shard:
             from shards import shard_groups
@@ -785,8 +758,14 @@ def check(
         from comments import validate_rules
 
         if verify_plan:
-            plan_stage = change_size.judged_stage(ROOT, base, plan_stage)
-        validate_rules(ROOT, base, shard != "merge", full=not quick, stage=plan_stage)
+            plan_stage = change_size.judged_stage(ROOT, base, plan_stage, quick=quick)
+        changed_file_rules(
+            validate_rules(
+                ROOT, base, shard != "merge", full=not quick, stage=plan_stage
+            ),
+            quick,
+            verify_plan,
+        )
         plans.validate_records(ROOT, base)
         before_gates(groups, quick, base)
         stop_keeping("listings")
@@ -800,14 +779,30 @@ def check(
         failed |= verify_plan and change_size.plan_skips(
             ROOT, base, groups, int(started)
         )
-        failed |= not quick and ci_edits(ROOT, base)
+        failed |= not quick and ci_duties(ROOT, base, groups, failed, production_files)
         plans.report_stage(failed, plan_stage, FAILED_GATES, quick)
-        record_pass(lock, ROOT, start, failed)
+        record_pass(lock, ROOT, start, failed, groups)
         if shard:
             from shards import mark_shard
 
             mark_shard(ROOT, shard, False)
         return int(failed)
+
+
+def changed_file_rules(changed: set[str], quick: bool, verify_plan: bool) -> None:
+    """The quick check scans the changed sources for backend query names and dropped replies, which the full check scans in the whole-project pass; only the full check reads the test projects of the changed plans."""
+    if quick:
+        from comments import UNOWNED
+        from source_scan import reply_candidates
+
+        if own := reply_candidates(ROOT, sorted(changed), UNOWNED):
+            from changed_scans import scan_refusal
+
+            scan_refusal(ROOT, own)
+    elif verify_plan:
+        from plan_runs import staging_skip_check
+
+        staging_skip_check(ROOT, changed)
 
 
 def judge_settings(groups: list[Group], timeout: float, config: GateConfig) -> None:
@@ -829,10 +824,11 @@ def before_gates(groups: list[Group], quick: bool, base: str | None) -> None:
     if not quick:
         import change_size
 
-        change_size.commit_note(ROOT)
+        if note := change_size.commit_note(ROOT):
+            print(note)
     elif base:
+        from dart_changed import changed_dart
         from gate_config import changed_files
-        from gate_schedule import changed_dart
 
         CHANGED_DART.update(changed_dart(ROOT, groups, changed_files(ROOT, base)))
 
@@ -847,8 +843,10 @@ def impact(
 
 
 def pre_push() -> int:
+    from process_group import drop_git_location
     from ship_actions import pre_push as verify_push
 
+    drop_git_location()
     return verify_push(ROOT)
 
 
@@ -879,20 +877,17 @@ def adopt() -> int:
 
 
 def check_command(args: "Namespace") -> int:
-    from process_group import exit_when_stopped
+    from process_group import drop_git_location, exit_when_stopped
     from tool_setup import ensure_python_runtime
 
     if not merging_in_workflow(args.shard):
         ensure_python_runtime()
     exit_when_stopped()
     if args.commit_secrets:
-        from gate_times import gate_budget
-        from gitleaks_scan import commit_secret_scan
-        from push_text import push_text_checks
+        from push_text import commit_secrets_check
 
-        with keeping("references", "listings"):
-            judged = push_text_checks(ROOT, args.base)
-            return commit_secret_scan(ROOT, args.base, gate_budget(ROOT)) or judged
+        return commit_secrets_check(ROOT, args.base)
+    drop_git_location()
     return check(
         base=args.base,
         plan_stage=args.plan_stage,
@@ -902,6 +897,7 @@ def check_command(args: "Namespace") -> int:
         languages=language_filter(args),
         shard=args.shard,
         static=args.static,
+        full=args.full,
     )
 
 
@@ -968,13 +964,19 @@ DELIVER_COMMANDS = frozenset(
         "bug-audit",
         "challenge",
         "env-config",
+        "local-stack",
         "ship",
         "gap-issue",
         "ci-usage",
         "hot-paths",
+        "live-change",
+        "tool-pins",
+        "shard-times",
         "pr-text",
         "text-walls",
         "ui-library",
+        "e2e-cleanup",
+        "e2e-tag",
     }
 )
 

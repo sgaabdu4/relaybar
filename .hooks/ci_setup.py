@@ -12,11 +12,21 @@ from pathlib import Path
 import forge
 import gitlab_ci
 from ci_cache import TOOL_DIRECTORIES, report_cache_problems
-from ci_jobs import migrate_bun_version, migrate_runner_variable, migrate_swift_runner
+from ci_jobs import (
+    HARD_ENG_CHECK_COMMAND,
+    PR_TEXT,
+    migrate_bun_version,
+    migrate_docs_token,
+    migrate_impact_token,
+    migrate_runner_variable,
+    migrate_swift_runner,
+    migrate_tool_pins,
+    project_workflows,
+)
 from gate_config import GateConfig, Group, json_file
 from project_files import read_project_file
 from project_setup import dependency_command
-from tool_setup import RELEASE_AGE_SECONDS
+from tool_setup import RELEASE_AGE_SECONDS, TOOL_VERSIONS
 
 MISE_INSTALL_EXEC_LINE = re.compile(
     r"(?m)^(?P<indent> +)(?P<launcher>bun x (?:\S+ )+?mise --no-config) "
@@ -43,7 +53,6 @@ DART_COMMAND = re.compile(r"\bdart\s+(?:pub|test|analyze|compile|run|format)\b")
 BUN_TOOL_SPECIFICATION = re.compile(
     r"bun@(?:latest|\d+(?:\.\d+){0,2}(?:-[\w.-]+)?)(?:\+[\w.-]+)?"
 )
-HARD_ENG_CHECK_COMMAND = re.compile(r"\.hooks/hard-eng\.py\s+check(?=\s|$)[^\n;|&]*")
 PNPM_STEP_BLOCK = re.compile(r"(?m)^      - [^\n]*\n(?:        [^\n]*\n)*")
 PNPM_ENV_LINES = re.compile(
     r'(?m)^( +)echo "PNPM_CONFIG_STORE_DIR=[^\n]*\n +echo "PNPM_CONFIG_CACHE_DIR=[^\n]*\n'
@@ -78,7 +87,8 @@ OLD_BASE = "${{ github.event.pull_request.base.sha || github.event.before }}"
 NEW_BASE = "${{ inputs.base_sha || github.event.pull_request.base.sha || github.event.before }}"
 TEMPLATE = ".github/hard-eng.yml"
 TEMPLATE_BEFORE_MOVE = ".github/workflows/hard-eng.yml"
-BOOTSTRAP_TOOLS = ["uv@latest", "python@3.12"]
+BOOTSTRAP_TOOLS = [f"uv@{TOOL_VERSIONS['uv']}", "python@3.12"]
+FLOATING_BOOTSTRAP = {"uv@latest", "bun@latest"}
 
 
 def bun_specification(root: Path, package: Group, groups: list[Group]) -> str:
@@ -106,9 +116,12 @@ def bun_specification(root: Path, package: Group, groups: list[Group]) -> str:
         )
         if owners and (owners[0] / "package.json").is_file():
             manifest = read_project_file(owners[0] / "package.json", root)
-    declared = manifest.get("packageManager", "bun@latest")
-    if isinstance(declared, str) and not declared.startswith("bun@"):
-        declared = "bun@latest"
+    pinned_bun = f"bun@{TOOL_VERSIONS['bun']}"
+    declared = manifest.get("packageManager", pinned_bun)
+    if isinstance(declared, str) and (
+        not declared.startswith("bun@") or declared == "bun@latest"
+    ):
+        declared = pinned_bun
     if (
         not isinstance(declared, str)
         or BUN_TOOL_SPECIFICATION.fullmatch(declared) is None
@@ -500,13 +513,10 @@ def migrate_affected_tools(
     template = template_text(source)
     required = workflow_tools(root, config)
     known = {tool.split("@", 1)[0] for tool in required}
-    redundant_latest = "bun@latest" not in required and any(
-        tool.startswith("bun@") and tool in required for tool in match["tools"].split()
-    )
     if any(
         tool.split("@", 1)[0] in known
         and tool not in required
-        and not (tool == "bun@latest" and redundant_latest)
+        and tool not in FLOATING_BOOTSTRAP
         for tool in match["tools"].split()
     ):
         print(
@@ -544,37 +554,16 @@ def migrate_tool_cache(source: Path, content: str) -> str:
     return content.replace(old, template[start:end], 1)
 
 
-IMPACT_BASE = "          BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha || github.event.before }}\n"
-IMPACT_TOKEN = "          GH_TOKEN: ${{ github.token }}\n"
+def migrate_gate_record(source: Path, content: str) -> str:
+    """Add the template's record of passed gates before the first check run of a generated workflow."""
+    from shards import RECORD_STEP
 
-
-def migrate_impact_token(content: str) -> str:
-    """Give the impact step the token it needs to find an already-proven change."""
-    start = content.find("        id: impact\n")
-    if start < 0:
+    template = template_text(source)
+    checks = "      - name: Run required checks\n"
+    if RECORD_STEP in content or RECORD_STEP not in template or checks not in content:
         return content
-    end = content.find("      - ", start)
-    end = len(content) if end < 0 else end
-    step = content[start:end]
-    if IMPACT_TOKEN in step or IMPACT_BASE not in step:
-        return content
-    step = step.replace(IMPACT_BASE, IMPACT_BASE + IMPACT_TOKEN, 1)
-    return content[:start] + step + content[end:]
-
-
-DOCS_SCAN = "      - name: Run the secret scan for docs-only changes\n"
-MISE_TOKEN = "          GITHUB_TOKEN: ${{ github.token }}\n"
-
-
-def migrate_docs_token(content: str) -> str:
-    """mise reads GITHUB_TOKEN, not GH_TOKEN; without it runners hit the anonymous limit."""
-    start = content.find(DOCS_SCAN)
-    end = content.find("      - ", start + 1)
-    step = content[start:end]
-    if start < 0 or end < 0 or "GITHUB_TOKEN:" in step or IMPACT_TOKEN not in step:
-        return content
-    step = step.replace(IMPACT_TOKEN, IMPACT_TOKEN + MISE_TOKEN, 1)
-    return content[:start] + step + content[end:]
+    step = template[template.index(RECORD_STEP) : template.index(checks)]
+    return content.replace(checks, step + checks, 1)
 
 
 def drop_tool_cache(content: str) -> str:
@@ -742,7 +731,9 @@ def base_plan(
             timeout=120,
         )
         try:
-            return update_plan(tree, *sources, own_hooks_env(tree), replace=True)[0]
+            return update_plan(
+                tree, *sources, own_hooks_env(tree), replace=True, chained=True
+            )[0]
         finally:
             subprocess.run(
                 [*git, "remove", "--force", str(tree)],
@@ -768,23 +759,17 @@ def migrate_project_workflows(
 def configure_ci(
     root: Path, source: Path, config: GateConfig, changes: dict[str, str]
 ) -> None:
+    from ci_default import write_push_checks
+
     adapt_ci(root, source, config, changes)
     report_cache_problems(root, changes)
-
-
-def project_workflows(root: Path) -> list[Path]:
-    return [
-        path
-        for path in (root / ".github/workflows").glob("*")
-        if path.is_file()
-        and path.suffix in {".yml", ".yaml"}
-        and path != root / PR_TEXT
-    ]
+    write_push_checks(root, config, changes)
 
 
 def adapt_ci(
     root: Path, source: Path, config: GateConfig, changes: dict[str, str]
 ) -> None:
+    from local_stack_setup import add_local_stack_job
     from shards import add_fallow_report, split_test_shards
 
     name = ".github/workflows/hard-eng.yml"
@@ -802,6 +787,7 @@ def adapt_ci(
         )
         migrated = migrate_affected_tools(root, source, config, migrated)
         migrated = migrate_docs_token(migrate_impact_token(migrated))
+        migrated = migrate_gate_record(source, migrated)
         template = source / TEMPLATE
         migrated = add_fallow_report(
             template.read_text() if template.is_file() else "", migrated
@@ -809,10 +795,15 @@ def adapt_ci(
         migrated = migrate_swift_runner(
             config, migrate_runner_variable(migrate_launcher(source, migrated))
         )
-        migrated = migrate_tool_environment(
-            migrate_bun_version(migrate_proven_fast_path(migrated))
+        migrated = migrate_tool_pins(
+            migrate_tool_environment(
+                migrate_bun_version(migrate_proven_fast_path(migrated))
+            )
         )
         migrated = split_test_shards(config, migrated)
+        migrated = add_local_stack_job(
+            root, template_text(source), migrated, config, changes
+        )
         if "\n  pull-requests:" not in migrated:
             migrated = migrated.replace(
                 OLD_PERMISSIONS, OLD_PERMISSIONS + PERMISSIONS, 1
@@ -862,8 +853,14 @@ def adapt_ci(
         " || '" + " ".join(tools) + "'",
         1,
     ).replace(block, triggers, 1)
-    changes[name] = split_test_shards(
-        config, workflow_budget(root, migrate_swift_runner(config, changes[name]))
+    changes[name] = add_local_stack_job(
+        root,
+        template_text(source),
+        split_test_shards(
+            config, workflow_budget(root, migrate_swift_runner(config, changes[name]))
+        ),
+        config,
+        changes,
     )
 
 
@@ -955,13 +952,15 @@ def push_base(root: Path, base: str | None) -> str | None:
     return gitlab_ci.resolve_push_base(root, base)
 
 
-PR_TEXT = ".github/workflows/pr-text.yml"
 GATES_FILE = "hard-eng.gates.json"
 
 
 def configure_github_ci(
     root: Path, source: Path, config: GateConfig, changes: dict[str, str]
 ) -> None:
+    from local_stack_setup import plan_local_stack
+
+    plan_local_stack(root, changes)
     if forge.detect_forge(root) == "gitlab":
         gitlab_ci.configure_gitlab_ci(root, config, changes)
         return
@@ -969,6 +968,10 @@ def configure_github_ci(
     configure_ci(root, source, config, changes)
     if workflow in changes:
         add_workflow_checks(config)
+    if workflow in changes or (root / workflow).is_file():
+        from dependency_bump import write_bump_workflow
+
+        write_bump_workflow(root, source, config, changes)
     if (
         workflow not in changes
         and not (root / workflow).is_file()

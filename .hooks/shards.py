@@ -66,6 +66,7 @@ SHARD_VAR_FLAG = re.compile(r'--shard[ \t]+"\$SHARD"')
 JOB_NAME = re.compile(r"(?m)^  ([\w-]+):\n")
 SHARD_LIST = re.compile(r"(?m)^(        shard: \[)[^\]]*\]$")
 UPLOAD = "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1"
+RECORD_STEP = "      - name: Keep the record of passed gates\n"
 DOWNLOAD = "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1"
 HEADER = "  hard-eng:\n    name: hard-eng\n"
 CHECKS_HEADER = "  checks:\n    name: hard-eng-checks\n"
@@ -150,7 +151,10 @@ def shard_weights(
     root: Path, group: Group, base: Path, sizes: dict[str, int]
 ) -> dict[str, int]:
     """Use committed deterministic millisecond weights when present, scaling size for new files."""
-    times = _load_shard_times(root, group, base)
+    return scaled_weights(_load_shard_times(root, group, base), sizes)
+
+
+def scaled_weights(times: dict[str, int], sizes: dict[str, int]) -> dict[str, int]:
     if not times:
         return sizes
     known = {
@@ -166,6 +170,62 @@ def shard_weights(
         name: known[name] if name in known else max(1, (size * total_ms) // total_bytes)
         for name, size in sizes.items()
     }
+
+
+def measured_seconds(run: Path, names: set[str], report: str) -> dict[str, float]:
+    """Worker seconds of each test file in one run: a JUnit file, or a folder of them."""
+    seconds: dict[str, float] = {}
+    for path in [run] if run.is_file() else sorted(run.rglob(Path(report).name)):
+        for case in junit_root(path).iter("testcase"):
+            parts = case.get("classname", "").split(".")
+            while parts and "/".join(parts) + ".py" not in names:
+                parts.pop()
+            if parts:
+                name = "/".join(parts) + ".py"
+                seconds[name] = seconds.get(name, 0.0) + float(case.get("time", 0))
+    return seconds
+
+
+def shard_times_command(root: Path, runs: list[Path]) -> int:
+    """Rewrite the committed weights from the mean time of each file over the given runs; a file in no run keeps its weight, else scales by size."""
+    from gate_config import parse_config
+
+    config = parse_config(
+        (root / "hard-eng.gates.json").read_text(), require_impact_review=False
+    )
+    found = [
+        (group, gate)
+        for group in config["packages"]
+        for gate in group["checks"]
+        if "shards" in gate
+    ]
+    if not found:
+        raise ValueError(
+            'No gate in hard-eng.gates.json holds "shards", so there are no weights to write.'
+        )
+    group, gate = found[0]
+    base, sizes = discover_test_files(root, group, config["packages"])
+    previous = _load_shard_times(root, group, base)
+    taken = [measured_seconds(run, set(sizes), gate["report"]["tests"]) for run in runs]
+    times: dict[str, int] = {}
+    for name in sizes:
+        seen = [run[name] for run in taken if name in run]
+        if seen:
+            times[name] = max(1, round(1000 * sum(seen) / len(seen)))
+        elif name in previous:
+            times[name] = previous[name]
+    weights = scaled_weights(times, sizes)
+    (root / group["path"] / SHARD_TIMES_FILE).write_text(
+        json.dumps(dict(sorted(weights.items())), indent=2) + "\n"
+    )
+    print(
+        f"Wrote {len(weights)} weights to {SHARD_TIMES_FILE}: "
+        f"{sum(name in times for name in weights)} from times, "
+        f"{sum(name not in times for name in weights)} scaled by size, "
+        f"{len(set(previous) - set(weights))} removed.",
+        flush=True,
+    )
+    return 0
 
 
 def _pytest_table(path: Path) -> dict[str, object] | None:
@@ -792,6 +852,14 @@ def merge_reports(root: Path, group: Group, gate: Gate, command: list[str]) -> N
         )
 
 
+def without_record(text: str) -> str:
+    """A shard job runs no cached gate, so it keeps no record of passed gates."""
+    start = text.find(RECORD_STEP)
+    if start < 0:
+        return text
+    return text[:start] + text[text.index("\n      - ", start) + 1 :]
+
+
 def split_job(content: str, numbers: str) -> str | None:
     """The one-job workflow as checks, one tests job per shard and the gate job; None when it is not the generated one-job form."""
     names = JOB_NAME.findall(content.partition("\njobs:\n")[2])
@@ -807,7 +875,9 @@ def split_job(content: str, numbers: str) -> str | None:
     rest = content[start + len(HEADER) :].rstrip("\n") + "\n"
     checks = CHECK_LINE.sub(lambda match: match[1] + " --shard rest", rest)
     checks = IMPACT_LINE.sub(lambda match: match[1] + " --shard rest", checks)
-    tests = CHECK_LINE.sub(lambda match: match[1] + ' --shard "$SHARD"', rest)
+    tests = without_record(
+        CHECK_LINE.sub(lambda match: match[1] + ' --shard "$SHARD"', rest)
+    )
     tests = IMPACT_LINE.sub(lambda match: match[1] + ' --shard "$SHARD"', tests)
     tests = tests.replace(
         "    env:\n", "    env:\n      SHARD: ${{ matrix.shard }}\n", 1
@@ -876,16 +946,20 @@ def one_job(content: str) -> str:
     return restored if split_job(restored, numbers) == normalized else content
 
 
+def shard_count(config: GateConfig) -> int:
+    """The most shards that any package gate asks for; 0 when none shards."""
+    counts = [
+        gate["shards"]
+        for group in config.get("packages", [])
+        for gate in group.get("checks", [])
+        if isinstance(gate.get("shards"), int)
+    ]
+    return max(counts, default=0)
+
+
 def split_test_shards(config: GateConfig, content: str) -> str:
     """The one-job workflow as checks, one tests job per shard and the required hard-eng job."""
-    count = max(
-        (
-            gate.get("shards", 0)
-            for group in config["packages"]
-            for gate in group["checks"]
-        ),
-        default=0,
-    )
+    count = shard_count(config)
     if not count:
         restored = one_job(content)
         if restored == content and CHECKS_HEADER in content:

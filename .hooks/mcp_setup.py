@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from gate_config import JsonObject, JsonValue, json_file, repository_files
-from project_files import parse_project_text, read_project_file
+from project_files import MCP_FILES, parse_project_text, read_project_file
 
 PATH_SEPARATOR = r"""(?:[/\\]+|['"]\s*/\s*['"])"""
 RETIRED_APPWRITE_REFERENCE = re.compile(
@@ -35,6 +35,7 @@ RETIRED_INTEGRATIONS = re.compile(
     r"(?<![a-z0-9-])(?:context-mode|codebase-memory(?:-mcp)?)(?![a-z0-9-])",
     re.IGNORECASE,
 )
+COPILOT_HOOKS = ".github/hooks"
 COPILOT_HOOK_COMMAND = re.compile(
     r'(?:bash|sh) (?:"\$\((?:env -u GIT_DIR )?git rev-parse --show-toplevel\)/)?'
     r'\.hard-eng/(?:bootstrap|hook)\.sh"? copilot(?: [a-z]+)?'
@@ -43,6 +44,29 @@ APPWRITE_CLI_FILES = (
     ".agents/skills/appwrite-backend/references/appwrite-cli.md",
     ".agents/skills/appwrite-backend/scripts/appwrite-schema-guard.mjs",
     ".agents/skills/appwrite-backend/scripts/appwrite-schema-guard.test.mjs",
+)
+APPWRITE_SCAN_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".ps1",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".dart",
+        ".json",
+        ".jsonc",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+    }
 )
 
 
@@ -64,28 +88,7 @@ def retire_appwrite_cli(root: Path, source: Path, previous: Path | None) -> list
         if (
             name in owned
             or not contained(root, path)
-            or path.suffix
-            not in {
-                ".py",
-                ".sh",
-                ".bash",
-                ".zsh",
-                ".ps1",
-                ".js",
-                ".mjs",
-                ".cjs",
-                ".jsx",
-                ".ts",
-                ".tsx",
-                ".dart",
-                ".json",
-                ".jsonc",
-                ".yaml",
-                ".yml",
-                ".toml",
-                ".ini",
-                ".cfg",
-            }
+            or path.suffix not in APPWRITE_SCAN_SUFFIXES
         ):
             continue
         if RETIRED_APPWRITE_REFERENCE.search(
@@ -148,13 +151,10 @@ def appwrite_cloud_endpoint(endpoint_value: str) -> bool:
 
 
 def existing_servers(root: Path, service: str) -> list[JsonObject]:
+    from agy_plugins import plugin_mcp_files
+
     existing: list[JsonObject] = []
-    for name in (
-        ".mcp.json",
-        ".github/mcp.json",
-        ".codex/config.toml",
-        ".agents/mcp_config.json",
-    ):
+    for name in (*MCP_FILES, *plugin_mcp_files(root)):
         path = root / name
         if not path.exists():
             continue
@@ -182,10 +182,33 @@ def service_value(existing: list[JsonObject], variable: str) -> str | None:
     return values.pop() if values else None
 
 
+def known_value(
+    root: Path,
+    existing: list[JsonObject],
+    variable: str,
+    launcher: str,
+    *options: set[str],
+) -> str | None:
+    """The value an entry or the variable gives; with neither and no repository launcher, the deployed environment's file, then staging's, fills the gap."""
+    from env_config_values import deployed_url
+
+    value = service_value(existing, variable)
+    if value is not None or existing or repository_launcher(root, launcher):
+        return value
+    return deployed_url(root, *options)
+
+
 def appwrite_server(root: Path) -> JsonObject | None:
     """Reuse a known target; never default Cloud projects to API-key auth."""
     existing = existing_servers(root, "appwrite")
-    endpoint_value = service_value(existing, "APPWRITE_ENDPOINT")
+    endpoint_value = known_value(
+        root,
+        existing,
+        "APPWRITE_ENDPOINT",
+        "./scripts/appwrite-mcp",
+        {"appwrite", "endpoint"},
+        {"appwrite", "url"},
+    )
     launchers = {
         launcher
         for server in existing
@@ -359,13 +382,18 @@ def detected_servers(
             "Legacy Dart MCP entry: replace only its package command with dart mcp-server, preserving custom settings, then rerun setup"
         )
     if "Appwrite" in active:
+        from local_stack_setup import local_appwrite_server
+
         optional["Appwrite"] = appwrite_server(root)
+        optional["Appwrite-local"] = local_appwrite_server(root)
     if "Sentry" in active:
         optional["Sentry"] = sentry_server(root)
     if "Supabase" in active:
-        from supabase_setup import supabase_server
+        from supabase_setup import local_supabase_server, supabase_server
 
         optional["Supabase"] = supabase_server(root)
+        optional["Supabase-local"] = local_supabase_server(root)
+    active += [f"{service}-local" for service in ("Appwrite", "Supabase")]
     return {
         service.lower(): settings
         for service in active
@@ -550,7 +578,7 @@ def retire_copilot_hooks(root: Path, command: str) -> list[str]:
     from update import contained
 
     retired: list[str] = []
-    for target in root.glob(".github/hooks/*.json"):
+    for target in root.glob(f"{COPILOT_HOOKS}/*.json"):
         name = str(target.relative_to(root))
         current: JsonObject = json.loads(target.read_text())
         wiring = current.get("hooks")
@@ -813,45 +841,6 @@ def _agy_server_from_codex(settings: JsonValue) -> JsonObject | None:
     return mirrored
 
 
-def _git_tracked(root: Path, relative: str) -> bool:
-    spec = ":(literal)" + relative
-    return (
-        subprocess.run(
-            ["git", "ls-files", "--error-unmatch", "--", spec],
-            cwd=root,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        ).returncode
-        == 0
-    )
-
-
-def _is_git_ignored(root: Path, name: str) -> bool:
-    path = root / name
-    if not path.exists() and not path.is_symlink():
-        return False
-    resolved = path.resolve()
-    root_resolved = root.resolve()
-    if not resolved.is_relative_to(root_resolved):
-        return True
-    target = resolved.relative_to(root_resolved).as_posix()
-    if target != name:
-        return not (_git_tracked(root, name) and _git_tracked(root, target))
-    ignored = subprocess.run(
-        ["git", "check-ignore", "-q", "--", name],
-        cwd=root,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    if ignored.returncode == 1:
-        return False
-    if ignored.returncode != 0:
-        return (root / ".git").exists()
-    return not _git_tracked(root, name)
-
-
 def _mirror_agy_servers(
     existing: JsonObject,
     covered: set[str],
@@ -904,32 +893,37 @@ def configure_agy_mcp(
         key for key, settings in existing.items() if retired_server(key, settings)
     }:
         del existing[server]
-    for plugin in sorted(detected.keys() - existing.keys()):
-        existing[plugin] = detected[plugin]
+    from agy_plugins import is_git_ignored, sync_agy_plugins
+
     parsed_codex = (
         tomllib.loads(codex_config).get("mcp_servers", {}) if codex_config else {}
     )
     codex_servers: JsonObject = parsed_codex if isinstance(parsed_codex, dict) else {}
     mirrored_claude = (
-        {} if claude_servers and _is_git_ignored(root, ".mcp.json") else claude_servers
+        {} if claude_servers and is_git_ignored(root, ".mcp.json") else claude_servers
     )
     mirrored_codex = (
         {}
-        if codex_servers and _is_git_ignored(root, ".codex/config.toml")
+        if codex_servers and is_git_ignored(root, ".codex/config.toml")
         else codex_servers
     )
+    plugin_retired, plugin_covered = sync_agy_plugins(
+        root, changes, detected, mirrored_claude, mirrored_codex
+    )
+    for plugin in sorted(detected.keys() - existing.keys() - plugin_covered):
+        existing[plugin] = detected[plugin]
     _mirror_agy_servers(
         existing,
-        detected.keys() | (pending or set()),
+        detected.keys() | (pending or set()) | plugin_covered,
         mirrored_claude,
         mirrored_codex,
     )
     if json.dumps(current) == before:
-        return []
+        return plugin_retired
     if current == {"mcpServers": {}}:
-        return [name] if target.exists() else []
+        return [*plugin_retired, name] if target.exists() else plugin_retired
     changes[name] = json_file(root, current)
-    return []
+    return plugin_retired
 
 
 def configure_codex_mcp(
