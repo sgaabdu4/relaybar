@@ -80,6 +80,21 @@ struct PoolOrderTests {
         #expect(!PoolOrder.nearlyUsedUp(pausedBlocked))
     }
 
+    @Test func myOrderUsesEachAccountUntilItRunsOut() {
+        let saved = ["a@example.com", "b@example.com", "c@example.com"]
+        let low = PoolOrder.plan(
+            kind: .claude, members: [member("a@example.com", weekly: 93), member("b@example.com", session: 99), member("c@example.com")],
+            saved: saved, mode: .manual)
+        #expect(emails(low) == saved)
+        #expect(low.inUse?.credential.email == "a@example.com")
+        let empty = PoolOrder.plan(
+            kind: .claude,
+            members: [member("a@example.com", weekly: 100), member("b@example.com", session: 99.6), member("c@example.com")],
+            saved: saved, mode: .manual)
+        #expect(emails(empty) == ["c@example.com", "a@example.com", "b@example.com"])
+        #expect(empty.inUse?.credential.email == "c@example.com")
+    }
+
     @Test func returnsItAfterReset() {
         let saved = ["a@example.com", "b@example.com"]
         let nearly = PoolOrder.plan(kind: .claude, members: [member("a@example.com", session: 97), member("b@example.com")], saved: saved)

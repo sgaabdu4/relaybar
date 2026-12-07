@@ -16,11 +16,15 @@ public struct PoolPlan: Equatable, Sendable {
 public enum PoolOrder {
     public static let lowPercent = 10
 
-    public static func nearlyUsedUp(_ member: PoolMember) -> Bool {
+    public static func nearlyUsedUp(_ member: PoolMember) -> Bool { below(lowPercent, member) }
+
+    static func usedUp(_ member: PoolMember) -> Bool { below(1, member) }
+
+    private static func below(_ percent: Int, _ member: PoolMember) -> Bool {
         guard serving(member) else { return false }
         if member.credential.quotaBlocked { return true }
         guard case .active(let session, let weekly, _) = member.state else { return false }
-        return [session, weekly].contains { ($0?.left ?? 100) < lowPercent }
+        return [session, weekly].contains { ($0?.left ?? 100) < percent }
     }
 
     public static func plan(
@@ -35,7 +39,7 @@ public enum PoolOrder {
         let base = known + added
         let effective =
             mode == .manual
-            ? base.filter { !nearlyUsedUp($0) } + base.filter(nearlyUsedUp)
+            ? base.filter { !usedUp($0) } + base.filter(usedUp)
             : resetFirst(base.filter { serving($0) && !nearlyUsedUp($0) }, now: now)
                 + resetFirst(base.filter { serving($0) && nearlyUsedUp($0) }, now: now) + base.filter { !serving($0) }
         let changes = effective.enumerated().compactMap { index, member -> PoolPriority? in
