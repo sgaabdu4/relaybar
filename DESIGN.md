@@ -3,6 +3,32 @@ platform: macOS
 toolkit: AppKit
 theme: Sources/Relaybar/Theme.swift
 library: UI-LIBRARY.md
+spacing:
+  hairline: 1px
+  xxs: 2px
+  xs: 4px
+  sm: 6px
+  bar: 7px
+  md: 8px
+  toast: 9px
+  lg: 10px
+  xl: 12px
+  card: 14px
+  indent: 18px
+  panel: 20px
+rounded:
+  track: 2px
+  tag: 4px
+  button: 5px
+  row: 6px
+  box: 8px
+  panel: 10px
+  toast: 12px
+layout:
+  content_max: 384px
+  list: card
+  detail: dialog
+  form: above
 ---
 
 # Relaybar Design
