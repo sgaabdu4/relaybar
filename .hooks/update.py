@@ -2,11 +2,12 @@
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
+from datetime import datetime
 from operator import itemgetter
 from pathlib import Path
 
@@ -14,12 +15,14 @@ import agent_hooks
 import hook_chain
 import source_trees
 from gate_config import SOURCE_FILE, load_groups, repository_files
-from local_edits import refusal_reason
+from local_edits import OLD_GENERATION, refusal_reason
 from mcp_setup import retired_settings
 from project_files import keep, tell_once
 from project_files import replace_file as atomic_replace_file
-from release_history import StaleRelease, ordered
+from release_history import COMMIT_ID, StaleRelease, ordered, reached_main
 from submodules import update_submodules
+from update_gates import validate_gates
+from update_notices import newer_notice, stale_error
 from update_runner import (
     REPAIR_SUBJECT,
     commit_update,
@@ -27,15 +30,12 @@ from update_runner import (
     known_failure,
     rebase_sessions,
     remember_failure,
-    stale_error,
     tree_entries,
     undo_hooked_commit,
     update_attempt,
     update_blocker,
     uv_run,
 )
-
-COMMIT_ID = re.compile(r"[0-9a-f]{40}")
 
 UPSTREAM = "sgaabdu4/hard-eng"
 REPOSITORY = f"https://github.com/{UPSTREAM}.git"
@@ -122,48 +122,71 @@ def verified_revision(revision: str) -> bool:
     )
 
 
+def newer_commits(previous: str) -> Iterator[tuple[str, str]]:
+    """Each commit of upstream main after `previous`, newest first, as its id and the time it reached main."""
+    return reached_main(
+        previous,
+        lambda page: github_json(
+            f"repos/{UPSTREAM}/commits?sha=main&per_page=100&page={page}"
+        ),
+    )
+
+
 def latest_verified(previous: str) -> str | None:
     if not upstream_moved(previous):
         return None
-    page = 1
-    while True:
-        commits = github_json(
-            f"repos/{UPSTREAM}/commits?sha=main&per_page=100&page={page}"
-        )
-        if not isinstance(commits, list):
-            raise TypeError("GitHub commits response must be a list")
-        if not commits:
-            return None
-        for commit in commits:
-            if not isinstance(commit, dict):
-                raise TypeError("GitHub commit must be an object")
-            revision = commit["sha"]
-            if revision == previous:
-                return None
-            if not isinstance(revision, str) or not COMMIT_ID.fullmatch(revision):
-                raise ValueError("GitHub returned an invalid commit")
-            if verified_revision(revision):
-                return revision
-        page += 1
+    return next(
+        (
+            revision
+            for revision, _ in newer_commits(previous)
+            if verified_revision(revision)
+        ),
+        None,
+    )
 
 
-def require_current(root: Path) -> None:
-    """Check installed-scaffold freshness without changing verified work."""
+def moment(text: str | None, what: str) -> datetime:
+    if not text:
+        raise ValueError(f"the time {what} is unknown")
+    return datetime.fromisoformat(text)
+
+
+def newer_revisions(previous: str, opened: str | None) -> tuple[str | None, str | None]:
+    """The newest verified revision after `previous`, and the newest verified one published before the pull request opened at `opened`."""
+    if not upstream_moved(previous):
+        return None, None
+    cutoff = moment(opened, "the pull request was opened")
+    newest = None
+    for revision, published in newer_commits(previous):
+        before = moment(published, "a newer commit was made") < cutoff
+        if (newest is not None and not before) or not verified_revision(revision):
+            continue
+        newest = newest or revision
+        if before:
+            return newest, revision
+    return newest, None
+
+
+def freshness_notice(root: Path, opened: str | None) -> str | None:
+    """The notice for a newer verified revision that came after the pull request opened at `opened`, or None. Raises when a newer verified revision came before it, or when the installed revision is not a published, verified commit."""
     marker = root / SOURCE_FILE
     if not marker.exists():
-        return
+        return None
     try:
         metadata = json.loads(marker.read_text())
         previous = metadata.get("revision") if isinstance(metadata, dict) else None
         if not isinstance(previous, str) or not COMMIT_ID.fullmatch(previous):
             raise ValueError("installed revision is not a published commit")
-        revision = latest_verified(previous)
+        if not verified_revision(previous):
+            raise ValueError("installed revision has no passing Hard Eng check")
+        newest, before = newer_revisions(previous, opened)
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
         raise ValueError(
             f"Hard Eng freshness could not be verified: {error}"
         ) from error
-    if revision is not None:
-        raise stale_error(root, revision)
+    if before is not None:
+        raise stale_error(root, before)
+    return None if newest is None else newer_notice(root, newest)
 
 
 def fetch_sources(temporary: Path, revision: str, previous: str) -> tuple[Path, Path]:
@@ -241,6 +264,7 @@ def scaffold_files(source: Path) -> set[str]:
                 "*.py",
                 "ruff.toml",
                 "dart_declarations.pubspec.*",
+                "doc_starters.txt",
                 "text_walls.*",
                 "untrusted-input.d.ts",
             )
@@ -373,14 +397,6 @@ def update_plan(
             raise ValueError(f"Local skill link differs: {name}")
     retired = [name for name, content in plan["files"].items() if content is None]
     return changes, links, hook, retired
-
-
-OLD_GENERATION = (
-    ".hard-eng/bootstrap.sh",
-    ".hard-eng/hook.sh",
-    "AGENTS.override.md",
-    ".github/instructions/hard-eng.instructions.md",
-)
 
 
 def old_generation_files(root: Path) -> list[str]:
@@ -626,37 +642,6 @@ def install_planned_hook(root: Path, hook: tuple[str, str]) -> bool:
     return True
 
 
-GATE_CHECK = """import sys
-sys.path.insert(0, sys.argv[1])
-from gate_config import parse_config
-from gitleaks_scan import validate_current_files_gate
-config = parse_config(sys.stdin.read())
-gates = config['shared'] + [gate for group in config['packages'] for gate in group['checks']]
-for gate in gates:
-    validate_current_files_gate(gate.get('role'), gate['command'])
-"""
-
-
-def validate_gates(root: Path, source: Path, changes: dict[str, str | None]) -> None:
-    """Upstream CI proved the hooks; pre-push and CI run the project's gates on the commit."""
-    name = "hard-eng.gates.json"
-    result = subprocess.run(
-        [sys.executable, "-I", "-c", GATE_CHECK, str(source / ".hooks")],
-        input=changes.get(name) or (root / name).read_text(),
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
-    if result.returncode:
-        sys.stderr.write(result.stderr)
-        reason = (result.stderr.strip().splitlines() or [f"exit {result.returncode}"])[
-            -1
-        ]
-        raise ValueError(f"the updated hooks reject {name}: {reason}")
-
-
 def repair_current_hook(root: Path, previous: str) -> str:
     worktree = hook_chain.install_worktree_hook(root)
     if not pre_push_missing(root) and not hook_chain.foreign_hook(
@@ -807,10 +792,14 @@ INSTALLED_FILES = {
     ".husky/pre-push",
     ".github/workflows/hard-eng.yml",
     ".github/workflows/pr-text.yml",
+    ".github/workflows/hard-eng-bump.yml",
     ".gitlab-ci.yml",
     *agent_hooks.HOOK_FILES.values(),
     agent_hooks.CODEX_RULES_FILE,
 }
+
+UNVERIFIED = "Scaffold update does not identify a successful upstream hard-eng check"
+UNPROVEN = (OSError, subprocess.SubprocessError, StaleRelease)
 
 
 def maybe_installed(name: str) -> bool:
@@ -937,19 +926,9 @@ def check_scaffold_update(
     root: Path, base: str, *, sources: bool = True, rules_proven: bool = True
 ) -> bool:
     found = update_in_diff(root, base)
-    if found is None or not all(maybe_installed(name) for name in found[2]):
+    if found is None or (not rules_proven and found[2] & RULE_FILES):
         return False
-    if not rules_proven and found[2] & RULE_FILES:
-        return False
-    revision, previous, names = found
-    if not verified_revision(revision):
-        raise ValueError(
-            "Scaffold update does not identify a successful upstream hard-eng check"
-        )
-    try:
-        if not release_installed(root, base, names, revision, previous):
-            return False
-    except (subprocess.CalledProcessError, StaleRelease):
+    if update_wrote(root, base, found[2], found[:2], whole=True) != found[2]:
         return False
     if sources:
         load_groups(root)
@@ -962,11 +941,9 @@ def check_scaffold_update(
 
 def installed_update_paths(root: Path, base: str) -> set[str]:
     """Changed paths a verified update installed exactly; they add no package scope."""
-    found = update_in_diff(root, base)
-    if found is None:
+    if (found := update_in_diff(root, base)) is None:
         return set()
-    revision, previous, names = found
-    return proven_installed(root, base, names, revision, previous)
+    return proven_installed(root, base, found[2], *found[:2])
 
 
 def proven_installed(
@@ -974,11 +951,45 @@ def proven_installed(
 ) -> set[str]:
     """The installed paths among these names, when the verified release installs them exactly."""
     installed = {name for name in names if maybe_installed(name)}
+    return update_wrote(root, base, installed, (revision, previous))
+
+
+def update_wrote(
+    root: Path,
+    base: str,
+    names: set[str],
+    found: tuple[str, str],
+    *,
+    whole: bool = False,
+) -> set[str]:
+    """The names the verified update wrote, release files and setup edits; whole: all or none, and a refusal raises."""
+    from ci_setup import setup_written
+    from local_edits import setup_may_write
+
+    installed = {name for name in names if maybe_installed(name)}
+    rest = names - installed
+    if not installed or (whole and not all(map(setup_may_write, rest))):
+        return set()
+
+    def setup_wrote() -> set[str]:
+        try:
+            return setup_written(root, base, rest, shared_sources(*found))
+        except (ValueError, TypeError) as error:
+            source_trees.tell_unproven(error)
+            return set()
+
     try:
-        proven = keep(
-            "references", ("verified", revision), lambda: verified_revision(revision)
-        ) and release_installed(root, base, installed, revision, previous)
+        if not keep(
+            "references", ("verified", found[0]), lambda: verified_revision(found[0])
+        ):
+            raise ValueError(UNVERIFIED)
+        if whole and rest and setup_wrote() != rest:
+            return set()
+        if not release_installed(root, base, installed, *found):
+            return set()
+        return names if whole or not rest else installed | setup_wrote()
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+        if whole and not isinstance(error, UNPROVEN):
+            raise
         source_trees.tell_unproven(error)
         return set()
-    return installed if proven else set()

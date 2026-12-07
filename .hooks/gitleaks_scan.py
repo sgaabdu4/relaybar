@@ -359,6 +359,12 @@ def new_commits_command(
     ]
 
 
+ROLE_ENVIRONMENT = {
+    "freshness": {"POETRY_SOLVER_MIN_RELEASE_AGE": "2"},
+    "tests": {"TZ": "Pacific/Kiritimati"},
+}
+
+
 def run_gate_command(
     role: object,
     command: list[str],
@@ -366,8 +372,9 @@ def run_gate_command(
     timeout: float,
     stdout: IO[str] | None,
     stderr: IO[str],
+    space: int | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    """Run ordinary gates directly and point current-file scans at a snapshot."""
+    """Run ordinary gates directly and point current-file scans at a snapshot; a tests gate with a `space` budget keeps pytest's temporary folders in its own folder and measures them once."""
     if role == "secrets-files":
         return run_current_files(command, directory, timeout, stdout, stderr)
     environment = {**scan_environment(), "PNPM_CONFIG_DLX_CACHE_MAX_AGE": "0"}
@@ -375,8 +382,7 @@ def run_gate_command(
         from tool_setup import scanner_uv_env
 
         environment = scanner_uv_env(environment)
-    if role == "freshness":
-        environment["POETRY_SOLVER_MIN_RELEASE_AGE"] = "2"
+    environment.update(ROLE_ENVIRONMENT.get(str(role), {}))
     with tempfile.TemporaryDirectory(prefix="hard-eng-gate-") as temporary:
         if role == "ci-security":
             from update import github_token
@@ -391,16 +397,26 @@ def run_gate_command(
         if role == "deployment":
             copy_scan_tree(directory, Path(temporary))
             command = [temporary if value == "." else value for value in command]
+        from temp_budget import run_measured
+
         result = subprocess.CompletedProcess(
             command,
-            run_in_group(
+            run_measured(
                 command,
-                cwd=directory,
-                timeout=timeout,
-                env=environment,
-                stdout=stdout,
-                stderr=stderr,
-            ).returncode,
+                Path(temporary),
+                space,
+                lambda words: (
+                    run_in_group(
+                        words,
+                        cwd=directory,
+                        timeout=timeout,
+                        env=environment,
+                        stdout=stdout,
+                        stderr=stderr,
+                    ).returncode
+                ),
+                stderr,
+            ),
         )
     if role == "ci-security" and result.returncode == 3:
         from gate_config import has_workflows, repository_files

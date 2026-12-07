@@ -554,8 +554,11 @@ def _parsed_project_ref(parsed: ParseResult) -> str | None:
 def _raw_supabase_entries(
     root: Path, parsed_cache: dict[str, ParseResult] | None = None
 ) -> list[tuple[str, JsonObject]]:
+    from agy_plugins import plugin_mcp_files
+
     found: list[tuple[str, JsonObject]] = []
-    for name, section in MCP_FILES:
+    files = (*MCP_FILES, *((name, "mcpServers") for name in plugin_mcp_files(root)))
+    for name, section in files:
         path = root / name
         if not path.is_file():
             continue
@@ -586,7 +589,12 @@ def _validate_url_entry(
         raise ValueError(
             f"Unsupported existing Supabase MCP entry in {host_file}; use 'url' instead of 'serverUrl'"
         )
-    allowed_keys = CLOUD_MCP_KEYS.get(host_file, frozenset({"type", "url"}))
+    key_owner = (
+        ".agents/mcp_config.json"
+        if host_file.startswith(".agents/plugins/")
+        else host_file
+    )
+    allowed_keys = CLOUD_MCP_KEYS.get(key_owner, frozenset({"type", "url"}))
     if unexpected := sorted(set(server) - allowed_keys):
         raise ValueError(
             f"Unsupported existing Supabase MCP entry in {host_file}; remove unsupported fields ({', '.join(unexpected)}) so no credentials are stored in tracked MCP config"
@@ -669,6 +677,7 @@ def _resolve_cloud_url(
     existing: list[JsonObject],
     host_ref: str | None = None,
     parsed_cache: dict[str, ParseResult] | None = None,
+    fallback_ref: str | None = None,
 ) -> str | None:
     from mcp_setup import server_url
 
@@ -688,7 +697,8 @@ def _resolve_cloud_url(
                 "SUPABASE_MCP_URL must use https://mcp.supabase.com/mcp with only documented query parameters and no fragments"
             )
         by_key.setdefault(_canonical_cloud_parsed(env_parsed), (env_url, env_parsed))
-    if project_ref := os.environ.get("SUPABASE_PROJECT_REF", "").strip():
+    project_ref = os.environ.get("SUPABASE_PROJECT_REF", "").strip()
+    if project_ref := project_ref or (fallback_ref if not by_key else ""):
         _apply_project_ref(by_key, project_ref, host_ref)
     if len(by_key) > 1:
         raise ValueError(
@@ -739,16 +749,40 @@ def _pending_supabase(self_hosted: bool) -> None:
     )
 
 
+def local_supabase_server(root: Path) -> JsonObject | None:
+    """With a local stack, the MCP of the Supabase API that environments/local.json names; it is local, so it needs no key."""
+    from env_config_values import find_leaf, flatten_json
+    from local_stack_layout import LOCAL_FILE
+    from local_stack_setup import start_script_text
+
+    if start_script_text(root) is None:
+        return None
+    try:
+        data = json.loads((root / LOCAL_FILE).read_text())
+    except (OSError, ValueError):
+        return None
+    found = (
+        find_leaf(flatten_json(data), {"supabase", "url"})
+        if isinstance(data, dict)
+        else None
+    )
+    parts = urlparse(found[1]) if found else None
+    url = f"http://{parts.netloc}/mcp" if parts and parts.scheme == "http" else ""
+    return {"url": url} if _is_local_supabase_mcp_url(url) else None
+
+
 def supabase_server(root: Path) -> JsonObject | None:
     """Resolve Cloud OAuth or self-hosted Supabase MCP without storing secrets in tracked config."""
-    from mcp_setup import repository_launcher, service_value
+    from mcp_setup import known_value, repository_launcher
 
     parsed_cache: dict[str, ParseResult] = {}
     entries = _raw_supabase_entries(root, parsed_cache)
     _validate_existing_entries(root, entries, parsed_cache)
     existing = [entry for _, entry in entries]
     configured_launcher = _existing_launcher(root, existing)
-    url_value = service_value(existing, "SUPABASE_URL")
+    url_value = known_value(
+        root, existing, "SUPABASE_URL", "./scripts/supabase-mcp", {"supabase", "url"}
+    )
     url_parsed = _parse_url(url_value, parsed_cache) if url_value is not None else None
     host_cloud = _cloud_host_parsed(url_parsed) if url_parsed is not None else None
     local_host = (
@@ -772,7 +806,8 @@ def supabase_server(root: Path) -> JsonObject | None:
         if _is_local_supabase_mcp_url(url := _mcp_server_url(server), parsed_cache)
     }
     repo_script = repository_launcher(root, "./scripts/supabase-mcp")
-    cloud_url = _resolve_cloud_url(existing, host_ref, parsed_cache)
+    fallback_ref = host_ref if not existing and repo_script is None else None
+    cloud_url = _resolve_cloud_url(existing, host_ref, parsed_cache, fallback_ref)
     if cloud_url is not None:
         if local_host and not loopback_host:
             raise ValueError(

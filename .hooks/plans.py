@@ -12,7 +12,7 @@ from gate_config import (
     changed_files,
     repository_files,
 )
-from plan_parent import carried_by_steps, design_notice, may_ride_along, parent_problem
+from plan_parent import carried_by_steps, design_notice, may_ride_along, scope_problem
 from project_files import GIT_LISTING, keep
 
 BACKTICKED_TEXT = re.compile(r"`([^`]+)`")
@@ -435,7 +435,7 @@ def readiness_errors(
 
     if sections.get("Verification", "").strip():
         errors += run_errors(sections["Verification"], status, legacy, age)
-    return errors + coverage_errors(sections, legacy, age)
+    return errors + coverage_errors(sections, legacy, age, plan)
 
 
 def no_blockers(text: str) -> bool:
@@ -710,7 +710,7 @@ def plan_stage(root: Path, path: Path, changed: set[str], base: str) -> str:
     try:
         edited = str(path.relative_to(root)) in changed
         status = validate_plan(path, changed=edited)
-        parent_problem(root, path, changed, base)
+        scope_problem(root, path, changed, base)
         if status == "Complete" and edited:
             sections = plan_sections(path.read_text())
             references, requirements = acceptance_tests(sections)
@@ -799,7 +799,7 @@ def validate_plans(
     root: Path, base: str | None = None, stage: str | None = None
 ) -> str:
     from change_size import (
-        dependency_bot_needs_no_plan,
+        dependency_bump_needs_no_plan,
         judged_plans,
         judged_point,
         plan_not_needed,
@@ -815,10 +815,10 @@ def validate_plans(
         raise ValueError("Cannot verify plan scope; fetch or supply a valid Git --base")
     if stage is None:
         stage = "Draft" if planning_only(root, changed) else "Complete"
-    # Unrelated open plans must not block a verified Hard Eng update branch or dependency bot PR.
+    # Unrelated open plans must not block a verified Hard Eng update branch or a dependency version bump.
     if update_needs_no_plan(
         root, base, changed, explicit_stage
-    ) or dependency_bot_needs_no_plan(changed, explicit_stage):
+    ) or dependency_bump_needs_no_plan(root, base, changed, explicit_stage):
         return stage
     changed, paths, applicable = judged_plans(root, base, changed)
     unchanged_plan_test_problem(
@@ -945,13 +945,15 @@ def validate_decisions(root: Path, base: str | None = None) -> None:
 
 
 def validate_records(root: Path, base: str | None) -> None:
-    validate_decisions(root, base)
     from commit_attribution import validate_attribution
-
-    validate_attribution(root, base)
     from requirement_registry import validate_requirements
 
-    validate_requirements(root)
+    problems: list[str] = []
+    _collect(problems, lambda: validate_decisions(root, base))
+    _collect(problems, lambda: validate_attribution(root, base))
+    _collect(problems, lambda: validate_requirements(root))
+    if problems:
+        raise ValueError("\n".join(problems))
 
 
 def validate_documents(root: Path) -> None:

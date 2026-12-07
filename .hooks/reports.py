@@ -24,7 +24,7 @@ from dart_test_report import dart_events, failure_summary
 from fallow_report import finding_lines as fallow_findings
 from fallow_report import reads_coverage, sdk_binaries, validate_fallow, write_istanbul
 from gate_config import Gate, Group, JsonObject
-from gate_schedule import QUICK_ROLES, STATIC_ROLES
+from gate_schedule import CI_LEAVES, QUICK_ROLES, STATIC_ROLES, left_to_ci
 from project_setup import package_script_invocation
 from react_report import finding_lines as react_findings
 from react_report import incomplete_reason
@@ -84,9 +84,11 @@ def quick_groups(
     quick: bool = True,
     installed: frozenset[str] = frozenset(),
     static: bool = False,
+    ci_owned: bool = False,
 ) -> list[Group]:
+    (CI_LEAVES.set if ci_owned else CI_LEAVES.clear)()
     if not quick:
-        return groups
+        return leave_to_ci(groups) if ci_owned else groups
     from process_group import INSTALL_ROLES, install_key
 
     roles = STATIC_ROLES if static else QUICK_ROLES
@@ -103,6 +105,27 @@ def quick_groups(
                     and install_key(group) not in installed
                 )
             ],
+        }
+        for group in groups
+    ]
+
+
+def leave_to_ci(groups: list[Group]) -> list[Group]:
+    """The groups without the gates that CI runs; one printed line names those gates."""
+    left = [
+        gate["name"] for group in groups for gate in group["checks"] if left_to_ci(gate)
+    ]
+    if left:
+        print(
+            "Hard Eng: the full check is left to CI. These gates did not run here: "
+            f"{', '.join(dict.fromkeys(left))}. CI runs them on the PR. "
+            "Use --full to run them here.",
+            flush=True,
+        )
+    return [
+        {
+            **group,
+            "checks": [gate for gate in group["checks"] if not left_to_ci(gate)],
         }
         for group in groups
     ]
@@ -931,3 +954,17 @@ SCANNER_LOGS = {
     "trivy": validate_trivy_log,
     "semgrep": validate_semgrep_log,
 }
+
+
+def judge_test_reports(
+    paths: tuple[Path | None, Path],
+    kind: str,
+    tests: bool,
+    directory: Path,
+    expected_sources: set[Path],
+) -> None:
+    """A passing tests gate must have run tests and met the coverage minimum."""
+    report_path, coverage_path = paths
+    if tests and report_path is not None and not completed_tests(report_path, kind):
+        raise ValueError("No tests actually ran (empty or entirely skipped report)")
+    check_coverage(coverage_path, kind, directory, expected_sources)

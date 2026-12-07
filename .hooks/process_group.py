@@ -7,7 +7,8 @@ import re
 import signal
 import subprocess
 import threading
-from collections.abc import Generator, Mapping
+import time
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, NamedTuple
@@ -15,6 +16,7 @@ from typing import IO, TYPE_CHECKING, NamedTuple
 from project_files import clean_tree
 
 if TYPE_CHECKING:
+    from gate_config import Group
     from shipping import ShippingPolicy
 
 BROKER = re.compile(
@@ -22,16 +24,32 @@ BROKER = re.compile(
 )
 COMPANION = "codex-companion.mjs"
 RUNNING: set[int] = set()
+TRACKING = threading.local()
 STOPPED = threading.Event()
 STOP_SIGNAL: list[int] = []
 STARTING = threading.Lock()
 MAIN_STARTING = threading.Event()
 DEFERRED_STOP = threading.Event()
 INSTALLS: dict[str, bool] = {}
+GIT_ENV_STRIP = frozenset(
+    {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}
+    | {"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
+    | {"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS"}
+    | {"GIT_ICASE_PATHSPECS", "GIT_IMPLICIT_WORK_TREE", "GIT_PREFIX"}
+    | {"GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE"}
+    | {"GIT_NO_REPLACE_OBJECTS"}
+)
 INSTALLED_FILE = "hard-eng-installed"
 PASSED_FILE = "hard-eng-passed"
 PASSED_SECONDS = 1800
 INSTALL_FOLDERS = (".venv", "node_modules", ".dart_tool")
+LOADED = time.monotonic()
+
+
+def drop_git_location() -> None:
+    """A caller's GIT_DIR (git bisect run, a hook in a linked worktree) would send a gate's or a test's git to the caller's repository."""
+    for name in GIT_ENV_STRIP:
+        os.environ.pop(name, None)
 
 
 class Process(NamedTuple):
@@ -73,6 +91,10 @@ def run_in_group(
                     start_new_session=True,
                 )
                 RUNNING.add(process.pid)
+                if (key := getattr(TRACKING, "key", None)) is not None:
+                    from gate_memory import SAMPLER
+
+                    SAMPLER.watch(process.pid, key)
             finally:
                 MAIN_STARTING.clear()
                 if DEFERRED_STOP.is_set():
@@ -87,6 +109,10 @@ def run_in_group(
     finally:
         if process is not None:
             RUNNING.discard(process.pid)
+            if getattr(TRACKING, "key", None) is not None:
+                from gate_memory import SAMPLER
+
+                SAMPLER.unwatch(process.pid)
     return subprocess.CompletedProcess(command, process.returncode, out, err)
 
 
@@ -255,8 +281,6 @@ def clean_start(
     lock: IO[str], root: Path, base: str | None, plan_stage: str | None, partial: bool
 ) -> tuple[str, str, float] | None:
     """Remove the old pass record; give the start of a full check that may write a new one; a partial check or one in CI does no record work."""
-    import time
-
     if partial or os.environ.get("CI") or plan_stage not in (None, "Complete"):
         return None
     if base is None:
@@ -282,24 +306,37 @@ def clean_start(
 
 
 def record_pass(
-    lock: IO[str], root: Path, start: tuple[str, str, float] | None, failed: bool
+    lock: IO[str],
+    root: Path,
+    start: tuple[str, str, float] | None,
+    failed: bool,
+    groups: "list[Group]",
 ) -> None:
-    """A full check that passed on a clean tree and left it clean is a pass of its commit and base."""
+    """A full check that passed on a clean tree and left it clean is a pass of its commit, base and gates."""
     if start is None or failed or clean_tree(root) != (start[0], True):
         return
     record = Path(lock.name).with_name(PASSED_FILE)
     with suppress(OSError):
         temporary = record.with_name(f"{PASSED_FILE}.tmp")
         temporary.write_text(
-            json.dumps({"head": start[0], "base": start[1], "time": start[2]})
+            json.dumps(
+                {
+                    "head": start[0],
+                    "base": start[1],
+                    "time": start[2],
+                    "gates": [
+                        [group["path"], gate["name"]]
+                        for group in groups
+                        for gate in group["checks"]
+                    ],
+                }
+            )
         )
         temporary.replace(record)
 
 
 def fresh_pass(record: Path) -> tuple[str, str, int] | None:
     """Commit, base and age in minutes of the full pass that this record holds while it is fresh; any doubt is None."""
-    import time
-
     try:
         saved = json.loads(record.read_text())
         age = time.time() - saved["time"]
@@ -321,13 +358,29 @@ def passed_note(minutes: int, earlier: bool = False) -> str:
     return f"Hard Eng: the full check passed on this exact {where} {minutes} min ago; not repeating it."
 
 
-def passed_minutes(root: Path, revision: str, base: str) -> int | None:
-    """Minutes since a full check passed on this commit and base; any doubt is None."""
+def base_follows(root: Path, older: str, base: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "merge-base", "--is-ancestor", "--end-of-options", older, base],
+            cwd=root,
+            check=False,
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+
+
+def passed_minutes(root: Path, revision: str, base: str) -> tuple[int, bool] | None:
+    """Minutes since a full check passed on this commit, and whether its base is an earlier one than this base; any doubt is None."""
     try:
         found = fresh_pass(state_path(root, PASSED_FILE))
+        if found is None or found[0] != revision:
+            return None
+        if found[1] == base:
+            return found[2], False
+        return (found[2], True) if base_follows(root, found[1], base) else None
     except (OSError, subprocess.SubprocessError):
         return None
-    return found[2] if found and found[:2] == (revision, base) else None
 
 
 def lock_and_pass(root: Path) -> tuple[bool, tuple[str, str, int] | None]:
@@ -343,15 +396,8 @@ def covering_minutes(
     if passed is None or passed[0] != tip:
         return None
     earlier = passed[1] != base
-    if earlier:
-        older = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", "--end-of-options", passed[1], base],
-            cwd=root,
-            check=False,
-            capture_output=True,
-        )
-        if older.returncode != 0:
-            return None
+    if earlier and not base_follows(root, passed[1], base):
+        return None
     return (passed[2], earlier) if clean_tree(root) == (tip, True) else None
 
 
@@ -422,6 +468,38 @@ def ci_owns_checks(root: Path, base: str | None) -> bool:
     return held is not None and held["pre_push_checks"] == "ci"
 
 
-def ci_edits(root: Path, base: str | None) -> bool:
-    """CI has no other guard against a gate that edits files, so a project that leaves the push check to CI gets this one."""
-    return ci_owns_checks(root, base) and report_gate_edits(root)
+def leaves_full_check_to_ci(
+    root: Path, quick: bool, full: bool, shard: str | None
+) -> bool:
+    """True for a local whole check when the remote base tip says CI runs the full check; the lookup runs last."""
+    from forge import is_ci_env
+
+    if quick or full or shard or is_ci_env() or os.environ.get("CI"):
+        return False
+    from ship_actions import base_leaves_checks_to_ci
+    from shipping import ShippingError, load_policy
+
+    try:
+        policy = load_policy(root, required=False)
+    except ShippingError:
+        return False
+    return policy is not None and base_leaves_checks_to_ci(root, policy)
+
+
+def ci_duties(
+    root: Path,
+    base: str | None,
+    groups: "list[Group]",
+    failed: bool,
+    production: "Callable[[Path, Group], set[Path]]",
+) -> bool:
+    """The CI duties of a project that leaves the push check to CI; True when one fails the job. CI has no other guard against a gate that edits files, so the job gets this one; once the gates pass, it prints the mutation report that the push no longer runs."""
+    if not ci_owns_checks(root, base):
+        return False
+    if report_gate_edits(root):
+        return True
+    if not failed:
+        from mutation import ci_report
+
+        ci_report(root, base, groups, LOADED, production)
+    return False

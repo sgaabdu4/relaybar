@@ -76,22 +76,6 @@ def last_result(root: Path) -> str:
     return result.read_text().strip() if result.is_file() else "none recorded yet"
 
 
-def stale_error(root: Path, revision: str) -> ValueError:
-    if update_running(root):
-        return ValueError(
-            f"Hard Eng update to newer verified revision {revision} is still running in the "
-            f"background ({LOG_FILE}). Wait for it to finish without starting another update, "
-            "then reverify before shipping or claiming completion."
-        )
-    from update_pr import next_step
-
-    return UpdateNeeded(
-        f"Hard Eng freshness check found newer verified revision {revision}. "
-        f"Last update result: {last_result(root).rstrip('.')}. {next_step(root)} "
-        "Shipping stays blocked until this branch contains the current Hard Eng; then reverify."
-    )
-
-
 @contextmanager
 def source_reader(root: Path) -> Generator[Callable[[str], str | None]]:
     """One Git process gives the source revision at each ref when it is asked."""
@@ -518,7 +502,7 @@ def fetch_base(root: Path, base: str) -> str:
 
 
 def landed(root: Path, base: str, branch: str) -> bool:
-    """Every file the branch changed already matches the base, as after a squash merge."""
+    """Every file the branch changed already matches the base, as after a squash merge; a branch whose commits change nothing has landed too."""
     span = f"{base}...{branch}"
     changed = subprocess.run(
         ["git", "diff", "--name-only", "-z", span],
@@ -528,8 +512,10 @@ def landed(root: Path, base: str, branch: str) -> bool:
         check=False,
     )
     names = [name for name in changed.stdout.split("\0") if name]
-    if changed.returncode != 0 or not names:
+    if changed.returncode != 0:
         return False
+    if not names:
+        return True
     same = subprocess.run(
         ["git", "diff", "--quiet", base, branch, "--", *names], cwd=root, check=False
     )
@@ -741,6 +727,23 @@ def candidate_worktree(
                 )
 
 
+def detached_merged_update(root: Path, worktree: Path, tip: str) -> bool:
+    """Frees a clean linked worktree that holds a merged update branch, so the next release can move the branch; the caller has already seen that the worktree has no unfinished work. The main checkout stays untouched."""
+    from ship_actions import worktrees
+    from update_pr import merged_update
+
+    if worktree == Path(worktrees(root)[0]["worktree"]) or not merged_update(root, tip):
+        return False
+    done = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "switch", "--detach"],
+        cwd=worktree,
+        capture_output=True,
+        check=False,
+        timeout=120,
+    )
+    return done.returncode == 0
+
+
 def build_update(root: Path, base: str, repair: bool) -> str:
     from hook_chain import use_own_hooks
     from update import update
@@ -757,7 +760,9 @@ def build_update(root: Path, base: str, repair: bool) -> str:
         )
     if branch_current(root, tip):
         return ready_message(revision_at(root, f"refs/heads/{UPDATE_BRANCH}") or "")
-    if (worktree := branch_worktree(root)) is not None:
+    if (worktree := branch_worktree(root)) is not None and not detached_merged_update(
+        root, worktree, tip
+    ):
         raise ValueError(
             f"{UPDATE_BRANCH} is checked out in {worktree} with no unfinished work, so the "
             f"update cannot move it; {free_step(root, worktree)}, then rerun "

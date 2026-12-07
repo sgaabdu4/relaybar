@@ -6,10 +6,13 @@ import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
+from ui_shape import GEOMETRY_LIMITS, GEOMETRY_RULES, MEMO_JS, geometry_script
+
 LIMITS = {
     "text_px": 11,
     "control_px": 44,
     "link_px": 24,
+    "button_height_px": 4,
     "desktop_px": 1280,
     "wide_row_px": 768,
     "far_gap_share": 0.5,
@@ -29,7 +32,11 @@ LIMITS = {
     "request_hold_ms": 150,
     "action_quiet_ms": 500,
     "action_reaction_ms": 1000,
-}
+    "settle_ms": 3000,
+    "blank_frames": 2,
+    "remount_window_ms": 1000,
+    "revisit_text_share": 0.5,
+} | GEOMETRY_LIMITS
 NO_REACH_CONTROLS = (
     "a control in a page bar (a sticky or pinned header, nav or footer, or one at least "
     f"{LIMITS['page_bar_share']:.0%} as wide as the page at its top or bottom), a toolbar, a menu bar or a tab list"
@@ -42,8 +49,9 @@ PROOF_KINDS = {
     "No clutter": ("measured", "judgement"),
     "Hierarchy": ("measured", "judgement"),
     "Alignment": ("measured", "judgement"),
-    "Spacing": ("judgement",),
+    "Spacing": ("measured", "judgement"),
     "Design system": ("judgement",),
+    "Craft": ("judgement",),
     "Messages": ("judgement",),
     "States": ("test",),
     "Time": ("test",),
@@ -65,14 +73,20 @@ ITEM_KINDS = {
 }
 MEASURED_KINDS = frozenset(ITEM_KINDS) - {"judgement"}
 FINDING_RULES = {
-    "competing-buttons": "Hierarchy",
-    "accent-colours": "Hierarchy",
-    "heading-hierarchy": "Hierarchy",
-    "duplicate-buttons": "No clutter",
-    "extra-text": "No clutter",
-    "field-control": "No clutter",
-    "shared-edge": "Alignment",
-}
+    rule: owner
+    for owner, rules in (
+        ("Hierarchy", "competing-buttons unequal-buttons accent-colours"),
+        ("Hierarchy", "heading-hierarchy"),
+        ("No clutter", "duplicate-buttons extra-text field-control"),
+        ("Alignment", "shared-edge chosen-row"),
+        ("Design system", "press-style"),
+        ("States", "blank-main frame-remount page-loading layout-shift"),
+        ("Accessibility", "text-size tap-size contrast link-size label axe"),
+        ("Widths", "overflow wrapped-label clipped-control clipped-chrome"),
+        ("Performance", "fetch-waterfall"),
+    )
+    for rule in rules.split()
+} | GEOMETRY_RULES
 DECORATION = '[aria-hidden="true"],[role=img]'
 COLOUR_JS = (
     "const rgb = (() => { const cv = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true }); "
@@ -95,69 +109,6 @@ DECORATED_JS = (
     "|| (parseFloat(s.borderTopWidth) >= 1 && s.borderTopStyle !== 'none' && apart(s.borderTopColor, e)); }; "
     "for (let n = el; n; n = n.parentElement) { if (boxed(n)) return true; if (n === root) return false; } return false; })"
 )
-PREFETCH_SIGNS = {
-    "next-router-prefetch": "",
-    "purpose": "prefetch",
-    "sec-purpose": "prefetch",
-}
-HOLD_SCRIPT = """(() => {
-if (window.__heHold) return;
-const HOLD = HOLD_MS;
-const SIGNS = SIGNS_JSON;
-const log = [];
-Object.defineProperty(window, "__heHold", { value: HOLD });
-Object.defineProperty(window, "__heRequests", { value: log });
-const prefetching = (headers) => [...headers].some(([name, value]) => name in SIGNS && value.toLowerCase().includes(SIGNS[name]));
-let serial = 0;
-const alone = () => JSON.stringify(["alone", ++serial]);
-const keyOf = (method, url, body) => {
-  try {
-    const text = typeof body === "string" ? body : body instanceof URLSearchParams ? body.toString() : body === undefined || body === null ? null : undefined;
-    return text === undefined ? alone() : JSON.stringify(["same", String(method).toUpperCase(), new URL(String(url), location.href).href, text]);
-  } catch { return alone(); }
-};
-const fetchKey = (input, init) => {
-  try {
-    const request = input instanceof Request ? input : null;
-    const body = init && init.body !== undefined ? init.body : request && request.body ? {} : null;
-    return keyOf((init && init.method) || (request && request.method) || "GET", request ? request.url : input, body);
-  } catch { return alone(); }
-};
-const realFetch = window.fetch;
-window.fetch = (input, init) => {
-  const headers = new Headers(input instanceof Request ? input.headers : undefined);
-  new Headers(init && init.headers).forEach((value, name) => headers.set(name, value));
-  const entry = { start: performance.now(), end: 0, prefetch: prefetching(headers), key: fetchKey(input, init) };
-  log.push(entry);
-  return new Promise((resolve, reject) => setTimeout(() => {
-    realFetch(input, init).then(
-      (reply) => { entry.end = performance.now(); resolve(reply); },
-      (error) => { entry.end = performance.now(); reject(error); },
-    );
-  }, HOLD));
-};
-const states = new WeakMap();
-const proto = XMLHttpRequest.prototype;
-const realOpen = proto.open, realSend = proto.send, realSet = proto.setRequestHeader;
-proto.open = function (method, url, async = true, ...rest) {
-  const state = { sync: async === false, headers: new Headers(), entry: null, method, url };
-  states.set(this, state);
-  this.addEventListener("readystatechange", () => { if (this.readyState === 4 && state.entry) state.entry.end = performance.now(); });
-  return realOpen.call(this, method, url, async, ...rest);
-};
-proto.setRequestHeader = function (name, value) {
-  realSet.call(this, name, value);
-  const state = states.get(this);
-  if (state) state.headers.set(name, value);
-};
-proto.send = function (body) {
-  const state = states.get(this);
-  if (!state || state.sync) return realSend.call(this, body);
-  state.entry = { start: performance.now(), end: 0, prefetch: prefetching(state.headers), key: keyOf(state.method, state.url, body) };
-  log.push(state.entry);
-  setTimeout(() => { try { realSend.call(this, body); } catch { state.entry.end = performance.now(); } }, HOLD);
-};
-})()"""
 SHOWN_JS = """const alive = (el) => {
   const s = getComputedStyle(el);
   return s.visibility !== "hidden" && s.display !== "none" && +s.opacity > 0 && !el.closest("[inert]") && (!el.checkVisibility || el.checkVisibility({ opacityProperty: true, checkOpacity: true }));
@@ -176,25 +127,19 @@ const modals = [...document.querySelectorAll("dialog,[aria-modal=true]")].filter
 const modal = modals.length ? modals[modals.length - 1] : null;
 const shown = (el) => drawn(el) && (!modal || modal.contains(el));
 """
-AXE_TAGS = "wcag2a,wcag2aa,wcag21a,wcag21aa,wcag22aa"
-AXE_NAMES = {
-    "color-contrast": "contrast",
-    "target-size": "link-size",
-    "button-name": "label",
-    "input-button-name": "label",
-    "link-name": "label",
-    "label": "label",
-    "select-name": "label",
-    "image-alt": "label",
-}
 MEASURE_SCRIPT = """(async () => {
 const LIMITS = LIMITS_JSON;
 const found = [];
-if (!window.__heHold) return JSON.stringify({ found: [{ rule: "request-delay-missing" }], measured: {} });
+if (!window.__heHold || !window.__heFrames) return JSON.stringify({ found: [], measured: {}, missing: "request delay" });
+const busyNow = () => document.getAnimations().filter((a) => a.playState === "running" && Number.isFinite(a.effect && a.effect.getComputedTiming().endTime));
+const settleBy = performance.now() + LIMITS.settle_ms;
+for (let busy = busyNow(); busy.length && performance.now() < settleBy; busy = busyNow()) {
+  await Promise.race([Promise.all(busy.map((a) => a.finished.catch(() => null))), new Promise((done) => setTimeout(done, settleBy - performance.now()))]);
+}
 SHOWN_JSFN
-const decorated = DECORATED_JSFN;
-const visible = (el) => !decorated(el) && shown(el);
+MEMO_JS
 COLOUR_JSFN
+HIDE_JSFN
 const opaque = (c) => { const v = rgb(c); return v.length >= 3 && (v.length < 4 || v[3] > 0.1); };
 const solid = (el) => {
   const chain = [];
@@ -228,8 +173,8 @@ const selectName = (el) => {
   return (named.map(bare).join(" ") || el.getAttribute("aria-label") || [...(el.labels || [])].map(bare).join(" ")).replace(/\\s+/g, " ").trim();
 };
 const shownText = (el) => (el.tagName === "SELECT" ? selectName(el) : el.innerText);
-const name = (el) => (shownText(el) || el.getAttribute("aria-label") || el.tagName).trim().slice(0, 30);
-const ownText = (el) => [...el.childNodes].some((n) => n.nodeType === 3 && n.nodeValue.trim()) || ["::before", "::after"].some((p) => /^["']./.test(getComputedStyle(el, p).content));
+const name = (el) => hide((shownText(el) || el.getAttribute("aria-label") || el.tagName).trim()).slice(0, 30);
+const ownText = (el) => [...el.childNodes].some((n) => n.nodeType === 3 && n.nodeValue.trim()) || ["::before", "::after"].some((p) => /^(["']).+\\1$/.test(getComputedStyle(el, p).content));
 const texts = [...document.body.querySelectorAll("*")].filter((el) => ownText(el) && visible(el));
 for (const el of texts) {
   const px = parseFloat(getComputedStyle(el).fontSize);
@@ -249,13 +194,53 @@ const inSentence = (el) => {
   }
   return false;
 };
-const factName = (el) => (shownText(el) || el.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim().slice(0, 30);
+const factName = (el) => hide((shownText(el) || el.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim()).slice(0, 30);
+const BARS = "header,nav,footer,[role=banner],[role=navigation],[role=contentinfo]";
+const pageBar = (bar) => {
+  if (["sticky", "fixed"].includes(getComputedStyle(bar).position)) return true;
+  const r = bar.getBoundingClientRect(), root = document.documentElement;
+  if (r.width < LIMITS.page_bar_share * root.clientWidth) return false;
+  const edge = bar.matches("footer,[role=contentinfo]") ? Math.abs(document.body.getBoundingClientRect().bottom - r.bottom) : r.top + scrollY;
+  return edge <= LIMITS.page_bar_edge_px;
+};
+const inNavBar = (el) => {
+  for (let n = el; n; n = n.parentElement) if (n.matches("header,nav,[role=banner],[role=navigation]") && pageBar(n)) return true;
+  return false;
+};
+const boxed = (el) => {
+  const s = getComputedStyle(el);
+  const border = s.borderTopWidth !== "0px" && s.borderTopStyle !== "none" && opaque(s.borderTopColor);
+  const fill = (opaque(s.backgroundColor) && s.backgroundColor !== getComputedStyle(el.parentElement).backgroundColor) || /gradient/.test(s.backgroundImage);
+  return border || fill;
+};
+const textOnLine = (el) => {
+  let block = el.parentElement;
+  while (block && getComputedStyle(block).display === "inline") block = block.parentElement;
+  const lines = [];
+  let line = 0, mine = -1;
+  const walk = (parent) => {
+    for (const n of parent.childNodes) {
+      if (n === el) mine = line;
+      else if (n.nodeType === 3) {
+        if (n.nodeValue.trim().length > 1 && !parent.closest("a[href],[role=link]") && visible(parent)) lines.push(line);
+      } else if (n.nodeType === 1 && n.tagName === "BR") line += 1;
+      else if (n.nodeType === 1 && /^(inline|contents)/.test(getComputedStyle(n).display)) walk(n);
+      else if (n.nodeType === 1) { line += 1; walk(n); line += 1; }
+    }
+  };
+  walk(block);
+  return lines.includes(mine);
+};
 const controlFacts = new Map();
+const buttonLinks = new Set();
 for (const el of controls) {
-  const b = el.getBoundingClientRect();
+  const b = tapBox(el);
   const link = isLink(el);
-  const exempt = link && inSentence(el);
-  const floor = link && innerWidth >= LIMITS.desktop_px ? LIMITS.link_px : LIMITS.control_px;
+  const sentence = link && inSentence(el);
+  const asButton = link && el.matches("a[href]") && boxed(el) && !(sentence && textOnLine(el)) && !inNavBar(el);
+  if (asButton) buttonLinks.add(el);
+  const exempt = sentence && !asButton;
+  const floor = link && !asButton && innerWidth >= LIMITS.desktop_px ? LIMITS.link_px : LIMITS.control_px;
   const under = !exempt && (b.width < floor || b.height < floor);
   const fact = { at: factName(el), w: Math.round(b.width), h: Math.round(b.height), floor, under, exempt };
   controlFacts.set(JSON.stringify(fact), fact);
@@ -272,7 +257,43 @@ const textOf = (el) => {
   for (const e of [el, ...el.querySelectorAll("*")]) if (visible(e)) out += pseudoText(e);
   return (el.value && el.tagName === "INPUT" ? el.value : out).trim();
 };
+const cornersOf = (el) => {
+  const s = getComputedStyle(el);
+  const b = el.getBoundingClientRect();
+  const half = Math.round(Math.min(b.width, b.height) / 2);
+  return ["TopLeft", "TopRight", "BottomRight", "BottomLeft"].map((corner) => {
+    const value = s["border" + corner + "Radius"];
+    const declared = value.endsWith("%") ? Math.round(Math.min(b.width, b.height) * parseFloat(value) / 100) : Math.round(parseFloat(value) || 0);
+    return { px: Math.min(declared, half), clamped: declared > 0 && declared >= half };
+  });
+};
+const spread = (values) => Math.max(...values) - Math.min(...values);
+const labelText = (m) => {
+  const walker = document.createTreeWalker(m, NodeFilter.SHOW_TEXT);
+  const box = m.getBoundingClientRect();
+  let out = "";
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    let shownHere = true;
+    for (let e = n.parentElement; shownHere && e; e = e === m ? null : e.parentElement) shownHere = drawn(e) && !e.matches("[aria-hidden=true]");
+    const range = document.createRange();
+    range.selectNodeContents(n);
+    const r = range.getBoundingClientRect();
+    if (shownHere && r.right > box.left && r.left < box.right && r.bottom > box.top && r.top < box.bottom) out += n.nodeValue;
+  }
+  return out.trim();
+};
+const compared = (members) => {
+  const labelled = members.filter((m) => labelText(m) && boxed(m));
+  if (labelled.length < 2) return;
+  const facts = labelled.map((m) => ({ h: m.getBoundingClientRect().height, px: parseFloat(getComputedStyle(m).fontSize), corners: cornersOf(m).map((c) => c.px) }));
+  const differs = [];
+  if (spread(facts.map((f) => f.h)) > LIMITS.button_height_px) differs.push("height");
+  if (spread(facts.map((f) => f.px)) > 0.5) differs.push("font size");
+  if ([0, 1, 2, 3].some((i) => spread(facts.map((f) => f.corners[i])) > 1)) differs.push("radius");
+  if (differs.length) found.push({ rule: "unequal-buttons", at: labelled.map(name).join(" + "), differs });
+};
 const groups = new Map();
+const linked = new Map();
 const fields = [...document.querySelectorAll("input:not([type=hidden]),select,textarea")].filter(visible).map((f) => f.getBoundingClientRect());
 const inField = (el) => { const b = el.getBoundingClientRect(); return fields.some((f) => b.left < f.right && f.left < b.right && b.top < f.bottom && f.top < b.bottom); };
 const seatOf = (button) => {
@@ -281,10 +302,14 @@ const seatOf = (button) => {
   return seat;
 };
 const seats = new Map();
-for (const el of controls.filter((c) => (c.tagName === "BUTTON" || c.getAttribute("role") === "button") && !inField(c))) {
-  groups.set(el.parentElement, [...(groups.get(el.parentElement) || []), el]);
+for (const el of controls.filter((c) => (c.tagName === "BUTTON" || c.getAttribute("role") === "button" || buttonLinks.has(c)) && !inField(c))) {
+  if (!buttonLinks.has(el)) groups.set(el.parentElement, [...(groups.get(el.parentElement) || []), el]);
+  linked.set(el.parentElement, [...(linked.get(el.parentElement) || []), el]);
   const seat = seatOf(el);
   seats.set(seat, [...(seats.get(seat) || []), el]);
+}
+for (const map of [linked, seats]) {
+  for (const [key, members] of map) if (members.every((m) => buttonLinks.has(m))) map.delete(key);
 }
 const colourOf = (el, s) => [ownText(el) ? s.color : "", s.backgroundColor, s.borderTopWidth !== "0px" ? s.borderTopColor : ""];
 const rgbKey = (c) => rgb(c).slice(0, 3).join(",");
@@ -309,17 +334,19 @@ for (const members of seats.values()) {
   const filled = members.length > 1 ? members.filter(isFilled) : [];
   if (filled.length > 1) found.push({ rule: "competing-buttons", at: filled.map(name).join(" + "), count: filled.length });
 }
-for (const [parent, members] of groups) {
-  if (members.length > 1) {
-    const seenLabels = new Map();
-    for (const m of members) {
-      const label = textOf(m).replace(/\\s+/g, " ").trim().toLowerCase();
-      if (label) seenLabels.set(label, (seenLabels.get(label) || 0) + 1);
-    }
-    for (const [label, count] of seenLabels) {
-      if (count > 1) found.push({ rule: "duplicate-buttons", at: label.slice(0, 30), count });
-    }
+for (const members of linked.values()) {
+  if (members.length < 2) continue;
+  const seenLabels = new Map();
+  for (const m of members) {
+    const label = textOf(m).replace(/\\s+/g, " ").trim().toLowerCase();
+    if (label) seenLabels.set(label, (seenLabels.get(label) || 0) + 1);
   }
+  for (const [label, count] of seenLabels) {
+    if (count > 1) found.push({ rule: "duplicate-buttons", at: hide(label).slice(0, 30), count });
+  }
+  if (members.some((m) => buttonLinks.has(m))) compared(members);
+}
+for (const [parent, members] of groups) {
   if (members.length > 1) {
   const block = pageLevel(parent.parentElement) ? parent : parent.parentElement;
   const colours = new Set();
@@ -339,15 +366,20 @@ for (const [parent, members] of groups) {
   const pad = parseFloat(getComputedStyle(block).paddingLeft);
   const row = parent.getBoundingClientRect();
   const ps = getComputedStyle(parent);
-  const framed = (opaque(ps.backgroundColor) && ps.backgroundColor !== getComputedStyle(block).backgroundColor) || (ps.borderTopWidth !== "0px" && ps.borderTopStyle !== "none");
+  const isFramed = (s, up) => (opaque(s.backgroundColor) && s.backgroundColor !== up.backgroundColor) || (s.borderTopWidth !== "0px" && s.borderTopStyle !== "none"); const framed = isFramed(ps, getComputedStyle(block));
   const left = framed ? row.left : Math.min(...members.map((m) => m.getBoundingClientRect().left));
   const stacked = (c) => { const r = c.getBoundingClientRect(); return r.bottom <= row.top + 1 || r.top >= row.bottom - 1; };
   const siblings = [...block.children].filter((c) => c !== parent && visible(c) && ownText(c) && stacked(c));
-  const textLefts = siblings.map((c) => { const r = document.createRange(); r.selectNodeContents(c); return r.getBoundingClientRect().left; });
+  const textLefts = siblings.map((c) => { if (isFramed(getComputedStyle(c), getComputedStyle(block))) return c.getBoundingClientRect().left; const r = document.createRange(); r.selectNodeContents(c); return r.getBoundingClientRect().left; });
   const edges = new Set([left, ...textLefts].map((x) => Math.round(x - box.left - pad)));
   if (edges.size > 1) found.push({ rule: "shared-edge", at: name(block), edges: [...edges] });
 }
 const overlaps = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+const beside = (r, br) => {
+  const gap = Math.max(br.left - r.right, r.left - br.right);
+  const centre = (br.top + br.bottom) / 2;
+  return gap <= 24 && centre >= r.top - 4 && centre <= r.bottom + 4;
+};
 const labelled = (el) => ["aria-label", "aria-labelledby", "title"].some((a) => (el.getAttribute(a) || "").trim()) || (el.textContent || "").trim() !== "";
 const selectorOf = (el) => el.tagName.toLowerCase() + (el.getAttribute("name") ? `[name="${el.getAttribute("name")}"]` : "");
 const BUTTONS = "button,[role=button],input[type=button],input[type=submit]";
@@ -357,12 +389,7 @@ for (const input of document.querySelectorAll("input[type=password]")) {
   if (!visible(input)) continue;
   const r = input.getBoundingClientRect();
   const scope = input.form || input.parentElement.parentElement || input.parentElement;
-  const near = (br) => {
-    const gap = Math.max(br.left - r.right, r.left - br.right);
-    const centre = (br.top + br.bottom) / 2;
-    return gap <= 24 && centre >= r.top - 4 && centre <= r.bottom + 4;
-  };
-  const candidates = [...scope.querySelectorAll("*")].filter((e) => e !== input && visible(e) && !e.contains(input) && !(input.labels && [...input.labels].some((l) => l.contains(e) && l.querySelector("input") === input)) && !submitting(e) && near(e.getBoundingClientRect()) && isControl(e));
+  const candidates = [...scope.querySelectorAll("*")].filter((e) => e !== input && visible(e) && !e.contains(input) && !(input.labels && [...input.labels].some((l) => l.contains(e) && l.querySelector("input") === input)) && !submitting(e) && beside(r, e.getBoundingClientRect()) && isControl(e));
   for (const b of candidates.filter((c) => !candidates.some((o) => o !== c && c.contains(o)))) {
     const text = textOf(b);
     const why = !overlaps(b.getBoundingClientRect(), r) ? "reveal control outside the field" : text ? "reveal control with text" : !labelled(b) ? "reveal control without a label" : "";
@@ -381,7 +408,7 @@ for (const input of searches) {
     const b = i.getBoundingClientRect();
     return shown(i) && (b.left + b.right) / 2 > r.left && (b.left + b.right) / 2 < r.right && (b.top + b.bottom) / 2 > r.top && (b.top + b.bottom) / 2 < r.bottom;
   });
-  const submits = [...scope.querySelectorAll("button:not([type=button],[type=reset]),input[type=submit]")].filter(visible);
+  const submits = [...scope.querySelectorAll("button:not([type=button],[type=reset]),input[type=submit]")].filter((b) => visible(b) && beside(r, b.getBoundingClientRect()));
   const labelledButtons = submits.filter((b) => textOf(b));
   if (icon && labelledButtons.length) found.push({ rule: "field-control", at: name(input), selector: selectorOf(input), why: "search text button beside a field with an icon" });
   if (!icon) found.push({ rule: "field-control", at: name(input), selector: selectorOf(input), why: "search field without an icon inside" });
@@ -490,6 +517,8 @@ for (const el of controls) {
     found.push({ rule: "clipped-control", at: name(el), why: "button text clipped" });
   }
 }
+CHOSEN_ROW_JS
+PRESS_STYLE_JS
 const inScroller = (node, stop) => {
   for (let p = node.parentElement; p && p !== stop; p = p.parentElement) {
     const oy = getComputedStyle(p).overflowY;
@@ -534,6 +563,7 @@ const wavesOf = (list) => {
 const taken = ACTIONS_JSON.map(([ms, verb]) => ({ t: ms - performance.timeOrigin, verb }))
   .filter((c) => c.t > 0)
   .sort((a, b) => a.t - b.t);
+FLASH_FINDINGS_JS
 const runs = new Map();
 for (const e of fetches) runs.set(e.key, [...(runs.get(e.key) || []), e]);
 const polling = (key) => runs.get(key).some((e, i, all) => i > 0 && all[i - 1].responseEnd <= e.startTime && !taken.some((c) => c.t > all[i - 1].startTime && c.t <= e.startTime));
@@ -708,14 +738,6 @@ const seenReach = new Set();
 const blockOf = (el) => { let b = el; while (b && ["inline", "contents"].includes(getComputedStyle(b).display)) b = b.parentElement; return b; };
 const REGIONS = "main,nav,aside,header,footer,dialog,form,section[aria-label],section[aria-labelledby],[role=main],[role=navigation],[role=complementary],[role=banner],[role=contentinfo],[role=dialog],[role=region]";
 const regionOf = (el) => (el ? el.closest(REGIONS) : null);
-const BARS = "header,nav,footer,[role=banner],[role=navigation],[role=contentinfo]";
-const pageBar = (bar) => {
-  if (["sticky", "fixed"].includes(getComputedStyle(bar).position)) return true;
-  const r = bar.getBoundingClientRect(), root = document.documentElement;
-  if (r.width < LIMITS.page_bar_share * root.clientWidth) return false;
-  const edge = bar.matches("footer,[role=contentinfo]") ? Math.abs(document.body.getBoundingClientRect().bottom - r.bottom) : r.top + scrollY;
-  return edge <= LIMITS.page_bar_edge_px;
-};
 const grouped = (el) => {
   if (el.closest("[role=toolbar],[role=menubar],[role=tablist]")) return true;
   for (let n = el; n; n = n.parentElement) if (n.matches(BARS) && pageBar(n)) return true;
@@ -753,21 +775,11 @@ for (const el of controls) {
   }
   const rect = block.getBoundingClientRect(), s = getComputedStyle(block);
   const row = rect.width - ["paddingLeft", "paddingRight", "borderLeftWidth", "borderRightWidth"].reduce((sum, k) => sum + (parseFloat(s[k]) || 0), 0);
-  const fact = { at, to: best.text.replace(/\\s+/g, " ").trim().slice(0, 30), gap: Math.max(0, Math.round(b.left - best.right)), row: Math.round(row) };
+  const fact = { at, to: hide(best.text.replace(/\\s+/g, " ").trim()).slice(0, 30), gap: Math.max(0, Math.round(b.left - best.right)), row: Math.round(row) };
   const key = JSON.stringify(fact);
   if (!seenReach.has(key)) { seenReach.add(key); reach.push(fact); }
 }
 const sizes = { controls: [...controlFacts.values()] };
-const cornersOf = (el) => {
-  const s = getComputedStyle(el);
-  const b = el.getBoundingClientRect();
-  const half = Math.round(Math.min(b.width, b.height) / 2);
-  return ["TopLeft", "TopRight", "BottomRight", "BottomLeft"].map((corner) => {
-    const value = s["border" + corner + "Radius"];
-    const declared = value.endsWith("%") ? Math.round(Math.min(b.width, b.height) * parseFloat(value) / 100) : Math.round(parseFloat(value) || 0);
-    return { px: Math.min(declared, half), clamped: declared > 0 && declared >= half };
-  });
-};
 const isChip = (el) => { const s = getComputedStyle(el); return ownText(el) && (opaque(s.backgroundColor) || (s.borderTopWidth !== "0px" && s.borderTopStyle !== "none")); };
 const squareHolders = new Set([...controls, ...texts.filter(isChip)]);
 const rounded = [...controls, ...[...document.body.querySelectorAll("*")].filter(visible)];
@@ -780,24 +792,35 @@ for (const el of rounded) {
   const key = fact && JSON.stringify(fact);
   if (fact && !seenRadii.has(key)) { seenRadii.add(key); radii.push(fact); }
 }
-const measured = { texts: [...textFacts.values()], gaps, reach, sizes, radii, root_px: parseFloat(getComputedStyle(document.documentElement).fontSize) };
+GEOMETRY_JS
+TELLS_JSFN
+const measured = { texts: [...textFacts.values()], gaps, reach, sizes, radii, shapes, parts: screenParts, empty_share: emptyShare, tells, root_px: parseFloat(getComputedStyle(document.documentElement).fontSize) };
 return JSON.stringify({ found, measured });
 })()"""
 
 
-def measure_script(actions: Sequence[tuple[int, str]] = ()) -> str:
-    script = MEASURE_SCRIPT.replace("LIMITS_JSON", json.dumps(LIMITS))
+def measure_script(
+    actions: Sequence[tuple[int, str]] = (), scale: dict[str, list[float]] | None = None
+) -> str:
+    script = MEASURE_SCRIPT.replace("MEMO_JS", MEMO_JS).replace(
+        "LIMITS_JSON", json.dumps(LIMITS)
+    )
     script = script.replace("ACTIONS_JSON", json.dumps(list(actions)))
     script = script.replace("COLOUR_JSFN", COLOUR_JS)
     script = script.replace("SHOWN_JSFN", SHOWN_JS)
     script = script.replace("DECORATED_JSFN", DECORATED_JS)
+    from browser import HIDE_JS
+    from ui_flash import FLASH_FINDINGS_JS, PRESS_STYLE_JS
+    from ui_rows import chosen_row_script
+    from ui_tells import TELLS_JS
+
+    script = script.replace("HIDE_JSFN", HIDE_JS)
+    script = script.replace("TELLS_JSFN", TELLS_JS)
+    script = script.replace("PRESS_STYLE_JS", PRESS_STYLE_JS)
+    script = script.replace("CHOSEN_ROW_JS", chosen_row_script())
+    script = script.replace("FLASH_FINDINGS_JS", FLASH_FINDINGS_JS)
+    script = script.replace("GEOMETRY_JS", geometry_script(scale or {}))
     return script.replace("DECORATION_JSON", json.dumps(DECORATION))
-
-
-def hold_script() -> str:
-    """The script that every page of a session runs first: each fetch and XHR waits the same time before it is sent, and its own start and end are logged."""
-    script = HOLD_SCRIPT.replace("HOLD_MS", str(LIMITS["request_hold_ms"]))
-    return script.replace("SIGNS_JSON", json.dumps(PREFETCH_SIGNS))
 
 
 def decoration_script(selectors: list[str]) -> str:
@@ -827,32 +850,29 @@ def same_element_script(axe_selectors: list[str], paths: list[str]) -> str:
     )
 
 
-def axe_findings(output: str) -> list[dict[str, object]]:
-    """The violations of an axe run, one finding for each element."""
-    data = json.loads(output[output.index("{") :])["data"]
-    return [
-        {
-            "rule": AXE_NAMES.get(item["id"], item["id"]),
-            "at": ", ".join(node["target"][-1:]),
-        }
-        for item in data["violations"]
-        for node in item["nodes"]
-    ]
-
-
 def checkout_state(root: Path) -> dict[str, object]:
-    """The commit a capture was taken from and whether the checkout had uncommitted changes."""
+    """The commit a capture was taken from and whether the checkout had a change that can change the screen."""
+    from capture_fresh import screen_dirty
 
-    def git(*args: str) -> str:
-        done = subprocess.run(
-            ["git", *args], cwd=root, capture_output=True, text=True, check=False
-        )
-        return done.stdout.strip() if done.returncode == 0 else ""
+    done = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    commit = done.stdout.strip() if done.returncode == 0 else ""
+    return {"commit": commit, "dirty": screen_dirty(root, commit)}
 
-    return {
-        "commit": git("rev-parse", "HEAD"),
-        "dirty": bool(git("status", "--porcelain")),
-    }
+
+def _route_without_emails(route: str) -> str:
+    import re
+    from urllib.parse import unquote
+
+    from browser import EMAIL
+
+    plain = unquote(route)
+    return re.sub(EMAIL, "[hidden]", plain) if re.search(EMAIL, plain) else route
 
 
 def write_record(
@@ -872,7 +892,7 @@ def write_record(
         "sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
         "width": width,
         "findings": findings,
-        "route": route,
+        "route": _route_without_emails(route),
         **checkout_state(root),
     }
     if ring_boxes:

@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -22,6 +21,8 @@ INIT_SCRIPTS = "AGENT_BROWSER_INIT_SCRIPTS"
 ROUTE_FLAG = "--init-script"
 RELAUNCH = re.compile(r"init-scripts: (?!default )\S.*relaunched browser")
 IDLE_LIMIT = "AGENT_BROWSER_IDLE_TIMEOUT_MS"
+EXECUTABLE = "AGENT_BROWSER_EXECUTABLE_PATH"
+ABORTED = ". The headless shell opens no PDF or other download, so that page has nothing to show; no image was kept."
 IDLE_MS = "300000"
 MAX_SESSIONS = 4
 ROLE_NAME = re.compile(r"[A-Za-z0-9_-]+")
@@ -48,7 +49,7 @@ USERNS_LIMIT = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
 CHROME_PROFILE = Path("/etc/apparmor.d/agent-browser-chrome")
 PROFILE = (
     "abi <abi/4.0>,\\ninclude <tunables/global>\\nprofile agent-browser-chrome "
-    "@{HOME}/.agent-browser/browsers/chrome-*/chrome flags=(unconfined) {\\n  userns,\\n}\\n"
+    "{shells} flags=(unconfined) {{\\n  userns,\\n}}\\n"
 )
 NO_SANDBOX = re.compile(r"(?:^|[\s,])--no-sandbox(?=$|[\s,=])")
 SESSION_NAME = re.compile(r"[\w-]+")
@@ -80,12 +81,16 @@ MAX_ACTIONS = 500
 MAX_NOTED_STEPS = 8
 PLAIN_FLAGS = frozenset({"--json", "--headed", "--debug", "--annotate"})
 
-PAGE_SCRIPT = """(async () => {
-const phone = /(?<!\\d)(?:\\+\\d{1,3}[\\s.-]?)?(?:\\(\\d{2,5}\\)|\\d{2,5})[\\s.-]?\\d{3,5}(?:[\\s.-]?\\d{3,5})?(?!\\d)/g;
+EMAIL = r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
+HIDE_JS = r"""const phone = /(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,5}\)|\d{2,5})[\s.-]?\d{3,5}(?:[\s.-]?\d{3,5})?(?!\d)/g;
 const hide = (text) => text
-  .replace(/[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+/g, "[hidden]")
-  .replace(phone, (found) => (found.replace(/\\D/g, "").length >= 9 ? "[hidden]" : found));
-const hideText = (node) => {
+  .replace(/EMAIL/g, "[hidden]")
+  .replace(phone, (found) => (found.replace(/\D/g, "").length >= 9 ? "[hidden]" : found));
+""".replace("EMAIL", EMAIL)
+PAGE_SCRIPT = (
+    "(async () => {\n"
+    + HIDE_JS
+    + """const hideText = (node) => {
   if (node.parentElement?.closest("script,style,noscript")) return;
   const text = hide(node.nodeValue);
   if (text !== node.nodeValue) node.nodeValue = text;
@@ -205,6 +210,7 @@ for (const selector of RINGS) {
 }
 return JSON.stringify({ missing, boxes });
 })()""".replace("READABLE", json.dumps(sorted(READABLE_KINDS)))
+)
 
 
 FRAME_CHECK = """(() => {
@@ -253,11 +259,12 @@ def output_folder(root: Path) -> Path:
 
 
 def ensure_tool() -> str:
-    """Install agent-browser when missing, else reuse it offline; look for a newer release once a day."""
+    """Install agent-browser and the pinned headless shell when missing, else reuse them offline; look for a newer agent-browser once a day, and remove old browser copies after an install."""
     import fcntl
     from contextlib import redirect_stdout
 
-    from tool_setup import PACKAGES, provision_batch, shared_tool_folder
+    from browser_engine import agent_browser, install_shell, remove_old_browsers
+    from tool_setup import package_spec, provision_batch, shared_tool_folder
 
     stamp = shared_tool_folder() / "browser-refreshed"
     stamp.parent.mkdir(parents=True, exist_ok=True)
@@ -269,7 +276,7 @@ def ensure_tool() -> str:
                 not stamp.exists()
                 or time.time() - stamp.stat().st_mtime > REFRESH_SECONDS
             )
-            batch = [PACKAGES[TOOL] + "@latest"]
+            batch = [package_spec(TOOL)]
             try:
                 provision_batch(batch, TIMEOUT, offline=not due)
             except (subprocess.SubprocessError, OSError, ValueError):
@@ -277,25 +284,13 @@ def ensure_tool() -> str:
                     raise
                 provision_batch(batch, TIMEOUT, offline=True)
                 due = False
-            tool = shutil.which(TOOL)
+            tool = agent_browser()
             if tool is None:
                 raise ValueError(f"{TOOL} is not on PATH after its install")
-            digest = hashlib.sha256(tool.encode()).hexdigest()[:12]
-            chrome = stamp.parent / f"browser-chrome-{digest}"
-            if due or not chrome.is_file():
-                done = subprocess.run(
-                    [tool, "install"],
-                    stdout=subprocess.PIPE,
-                    text=True,
-                    check=False,
-                    timeout=TIMEOUT,
-                )
-                print(done.stdout, end="")
-                if done.returncode:
-                    raise ValueError(f"`{TOOL} install` failed; its messages are above")
-                chrome.touch()
-                if due:
-                    stamp.touch()
+            if install_shell(TIMEOUT) or due:
+                remove_old_browsers(tool, stamp.parent)
+            if due:
+                stamp.touch()
     return tool
 
 
@@ -311,7 +306,7 @@ def sandbox_refusal(steps: list[str]) -> str | None:
     if (
         USERNS_LIMIT.is_file()
         and USERNS_LIMIT.read_text().strip() == "1"
-        and not CHROME_PROFILE.is_file()
+        and not profile_current()
     ):
         return (
             "browser: this Linux limits user namespaces through AppArmor, so Chrome "
@@ -321,10 +316,22 @@ def sandbox_refusal(steps: list[str]) -> str | None:
     return None
 
 
+def profile_current() -> bool:
+    """The AppArmor profile is there and lets the pinned headless shell keep its sandbox."""
+    from browser_engine import LINUX_SHELLS
+
+    try:
+        return LINUX_SHELLS in CHROME_PROFILE.read_text()
+    except OSError:
+        return False
+
+
 def root_step() -> str:
-    """The one-time step that lets the downloaded Chrome keep its sandbox under AppArmor."""
+    """The one-time step that lets the downloaded headless shell keep its sandbox under AppArmor."""
+    from browser_engine import LINUX_SHELLS
+
     return (
-        f"printf '{PROFILE}' | sudo tee {CHROME_PROFILE} >/dev/null"
+        f"printf '{PROFILE.format(shells=LINUX_SHELLS)}' | sudo tee {CHROME_PROFILE} >/dev/null"
         f" && sudo apparmor_parser -r {CHROME_PROFILE}"
     )
 
@@ -455,7 +462,7 @@ def session_actions(folder: Path, session: str) -> list[tuple[int, str]]:
 def hold_script_file() -> str | None:
     """The file of the script that makes every request of a page wait the same time; it sits in the shared tool folder, named by its text, so no checkout changes."""
     from tool_setup import shared_tool_folder
-    from ui_measure import hold_script
+    from ui_requests import hold_script
 
     text = hold_script()
     path = (
@@ -519,12 +526,15 @@ def keep_route_scripts(folder: Path, session: str, files: list[str]) -> None:
 
 
 def checkout_space(folder: Path, session: str = "") -> dict[str, str]:
-    """Sessions live in the home folder; a namespace per checkout keeps worktrees apart, an idle session shuts itself down after a fixed time, and each page starts with the same request delay, beside the init scripts that the user's environment and the session's route name."""
+    """Sessions live in the home folder; a namespace per checkout keeps worktrees apart, an idle session shuts itself down after a fixed time, every session runs the pinned headless shell, and each page starts with the same request delay, beside the init scripts that the user's environment and the session's route name."""
+    from browser_engine import shell_path
+
     digest = hashlib.sha256(str(folder.resolve()).encode()).hexdigest()[:10]
     env = {
         **os.environ,
         "AGENT_BROWSER_NAMESPACE": "he-" + digest,
         IDLE_LIMIT: IDLE_MS,
+        EXECUTABLE: str(shell_path()),
     }
     scripts = [
         env.get(INIT_SCRIPTS),
@@ -605,8 +615,9 @@ def run_tool(
 def require(result: subprocess.CompletedProcess[str], secret: str = "") -> str:
     if result.returncode:
         message = (result.stderr or result.stdout).strip()
+        download = ABORTED if "net::ERR_ABORTED" in message else ""
         raise ValueError(
-            f"{TOOL} failed: {message.replace(secret, '***') if secret else message}"
+            f"{TOOL} failed: {message.replace(secret, '***') if secret else message}{download}"
         )
     if RELAUNCH.search(result.stderr):
         raise ValueError(
@@ -651,13 +662,23 @@ def eval_flags(tool: str, folder: Path, session: str, script: str) -> list[bool]
 
 
 def axe_on_screen(tool: str, folder: Path, session: str) -> list[dict[str, object]]:
-    """The axe violations on elements the page shows: none behind a modal and no contrast finding on decoration."""
-    from ui_measure import AXE_TAGS, axe_findings, behind_script, decoration_script
+    """The axe violations on elements the page shows: none inside a frame the page cannot read, none behind a modal and no contrast finding on decoration."""
+    from ui_axe import AXE_TAGS, axe_findings, readable_frames_script
+    from ui_measure import behind_script, decoration_script
 
     audit = require(
         run_tool(tool, folder, session, "a11y", "--tags", AXE_TAGS, "--json")
     )
     axe = axe_findings(audit)
+    if framed := [item for item in axe if "frames" in item]:
+        paths = [cast(list[str], item["frames"]) for item in framed]
+        readable = eval_flags(tool, folder, session, readable_frames_script(paths))
+        opaque = [item for item, flag in zip(framed, readable, strict=True) if not flag]
+        axe = [
+            {key: value for key, value in item.items() if key != "frames"}
+            for item in axe
+            if not any(item is gone for gone in opaque)
+        ]
     if axe:
         gone = eval_flags(
             tool, folder, session, behind_script([str(item["at"]) for item in axe])
@@ -677,7 +698,7 @@ def axe_on_screen(tool: str, folder: Path, session: str) -> list[dict[str, objec
 
 
 def measure_page(
-    tool: str, folder: Path, session: str
+    tool: str, folder: Path, session: str, scale: dict[str, list[float]]
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     """The faults and the measured values of the page as it is now: the page script and axe, before anything draws on it."""
     from ui_measure import measure_script, same_element_script
@@ -689,12 +710,12 @@ def measure_page(
             session,
             "eval",
             "--stdin",
-            text=measure_script(session_actions(folder, session)),
+            text=measure_script(session_actions(folder, session), scale),
         )
     )
     page = json.loads(json.loads(reply))
     measured = cast(dict[str, object], page["measured"])
-    if any(item["rule"] == "request-delay-missing" for item in page["found"]):
+    if page.get("missing"):
         raise ValueError(
             "the open page has no fixed request delay, because its session was opened outside this command; "
             f"close session {session} and open the page again with `browser --session {session} open <url>`"
@@ -728,7 +749,9 @@ def shoot_page(
     require_readable_document(tool, folder, session)
     if not pointer_held(folder, session):
         require(run_tool(tool, folder, session, "mouse", "move", "-1", "-1"))
-    findings, measured = measure_page(tool, folder, session)
+    from ui_tokens import design_scale
+
+    findings, measured = measure_page(tool, folder, session, design_scale(root))
     script = PAGE_SCRIPT.replace("RINGS", json.dumps(rings))
     reply = require(run_tool(tool, folder, session, "eval", "--stdin", text=script))
     page_result = json.loads(json.loads(reply))
@@ -791,15 +814,22 @@ def shoot_page(
 
 
 def capture_page(tool: str, root: Path, args: argparse.Namespace, width: int) -> Path:
+    """Open the page and wait for its load event and a still layout, not for network idle: a payment, chat or analytics frame keeps a connection open."""
+    from ui_requests import settle_script
+
     state = ["--state", args.state] if args.state and width == WIDTHS[0] else []
+    folder = output_folder(root)
     steps = [
         (*state, "set", "viewport", str(width), "900"),
         ("open", args.url),
-        ("wait", "--load", "networkidle"),
+        ("wait", "--load", "load"),
     ]
     for step in steps:
-        require(run_tool(tool, output_folder(root), args.session, *step))
-    pointer_file(output_folder(root), args.session).unlink(missing_ok=True)
+        require(run_tool(tool, folder, args.session, *step))
+    require(
+        run_tool(tool, folder, args.session, "eval", "--stdin", text=settle_script())
+    )
+    pointer_file(folder, args.session).unlink(missing_ok=True)
     return shoot_page(tool, root, args.session, args.ring, args.name, width)
 
 
@@ -910,6 +940,10 @@ def signin(root: Path, argv: list[str]) -> int:
 
 
 def dispatch(root: Path, argv: list[str]) -> int:
+    if argv[:1] in (["capture"], ["measure"]):
+        from tool_setup import ensure_python_runtime
+
+        ensure_python_runtime()
     if argv[:1] == ["capture"]:
         return capture(root, argv[1:])
     if argv[:1] == ["signin"]:

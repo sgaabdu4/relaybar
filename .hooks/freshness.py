@@ -1,6 +1,7 @@
 """Fail when a direct dependency trails its newest stable release that is two days old."""
 
 import json
+import os
 import re
 import subprocess
 import threading
@@ -12,11 +13,12 @@ from typing import cast
 
 from gate_config import Gate, JsonObject
 from project_files import KEPT, keeping, parallel_map
-from tool_setup import RELEASE_AGE_SECONDS
+from tool_setup import RELEASE_AGE_SECONDS, release_cutoff
 
 VERSION_LINE = re.compile(r"\S+(?: v\S+|(?=\n[├└]──))")
 DIGIT_RUN = re.compile(r"\d+")
 RELEASE_VERSION = re.compile(r"(\d+(?:\.\d+)*)(?:\.post(\d+))?")
+PRE_RELEASE = re.compile(r"(\d+(?:\.\d+)*)[-.]?[A-Za-z]")
 PUB_PIN = re.compile(
     r"\b([a-z][a-z0-9_]*) (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]*[0-9A-Za-z])?)"
 )
@@ -31,6 +33,14 @@ Stale = tuple[str, str, str]
 
 _FETCH_LOCK = threading.Lock()
 _IN_FLIGHT: dict[str, threading.Event] = {}
+CLI_TOKEN: list[str] = []
+
+
+def cutoff_moment(now: datetime | None = None) -> datetime:
+    """The release cutoff that tool installs use, floored to the UTC day, so one commit gets one answer per day."""
+    return datetime.strptime(release_cutoff(now), "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=UTC
+    )
 
 
 def _cached_or_claim(key: tuple[str, str], url: str) -> tuple[bool, object]:
@@ -48,6 +58,32 @@ def _cached_or_claim(key: tuple[str, str], url: str) -> tuple[bool, object]:
         wait_for.wait()
 
 
+def github_token() -> str | None:
+    return (
+        os.environ.get("GH_TOKEN")
+        or os.environ.get("GITHUB_TOKEN")
+        or next(iter(CLI_TOKEN), None)
+    )
+
+
+def load_cli_token() -> None:
+    """Read `gh auth token` once when the environment holds no token; only the source pin gate calls it, never a hook."""
+    if github_token():
+        return
+    try:
+        found = subprocess.run(
+            ["gh", "auth", "token"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if found.returncode == 0 and found.stdout.strip():
+        CLI_TOKEN.append(found.stdout.strip())
+
+
 def fetch_json(url: str) -> object:
     import urllib.request
 
@@ -61,9 +97,10 @@ def fetch_json(url: str) -> object:
             return cached
         raise cast(Exception, cached)
     try:
-        request = urllib.request.Request(
-            url, headers={"User-Agent": "hard-eng-freshness"}
-        )
+        headers = {"User-Agent": "hard-eng-freshness"}
+        if url.startswith("https://api.github.com/") and (token := github_token()):
+            headers["Authorization"] = f"Bearer {token}"
+        request = urllib.request.Request(url, headers=headers)
         with https_open.open_https(request, timeout=60) as response:
             payload = json.load(response)
         with _FETCH_LOCK:
@@ -82,14 +119,17 @@ def fetch_json(url: str) -> object:
 
 
 def version_key(version: str, *, strict: bool) -> tuple[tuple[int, ...], int] | None:
-    """Release numbers, then post number; strict allows no suffix except `.postN`."""
+    """Release numbers, then post number; strict allows no suffix except `.postN`; a pre-release ranks below its release."""
     release = version.partition("+")[0]
     match = RELEASE_VERSION.fullmatch(release)
     if strict and match is None:
         return None
-    numbers = [int(part) for part in DIGIT_RUN.findall(match[1] if match else release)]
+    lead = match or PRE_RELEASE.match(release)
+    numbers = [int(part) for part in DIGIT_RUN.findall(lead[1] if lead else release)]
     while numbers and numbers[-1] == 0:
         numbers.pop()
+    if match is None and lead is not None:
+        return tuple(numbers), -2
     return tuple(numbers), int(match[2]) if match and match[2] else -1
 
 
@@ -120,11 +160,24 @@ def pub_eligible(name: str, fetch: Fetch, cutoff: datetime, ceiling: str) -> str
     )
 
 
-def npm_versions(name: str, fetch: Fetch) -> list[str]:
+def npm_record(name: str, fetch: Fetch) -> tuple[list[str], JsonObject]:
+    """The version names and the whole registry record of one npm package."""
     package = fetch(f"https://registry.npmjs.org/{urllib.parse.quote(name, safe='@')}")
-    if not isinstance(package, dict) or not isinstance(package.get("versions"), dict):
+    versions = package.get("versions") if isinstance(package, dict) else None
+    if not isinstance(package, dict) or not isinstance(versions, dict):
         raise TypeError(f"npm returned an unreadable record for {name}")
-    return list(package["versions"])
+    return list(versions), package
+
+
+def npm_versions(name: str, fetch: Fetch) -> list[str]:
+    return npm_record(name, fetch)[0]
+
+
+def github_releases(repository: str, fetch: Fetch) -> list[JsonObject]:
+    releases = fetch(f"https://api.github.com/repos/{repository}/releases?per_page=30")
+    if not isinstance(releases, list):
+        raise TypeError(f"GitHub returned an unreadable record for {repository}")
+    return [item for item in releases if isinstance(item, dict)]
 
 
 def pypi_releases(name: str, fetch: Fetch) -> dict[str, list[JsonObject]]:
@@ -135,7 +188,7 @@ def pypi_releases(name: str, fetch: Fetch) -> dict[str, list[JsonObject]]:
 
 
 def pypi_eligible(
-    name: str, fetch: Fetch, cutoff: datetime, ceiling: str
+    name: str, fetch: Fetch, cutoff: datetime, ceiling: str | None
 ) -> str | None:
     """The ceiling is uv's latest: it obeys the project's Python range, a newer release may not."""
     return newest(
@@ -144,7 +197,7 @@ def pypi_eligible(
             for version, files in pypi_releases(name, fetch).items()
             if files
             and not all(item.get("yanked") for item in files)
-            and not newer(version, ceiling)
+            and (ceiling is None or not newer(version, ceiling))
             and released_before(
                 min(str(item["upload_time_iso_8601"]) for item in files), cutoff
             )
@@ -249,7 +302,7 @@ def stale_dependencies(
     now: datetime,
     directory: Path | None = None,
 ) -> list[Stale]:
-    cutoff = now - WAIT
+    cutoff = cutoff_moment(now)
     if tool == "bun":
         return bun_rows(text)
     if tool == "deno":
@@ -258,6 +311,10 @@ def stale_dependencies(
         return deno_stale(text, fetch, cutoff, directory)
     if tool == "poetry":
         return poetry_rows(text)
+    if tool == "git":
+        from source_pins import source_stale
+
+        return source_stale(text, fetch, cutoff, directory or Path())
     if tool in {"dart", "flutter"}:
         rows = dart_rows(text)
         return behind(
@@ -270,6 +327,20 @@ def stale_dependencies(
         [(name, current) for name, current, _ in rows],
         lambda name: pypi_eligible(name, fetch, cutoff, installable[name]),
     )
+
+
+LIVE_CLOCK_TOOLS = {"bun", "poetry"}
+
+
+def age_words(tool: str, now: datetime) -> tuple[str, str]:
+    """How a message names the age that the verdict used: the live two days for Bun and Poetry, the day-floored cutoff for the rest."""
+    if tool in LIVE_CLOCK_TOOLS:
+        return "that is not 2 days old yet", "at least 2 days old"
+    cutoff = (
+        f"{cutoff_moment(now):%Y-%m-%d %H:%M} UTC "
+        "(the two-day cutoff counted from the start of the UTC day)"
+    )
+    return f"released after {cutoff}", f"dated at or before {cutoff}"
 
 
 def bun_waiting(directory: Path, recursive: bool) -> Callable[[str], bool]:
@@ -296,7 +367,7 @@ def pub_waiting(
     tool: str, directory: Path, fetch: Fetch, now: datetime
 ) -> Callable[[str], bool]:
     """A release pub cannot resolve yet, because each pin that blocks it has only younger fixes."""
-    cutoff = now - WAIT
+    cutoff = cutoff_moment(now)
 
     def fixed_only_later(name: str, pinned: str) -> bool:
         fixes = [
@@ -339,14 +410,22 @@ def freshness_waiting(gate: Gate, directory: Path) -> Callable[[str], bool] | No
     return None
 
 
-def held(stale: Stale, holds: list[JsonObject], today: date) -> bool:
+def hold_for(stale: Stale, holds: list[JsonObject], today: date) -> JsonObject | None:
     name, _, target = stale
-    return any(
-        hold["package"] == name
-        and hold["version"] == target
-        and today <= date.fromisoformat(str(hold["until"]))
-        for hold in holds
+    return next(
+        (
+            hold
+            for hold in holds
+            if hold["package"] == name
+            and hold["version"] == target
+            and today <= date.fromisoformat(str(hold["until"]))
+        ),
+        None,
     )
+
+
+def held(stale: Stale, holds: list[JsonObject], today: date) -> bool:
+    return hold_for(stale, holds, today) is not None
 
 
 def validate_holds(holds: object, today: date | None = None) -> None:
@@ -372,6 +451,38 @@ def validate_gate_holds(gate: Gate) -> None:
     if gate.get("role") != "freshness":
         raise ValueError(f"{gate['name']}: only a freshness check takes holds")
     validate_holds(gate["holds"])
+
+
+def failure_text(
+    tool: str, gate: Gate, path: Path, directory: Path, stale: list[Stale]
+) -> str:
+    """Each stale dependency with its target, then the step that repairs them."""
+    if tool == "git":
+        from source_pins import source_failure
+
+        return source_failure(directory, stale)
+    if tool == "deno":
+        from deno_setup import deno_freshness_step
+
+        step = deno_freshness_step(directory, gate["command"], stale)
+    else:
+        names = " ".join(dict.fromkeys(name for name, _, _ in stale))
+        recursive = "-r " if "-r" in gate["command"] else ""
+        step = (
+            UPGRADES.get(tool, "")
+            .format(recursive=recursive, names=names, age=RELEASE_AGE_SECONDS)
+            .rstrip()
+        )
+        step = f"Run `{step}` in a separate PR first (baseline repair)."
+    if tool == "uv":
+        from uv_freshness import uv_steps
+
+        step = uv_steps(directory, path.read_text(), stale)
+    if tool == "poetry":
+        from poetry_freshness import poetry_steps
+
+        step = poetry_steps(directory, stale)
+    return "; ".join(f"{n} {c} → {t}" for n, c, t in stale) + f". {step}"
 
 
 def validate_freshness(
@@ -400,33 +511,11 @@ def validate_freshness(
         if waiting is not None:
             early = [item for item in stale if waiting(item[0])]
             for name, _, target in early:
-                print(f"{name} {target} needs a dependency that is not 2 days old yet")
+                print(f"{name} {target} needs a dependency {age_words(tool, now)[0]}")
             stale = [item for item in stale if item not in early]
     if stale:
-        if tool == "deno":
-            from deno_setup import deno_freshness_step
-
-            step = deno_freshness_step(directory, gate["command"], stale)
-        else:
-            names = " ".join(dict.fromkeys(name for name, _, _ in stale))
-            recursive = "-r " if "-r" in gate["command"] else ""
-            step = (
-                UPGRADES.get(tool, "")
-                .format(recursive=recursive, names=names, age=RELEASE_AGE_SECONDS)
-                .rstrip()
-            )
-            step = f"Run `{step}` in a separate PR first (baseline repair)."
-        if tool == "uv":
-            from uv_freshness import uv_steps
-
-            step = uv_steps(directory, path.read_text(), stale)
-        if tool == "poetry":
-            from poetry_freshness import poetry_steps
-
-            step = poetry_steps(directory, stale)
         raise ValueError(
             "Outdated direct dependencies: "
-            + "; ".join(f"{n} {c} → {t}" for n, c, t in stale)
-            + f". {step}"
+            + failure_text(tool, gate, path, directory, stale)
         )
-    print("Every direct dependency is on its newest release at least 2 days old")
+    print(f"Every direct dependency is on its newest release {age_words(tool, now)[1]}")

@@ -12,9 +12,11 @@ from pathlib import Path
 
 from claude_files import claude_files
 from gate_config import JsonObject, JsonValue, nonproduction_source, repository_files
+from hook_launchers import project_hook
 from project_files import GIT_LISTING, keeping
 
 HOOK_IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,200}")
+CLAUDE_WRAPPERS = frozenset({"CLAUDE.md", "CLAUDE.local.md"})
 FAILED_COMMAND_LINE = re.compile(
     r"FAIL (\S+?)(?: \(exit \d+;|: [^\n]*; elapsed)(?:[^\n]*? @ (\S+))?"
 )
@@ -70,8 +72,7 @@ def configure_instructions(
     for name in sorted(
         name
         for name in {*listed, "CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"}
-        if Path(name).name in {"CLAUDE.md", "CLAUDE.local.md"}
-        and replaces_agents(root / name)
+        if Path(name).name in CLAUDE_WRAPPERS and replaces_agents(root / name)
     ):
         path = root / name
         linked = path.is_symlink() and path.resolve() in {
@@ -181,16 +182,7 @@ def project_pre_push(root: Path, hook: Path) -> Path:
                     + (f" (core.hooksPath set in {origin})" if origin else "")
                 )
             owner, hook = common.parent, directory / hook.name
-    shim = '#!/usr/bin/env sh\n. "$(dirname "$0")/h"'
-    if (
-        hook == owner / ".husky/_" / hook.name
-        and not hook.is_symlink()
-        and hook.is_file()
-        and hook.read_text().rstrip("\n") == shim
-        and (hook.parent / "h").is_file()
-    ):
-        return root / ".husky" / hook.name
-    return hook
+    return Path(project_hook(root, owner, hook))
 
 
 def hook_events(agent: str) -> dict[str, str]:
@@ -227,7 +219,11 @@ PREVIEW_HOOK: JsonObject = {
     "matcher": "Artifact",
     "hooks": [{"type": "command", "command": PREVIEW_COMMAND, "timeout": 5}],
 }
-CLAUDE_TOOL_HOOKS = [POLL_HOOK, PREVIEW_HOOK]
+PR_TOOL_HOOK: JsonObject = {
+    "matcher": "mcp__.*pull_request_(create|update)",
+    "hooks": [{"type": "command", "command": POLL_COMMAND, "timeout": 5}],
+}
+CLAUDE_TOOL_HOOKS = [POLL_HOOK, PR_TOOL_HOOK, PREVIEW_HOOK]
 # Its own script: hard-eng.py loads gate_runner, which loads every gate module.
 FAILURE_COMMAND = TOOL_COMMAND.format("failures")
 FAILURE_HOOK: JsonObject = {
@@ -299,24 +295,6 @@ def remove_routine_hooks(current: JsonObject, agent: str, command: str) -> None:
 
 
 CODEX_RULES_FILE = ".codex/rules/hard-eng.rules"
-CODEX_MERGE_GH = "gh|env gh|command gh|xargs gh|exec gh|/opt/homebrew/bin/gh|/usr/local/bin/gh|/usr/bin/gh"
-CODEX_MERGE_PATTERNS = [
-    [*word.split(), "pr", "merge"] for word in CODEX_MERGE_GH.split("|")
-]
-CODEX_MERGE_RULE = "".join(
-    f"prefix_rule(\n    pattern = {json.dumps(pattern)},\n"
-    '    decision = "forbidden",\n'
-    '    justification = "Merge through python3 .hooks/hard-eng.py ship --pr <PR URL> --stage merge",\n)\n'
-    for pattern in CODEX_MERGE_PATTERNS
-)
-
-
-def codex_rule_change(root: Path) -> dict[str, str]:
-    from gitlab_merge import codex_rule_change as _codex_rule_change
-
-    return _codex_rule_change(root, CODEX_RULES_FILE, CODEX_MERGE_RULE)
-
-
 HOOK_FILES = {
     "claude": ".claude/settings.json",
     "codex": ".codex/hooks.json",
@@ -816,12 +794,26 @@ def unchanged_notice(root: Path, notice: str) -> JsonObject:
 
 @keeping("listings")
 def completion(root: Path, payload: JsonObject, agent: str | None = None) -> JsonObject:
-    from plans import planning_feedback, planning_only
-    from project_files import background
-    from settings_merge import paused_turn, planning_clear, planning_hold
+    from settings_merge import paused_turn
+    from turn_text import with_turn_problems
 
     if (paused := paused_turn(payload)) is not None:
         return paused
+    seen: list[tuple[str, list[str]]] = []
+    output = checked_session(root, payload, agent, seen)
+    return with_turn_problems(payload, output, root, seen[0] if seen else None)
+
+
+def checked_session(
+    root: Path,
+    payload: JsonObject,
+    agent: str | None,
+    seen: list[tuple[str, list[str]]],
+) -> JsonObject:
+    from plans import planning_feedback, planning_only
+    from project_files import background
+    from settings_merge import planning_clear, planning_hold
+
     state = session_state(root, payload)
     recorded = state is not None and state.exists()
     base, before = saved_session(state)
@@ -841,6 +833,7 @@ def completion(root: Path, payload: JsonObject, agent: str | None = None) -> Jso
             for name, digest in current.items()
             if before.get(name) != digest
         )
+        seen.append((base, changed.splitlines()))
         notice, unfinished = planning_feedback(root, set(changed.splitlines()))
         if unfinished:
             only = planning_only(root, set(changed.splitlines()))
@@ -875,16 +868,11 @@ def checked_changes(
     """Run the check on the session's changes; a split keeps Semgrep's taint analysis bounded."""
     from plans import QUICK_PASS, SMALL_SIZE, build_in_progress
     from process_group import covering_minutes, lock_and_pass, passed_note
+    from turn_text import last_message
 
     base, current, changed, notice, tip = scope
-    claim = str(
-        payload.get(
-            "last_assistant_message",
-            payload.get("lastAssistantMessage", payload.get("finalModelOutput")),
-        )
-    )
     # HE Build keeps a plan Ready until its final gate; only its handoff needs Complete.
-    building = not SHIP_CLAIM.search(claim) and build_in_progress(
+    building = not SHIP_CLAIM.search(last_message(payload)) and build_in_progress(
         root, set(changed.splitlines())
     )
     verified: JsonObject = {

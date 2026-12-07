@@ -24,7 +24,7 @@ GENERATED_LINES = [
         r"\{",
         r'\} >> "\$GITHUB_ENV"',
         r'echo "(?:MISE_DATA_DIR|MISE_CACHE_DIR|MISE_STATE_DIR|BUN_INSTALL_CACHE_DIR)=\$\{\w+:-\$RUNNER_TEMP/hard-eng-tools/[\w/]+\}"',
-        r'echo "MISE_PACKAGE=@jdxcode/mise-\$\(uname -s \| tr \'\[:upper:\]\' \'\[:lower:\]\'\)-\$\(echo "\$RUNNER_ARCH" \| tr \'\[:upper:\]\' \'\[:lower:\]\'\)@latest"',
+        r'echo "MISE_PACKAGE=@jdxcode/mise-\$\(uname -s \| tr \'\[:upper:\]\' \'\[:lower:\]\'\)-\$\(echo "\$RUNNER_ARCH" \| tr \'\[:upper:\]\' \'\[:lower:\]\'\)@[\w.+-]+"',
         r'read -r -a tools <<< "\$SDK_TOOLS \$\{EXTRA_SDK_TOOLS:-\}"',
         r'SDK_TOOLS="\$\{SDK_TOOLS//[\w@.-]+/\}"',
         r'if \[ "\$CHECKS" != success \] \|\| \[ "\$TESTS" != success \]; then',
@@ -34,6 +34,7 @@ GENERATED_LINES = [
         r'mise_command=\(bun x --package="\$MISE_PACKAGE" mise\)',
         LAUNCHER.pattern,
         rf"{TOOLS} --no-config install (?:[\w@.-]+ |\"\$\{{tools\[@\]\}}\" )+&&",
+        r'python3 \.hooks/hard-eng\.py local-stack changed --base "\$BASE_SHA" >> "\$GITHUB_OUTPUT"',
     )
 ]
 STEP_IF = re.compile(
