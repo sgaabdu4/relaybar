@@ -104,7 +104,7 @@ jobs:
           elif [ -z "$latest" ]; then
             echo "No release yet: build the first one."
             echo "app=true" >> "$GITHUB_OUTPUT"
-          elif git diff --name-only "$latest" HEAD | grep -Eq '^(Sources/|Resources/|Info\.plist$|Package\.(swift|resolved)$|build\.sh$)'; then
+          elif grep -Eq '^(Sources/|Resources/|Info\.plist$|Package\.(swift|resolved)$|build\.sh$)' < <(git diff --name-only "$latest" HEAD); then
             echo "app=true" >> "$GITHUB_OUTPUT"
           else
             echo "Nothing in the app changed since $latest: nothing to publish."

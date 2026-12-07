@@ -206,13 +206,13 @@ picksUpANewLogin() {
   local url="http://127.0.0.1:$port/v8/management/credentials" code i
   code="$(curl -s -o "$work/before.json" -w '%{http_code}' --max-time 5 -H "@$work/mgmt.hdr" "$url")"
   [ "$code" = 200 ] || fail "the credential list answered $code before the login, expected 200"
-  emails "$work/before.json" | grep -qx 'demo@example.com' && fail "the sample login is listed before it was added"
+  grep -qx 'demo@example.com' < <(emails "$work/before.json") && fail "the sample login is listed before it was added"
   printf '%s' '{"type":"claude","email":"demo@example.com","access_token":"x","refresh_token":"y","expired":"2099-01-01T00:00:00Z"}' > "$work/login.part"
   mv "$work/login.part" "$helper/auth/claude-demo@example.com.json"
   for ((i = 1; i <= 12; i++)); do
     sleep 1
     curl -s -o "$work/after.json" --max-time 5 -H "@$work/mgmt.hdr" "$url"
-    if emails "$work/after.json" 2> /dev/null | grep -qx 'demo@example.com'; then
+    if grep -qx 'demo@example.com' < <(emails "$work/after.json" 2> /dev/null); then
       python3 -I -c '
 import json, sys
 def walk(x):
@@ -246,7 +246,7 @@ prioritySticks() {
   for ((i = 1; i <= 12; i++)); do
     sleep 1
     curl -s -o "$work/list.json" --max-time 5 -H "@$work/mgmt.hdr" "$base"
-    if emails "$work/list.json" 2> /dev/null | grep -qx 'demo@example.com'; then
+    if grep -qx 'demo@example.com' < <(emails "$work/list.json" 2> /dev/null); then
       seen=1
       break
     fi
@@ -816,7 +816,7 @@ EOF
   remote 'systemctl --user show relaybar-helper.service -p InaccessiblePaths -p RestrictAddressFamilies' > "$work/props.out" 2>&1 || fail "cannot read the unit properties"
   grep -q 'InaccessiblePaths=.*/run/user' "$work/props.out" || fail "the loaded unit lacks InaccessiblePaths=/run/user"
   grep -q 'RestrictAddressFamilies=.*AF_INET6' "$work/props.out" || fail "the loaded unit lacks RestrictAddressFamilies"
-  remote 'systemctl --user list-timers --all' 2> /dev/null | grep -q 'relaybar-helper-update.timer' || fail "the update timer is not listed"
+  grep -q 'relaybar-helper-update.timer' < <(remote 'systemctl --user list-timers --all' 2> /dev/null) || fail "the update timer is not listed"
   [ "$(remote 'systemctl --user is-enabled relaybar-helper-update.timer')" = enabled ] || fail "the update timer is not enabled"
   [ "$(remote 'systemctl --user is-enabled relaybar-helper.service')" = enabled ] || fail "the helper service is not enabled"
   remote 'systemd-analyze --user verify relaybar-helper.service relaybar-helper-update.service relaybar-helper-update.timer' > "$work/verify.out" 2>&1 || fail "systemd rejects the units: $(cat "$work/verify.out")"
@@ -902,7 +902,7 @@ EOF
   out="$(clientRemote sh -s < "$work/query.sh")" || fail "cannot query the helper from the client"
   [ "$out" = "401 200" ] || fail "through the client tunnel models answered '$out' (without key, with key), expected '401 200'"
   [ "$(remote "grep -c ' relaybar-client:e2e-client\$' $homeDir/.ssh/authorized_keys")" = 1 ] || fail "the hub does not hold exactly one tagged key line"
-  remote "grep ' relaybar-client:e2e-client\$' $homeDir/.ssh/authorized_keys" | grep -q '^restrict,port-forwarding,permitopen="127.0.0.1:8317",permitlisten="127.0.0.1:1",command="/bin/false" ssh-ed25519 ' || fail "the tagged key line does not carry the helper-port-only options"
+  grep -q '^restrict,port-forwarding,permitopen="127.0.0.1:8317",permitlisten="127.0.0.1:1",command="/bin/false" ssh-ed25519 ' < <(remote "grep ' relaybar-client:e2e-client\$' $homeDir/.ssh/authorized_keys") || fail "the tagged key line does not carry the helper-port-only options"
   [ "$(remote "cat $homeDir/.ssh/authorized_keys.relaybar-backup")" = "$keysBefore" ] || fail "the authorized_keys backup is not the file as it was"
   clientRemote "cat $homeDir/.t3/userdata/settings.json" > "$work/settings-after.json" || fail "cannot read the T3 Code settings on the client"
   python3 -I -c '
