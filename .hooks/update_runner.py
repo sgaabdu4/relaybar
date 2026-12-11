@@ -13,10 +13,15 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TextIO
 
-from gate_config import SOURCE_FILE
+from gate_config import BASE_FIRST, SOURCE_FILE
 
 RESULT_FILE = ".hard-eng/update-result.txt"
 LOG_FILE = ".hard-eng/update.log"
+TIDY_LOG = "hard-eng-tidy.log"
+TIDY_PROGRAM = (
+    "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+    "from stale_updates import tidy; tidy(Path.cwd(), forced=True)"
+)
 FAILURE_FILE = ".hard-eng/update-failure.json"
 LOCAL_INPUTS = (".claude/settings.local.json", "CLAUDE.local.md")
 UPDATE_BRANCH = "hard-eng/update"
@@ -419,8 +424,7 @@ def remember_failure(root: Path, attempt: str, error: Exception) -> None:
 def failed_update(error: Exception | str) -> str:
     cause, start, note = str(error).partition("This checkout")
     return (
-        f"Hard Eng update failed: {cause.strip().rstrip('.')}. Fix that cause first. A fix in tracked files "
-        "goes on the base branch as its own commit, since the update is built from it. "
+        f"Hard Eng update failed: {cause.strip().rstrip('.')}. Fix that cause first. {BASE_FIRST} "
         "Cause outside repo → tell user. Installed gates still apply."
         + (f" {start}{note}" if start else "")
     )
@@ -458,11 +462,10 @@ def lookup_failure(
 
 
 def update_base(root: Path) -> str:
-    from shipping import load_policy
+    from debt_change import default_branch_base
 
-    policy = load_policy(root, required=False)
-    if policy:
-        return policy["base"]
+    if base := default_branch_base(root):
+        return base
     if (
         subprocess.run(
             ["git", "remote", "get-url", "origin"],
@@ -490,14 +493,14 @@ def update_base(root: Path) -> str:
 
 
 def fetch_base(root: Path, base: str) -> str:
-    subprocess.run(
-        ["git", "fetch", "--quiet", "--no-tags", "origin", base],
-        cwd=root,
-        check=True,
-        timeout=120,
-    )
+    """The base tip on origin, read from the base's own tracking ref: another fetch in this checkout can rewrite FETCH_HEAD with its current branch first."""
+    tracking = f"refs/remotes/origin/{base}"
+    refspec = f"refs/heads/{base}:{tracking}"
+    tip = f"{tracking}^{{commit}}"
+    fetch = ["git", "fetch", "--quiet", "--no-tags", "--force", "origin", refspec]
+    subprocess.run(fetch, cwd=root, check=True, timeout=120)
     return subprocess.check_output(
-        ["git", "rev-parse", "FETCH_HEAD^{commit}"], cwd=root, text=True
+        ["git", "rev-parse", tip], cwd=root, text=True
     ).strip()
 
 
@@ -671,20 +674,22 @@ def free_step(root: Path, worktree: Path) -> str:
 
 @contextmanager
 def candidate_worktree(
-    root: Path, revision: str, claim: bool = False
+    root: Path, revision: str, claim: bool = False, hooks: bool = True
 ) -> Generator[Path]:
-    """A detached worktree of the revision in its own temporary folder; `claim` locks it with this process as its owner. A git hook may leave a child that still writes there, so whatever runs inside is stopped before the worktree is removed."""
+    """A detached worktree of the revision in its own temporary folder; `claim` locks it with this process as its owner, and without `hooks` no post-checkout hook prepares it. A git hook may leave a child that still writes there, so whatever runs inside is stopped before the worktree is removed."""
     import tempfile
 
     from tidy_guards import stop_inside
 
     owner = f"hard-eng-update {os.getpid()}"
+    off = [] if hooks else ["-c", "core.hooksPath=/dev/null"]
     with tempfile.TemporaryDirectory(prefix="hard-eng-update-") as temporary:
         candidate = Path(temporary) / "candidate"
         try:
             subprocess.run(
                 [
                     "git",
+                    *off,
                     "worktree",
                     "add",
                     "--quiet",
@@ -964,6 +969,20 @@ def start_update(root: Path) -> str:
         f"{status} ({LOG_FILE}); installed gates apply; next start reports it; no setup meanwhile. "
         f"Last: {last_result(root)}"
     )
+
+
+def start_tidy(root: Path) -> None:
+    """Start the tidy of merged worktrees detached, so the command that asks for it never waits on it."""
+    log = lock_file(root).with_name(TIDY_LOG)
+    with log.open("a") as output:
+        subprocess.Popen(
+            [sys.executable, "-I", "-c", TIDY_PROGRAM, str(Path(__file__).parent)],
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
 
 
 def update_main(root: Path, publishing: bool, apply: bool, merge: bool = True) -> int:

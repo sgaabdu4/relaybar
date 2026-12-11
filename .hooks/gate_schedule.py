@@ -258,6 +258,52 @@ def reads_coverage(gate: Gate) -> bool:
     return gate.get("report", {}).get("type") in COVERAGE_READERS
 
 
+FALLOW_DEFAULT_MAP = "coverage/coverage-final.json"
+
+
+def writes_default_map(directory: Path, gates: list[Gate]) -> bool:
+    """A tests gate whose map lands where Fallow reads one with no flag."""
+    from fallow_resolved import written_coverage
+
+    reports = [
+        gate["report"]["coverage"]
+        for gate in gates
+        if gate.get("report", {}).get("type") == "lcov-tests"
+        and "coverage" in gate["report"]
+    ]
+    return (directory / FALLOW_DEFAULT_MAP).resolve() in written_coverage(
+        directory, reports
+    )
+
+
+def needs_coverage(gate: Gate, root: Path, directory: Path, beside: list[Gate]) -> bool:
+    """A coverage reader that cannot run without the file the tests gate writes: Fallow reads the default map that a tests gate in its folder writes, or a file it names."""
+    if gate.get("report", {}).get("type") == "fallow":
+        from fallow_settings import names_coverage
+
+        return writes_default_map(directory, beside) or names_coverage(
+            gate["command"], root, directory
+        )
+    return reads_coverage(gate)
+
+
+def leave_out(
+    groups: list[Group], leaves: Callable[[Group, Gate], bool]
+) -> tuple[list[Group], list[tuple[Group, Gate]]]:
+    """The groups without the gates that `leaves` matches, and those gates."""
+    left: list[tuple[Group, Gate]] = []
+    kept: list[Group] = []
+    for group in groups:
+        stays = []
+        for gate in group["checks"]:
+            if leaves(group, gate):
+                left.append((group, gate))
+            else:
+                stays.append(gate)
+        kept.append({**group, "checks": stays})
+    return kept, left
+
+
 def left_to_ci(gate: Gate) -> bool:
     """A heavy gate, or a gate that reads the coverage the tests gate writes."""
     return gate.get("role") in CI_OWNED_ROLES or reads_coverage(gate)
@@ -287,6 +333,12 @@ def waits(earlier: Check, later: Check, reach: dict[str, set[str]]) -> bool:
         return True
     if _cleared_by(later, earlier) or _cleared_by(earlier, later):
         return True
+    return feeds(earlier, later, reach)
+
+
+def feeds(earlier: Check, later: Check, reach: dict[str, set[str]]) -> bool:
+    """The later gate reads what the earlier one writes: coverage from the tests gate of its own path or of a reached package."""
+    (first, a), (second, b) = earlier, later
     return (
         reads_coverage(b)
         and a.get("role") == "tests"

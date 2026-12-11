@@ -58,6 +58,36 @@ class Process(NamedTuple):
     command: str
 
 
+def _text(output: str | bytes | None) -> str:
+    return (
+        output.decode(errors="replace") if isinstance(output, bytes) else output or ""
+    )
+
+
+def watched_output(
+    process: "subprocess.Popen[str]",
+    input: str | None,
+    timeout: float | None,
+    watch: Callable[[str, str], bool],
+    every: float,
+) -> tuple[str, str]:
+    """`communicate` that hands the output so far to `watch` every `every` seconds; a True answer kills the group and returns what was read."""
+    end = time.monotonic() + (timeout if timeout is not None else float("inf"))
+    while True:
+        try:
+            return process.communicate(
+                input, timeout=min(every, max(end - time.monotonic(), 0))
+            )
+        except subprocess.TimeoutExpired as expired:
+            if time.monotonic() >= end:
+                raise
+            input = None
+            if watch(_text(expired.stdout), _text(expired.stderr)):
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                return process.communicate()
+
+
 def run_in_group(
     command: list[str],
     *,
@@ -68,8 +98,10 @@ def run_in_group(
     input: str | None = None,
     stdout: int | IO[str] | None = None,
     stderr: int | IO[str] | None = None,
+    watch: Callable[[str, str], bool] | None = None,
+    every: float = 1.0,
 ) -> subprocess.CompletedProcess[str]:
-    """Like subprocess.run, but a timeout or interrupt kills the whole group first. `input` is written to the command on a pipe, in place of `stdin`."""
+    """Like subprocess.run, but a timeout or interrupt kills the whole group first. `input` is written to the command on a pipe, in place of `stdin`. `watch` gets the output so far every `every` seconds and kills the group when it answers True."""
     process: subprocess.Popen[str] | None = None
     try:
         with STARTING:
@@ -99,7 +131,10 @@ def run_in_group(
                 MAIN_STARTING.clear()
                 if DEFERRED_STOP.is_set():
                     raise SystemExit(128 + STOP_SIGNAL[0])
-        out, err = process.communicate(input, timeout=timeout)
+        if watch is None:
+            out, err = process.communicate(input, timeout=timeout)
+        else:
+            out, err = watched_output(process, input, timeout, watch, every)
     except BaseException:
         if process is not None:
             with suppress(ProcessLookupError):
@@ -383,10 +418,18 @@ def passed_minutes(root: Path, revision: str, base: str) -> tuple[int, bool] | N
         return None
 
 
-def lock_and_pass(root: Path) -> tuple[bool, tuple[str, str, int] | None]:
-    """Whether another check holds this checkout's lock, and the fresh full pass of the record beside it."""
+def lock_and_pass(root: Path) -> tuple[bool, tuple[str, str, int] | None, str]:
+    """Whether another check holds this checkout's lock, the fresh full pass of the record beside it, and the lock's path; each check opens the lock, which marks its change time."""
     with check_lock_file(root) as (lock, held):
-        return held, fresh_pass(Path(lock.name).with_name(PASSED_FILE))
+        return held, fresh_pass(Path(lock.name).with_name(PASSED_FILE)), lock.name
+
+
+def lock_time(lock: object) -> int | None:
+    """The check lock's change time; a check run since a kept Stop failure moves it."""
+    try:
+        return os.stat(lock).st_mtime_ns if isinstance(lock, str) else None
+    except OSError:
+        return None
 
 
 def covering_minutes(

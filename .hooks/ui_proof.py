@@ -2,9 +2,9 @@
 
 import fnmatch
 import hashlib
-import json
 import re
 import subprocess
+from collections import Counter
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -26,7 +26,7 @@ from native_ui import (
     swift_change_is_visible,
 )
 from plans import _is_test as is_test_path
-from project_files import parallel_map
+from project_files import json_record, keep, keeping, parallel_map
 from ui_rules import COMMENT_LINE, is_theme_path
 
 HTTP_STATUS_LINE = re.compile(r"(?im)^HTTP/\S+\s+(\d{3})\b")
@@ -52,7 +52,8 @@ UNCHANGED_LINE = re.compile(
     r"N/A — unchanged: !\[[^\]]*\]\(([^)\s]+)\) !\[[^\]]*\]\(([^)\s]+)\) — \S"
 )
 CAPTURE_NAME = re.compile(r"(.+)-(\d+)\.png")
-_KEPT_CAPTURES: ContextVar[Path | None] = ContextVar("_KEPT_CAPTURES", default=None)
+Findings = list[dict[str, object]]
+KEPT_CAPTURES: ContextVar[Path | None] = ContextVar("KEPT_CAPTURES", default=None)
 MERGE_ROUTE = (
     "A PR that was merged outside ship has more routes: in a clean checkout of the base branch at its merge commit ({commit}), "
     "or at a later commit that changed only test files, plans and Hard Eng files, take the After images again "
@@ -186,22 +187,23 @@ def reference_problem(
 @contextmanager
 def captures_from(folder: Path | None) -> Generator[None]:
     """Read the capture records from `folder` (see ship_evidence.kept_captures) instead of a checkout's `.hard-eng/browser`, when it is set."""
-    token = _KEPT_CAPTURES.set(folder)
+    token = KEPT_CAPTURES.set(folder)
     try:
         yield
     finally:
-        _KEPT_CAPTURES.reset(token)
+        KEPT_CAPTURES.reset(token)
 
 
 def browser_record_files(root: Path) -> list[tuple[Path, dict[str, object]]]:
-    folder = _KEPT_CAPTURES.get() or root / ".hard-eng/browser"
+    folder = KEPT_CAPTURES.get() or root / ".hard-eng/browser"
+    return keep("records", ("captures", str(folder)), lambda: _capture_files(folder))
+
+
+def _capture_files(folder: Path) -> list[tuple[Path, dict[str, object]]]:
     found: list[tuple[Path, dict[str, object]]] = []
     for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
-        try:
-            record = json.loads(path.read_text())
-        except (OSError, ValueError):
-            continue
-        if isinstance(record, dict) and "sha256" in record and "image" in record:
+        record = json_record(path)
+        if record is not None and "sha256" in record and "image" in record:
             found.append((path, record))
     return found
 
@@ -224,15 +226,28 @@ def merge_base(
     return ""
 
 
-def _finding_rules(record: Mapping[str, object]) -> str:
-    return ", ".join(
-        sorted(
-            {
-                str(item.get("rule"))
-                for item in cast(list[dict[str, object]], record["findings"])
-            }
-        )
+def finding_rules(record: Mapping[str, object]) -> str:
+    found = cast(Findings, record["findings"])
+    return ", ".join(sorted({str(item.get("rule")) for item in found}))
+
+
+def _finding_key(item: Mapping[str, object]) -> str:
+    """An axe finding is its rule, check and frames, since its selector names classes that a class swap changes; a measure finding is its rule, element and frames."""
+    return (
+        f"{item.get('rule')} {item.get('check') or item.get('at')} {item.get('frames')}"
     )
+
+
+def unrecorded(record: Mapping[str, object], base: Mapping[str, object]) -> Findings:
+    """The findings of `record` that the capture record `base` did not record: `base` records a key once for each time that it holds it, so a second element with the same key is new."""
+    held = Counter(map(_finding_key, cast(Findings, base.get("findings") or [])))
+    new = []
+    for item in cast(Findings, record.get("findings") or []):
+        if held[key := _finding_key(item)] > 0:
+            held[key] -= 1
+        else:
+            new.append(item)
+    return new
 
 
 def _capture_stems(
@@ -275,27 +290,6 @@ def measure_found(
     ]
 
 
-def measure_verdict(root: Path, head: str, digests: list[str]) -> tuple[str, str]:
-    """The verdict of the browser records of the head on the images with these digests: Fail with the findings, Pass with the widths measured, N/A when no image has a record."""
-    found = measure_found(root, head, digests)
-    if not found:
-        return "N/A", "no measure record for these images; `browser capture` writes one"
-    if failed := [record for _, record in found if record.get("findings")]:
-        return "Fail", "; ".join(
-            f"{record['image']} has findings ({_finding_rules(record)})"
-            for record in failed
-        ) + "; fix the screen and capture it again"
-    from ui_drift import current_records, drift_problem
-
-    if drift := drift_problem(current_records(root, head, root)):
-        return "Fail", f"{drift}; fix the screens and capture them again"
-    widths = sorted({int(str(record["width"])) for _, record in found})
-    seen = ", ".join(map(str, widths[:-1]))
-    where = f"{seen} and {widths[-1]}" if seen else str(widths[-1])
-    texts = b"".join(path.read_bytes() for path in sorted(path for path, _ in found))
-    return "Pass", f"0 findings at {where} (record {sha256(texts)[:12]})"
-
-
 def _unchanged_width_problem(
     root: Path,
     by_image: Mapping[str, tuple[Path, dict[str, object]]],
@@ -336,9 +330,8 @@ def _unchanged_width_problem(
         return f"the unchanged pair was taken with uncommitted changes at {width} px; commit and capture again"
     if min_mtime_ns and after_path.stat().st_mtime_ns < min_mtime_ns:
         return f"the unchanged pair predates the latest UI edit at {width} px; capture again"
-    for side, record in (("Before", before), ("After", after)):
-        if record.get("findings"):
-            return f"the unchanged {side} capture {record['image']} has findings ({_finding_rules(record)}); fix the screen and capture again"
+    if new := unrecorded(after, before):
+        return f"the unchanged After capture {after['image']} has findings that the Before capture did not record ({finding_rules({'findings': new})}); fix the screen and capture again"
     return None
 
 
@@ -399,7 +392,13 @@ def unchanged_problem(
 
 
 def on_route(captured: str, route: str) -> bool:
-    """Whether a captured page is the route itself or a path, query or fragment below it; a `[name]` segment of the route matches any one path segment; the home route `/` is the home page only."""
+    """Whether a captured page is the route itself or a path, query or fragment below it; a `[name]` segment of the route matches any one path segment; the home route `/` is the home page only; a hash that starts with `/` is part of the route, not a fragment."""
+    if "#/" in captured or "#/" in route:
+        page, _, view = captured.partition("#")
+        route, _, view_route = route.partition("#")
+        return on_route(page, route) and on_route(
+            view if view[:1] == "/" else "/", view_route or "/"
+        )
     if route == "/":
         return captured == "/" or captured[:2] in ("/?", "/#")
     pattern = "".join(
@@ -419,7 +418,7 @@ def off_surface(captured: str, routes: Sequence[str]) -> bool:
     return bool(routes) and not any(on_route(captured, route) for route in routes)
 
 
-def _stem(record: dict[str, object]) -> str:
+def _stem(record: Mapping[str, object]) -> str:
     name = CAPTURE_NAME.fullmatch(str(record["image"]))
     return name[1] if name else str(record["image"])
 
@@ -465,7 +464,7 @@ def capture_set_problem(
             )
         if peer.get("findings"):
             return (
-                f"the measured capture {peer['image']} has findings ({_finding_rules(peer)}); fix the screen and capture it again",
+                f"the measured capture {peer['image']} has findings ({finding_rules(peer)}); fix the screen and capture it again",
                 set(),
             )
         hashes.add(str(peer["sha256"]))
@@ -924,6 +923,7 @@ class Described(Protocol):
     def base_ref(self) -> str: ...
 
 
+@keeping("records", "run")
 def ui_evidence(
     root: Path,
     pull: Described,
