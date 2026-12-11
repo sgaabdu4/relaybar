@@ -171,4 +171,17 @@ struct PoolAccountsTests {
         #expect(rows.map(\.account.name) == ["Bob", "Dan"])
         #expect(rows.map { PoolAccounts.toggle($0) } == [.signIn(.claude), .signIn(.claude, target: "claude-dan@example.com.json")])
     }
+
+    @Test func addedAccountsThatArePausedOrHaveNoEmailGetNoBrowserSignIn() {
+        let noEmail = PoolAccountInput(id: "/h/.codex-new", kind: .codex, name: "New", email: nil)
+        let members = [member("ann@example.com", .claude), member("bob@example.com", .claude, disabled: true)]
+        let rows = PoolAccounts.addedNeedingSignIn([bob.id, noEmail.id], accounts: [ann, bob, noEmail], members: members)
+        #expect(rows.map(\.account.id) == [noEmail.id])
+        guard case .blocked(let message) = PoolAccounts.toggle(rows[0]) else {
+            Issue.record("an added account without an email must explain why it cannot sign in")
+            return
+        }
+        #expect(message.contains("New"))
+        #expect(PoolAccounts.addedNeedingSignIn([], accounts: [ann, bob, noEmail], members: members).isEmpty)
+    }
 }
