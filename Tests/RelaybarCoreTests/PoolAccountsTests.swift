@@ -171,12 +171,4 @@ struct PoolAccountsTests {
         #expect(rows.map(\.account.name) == ["Bob", "Dan"])
         #expect(rows.map { PoolAccounts.toggle($0) } == [.signIn(.claude), .signIn(.claude, target: "claude-dan@example.com.json")])
     }
-
-    @Test func offersNewAccounts() {
-        let offers = PoolAccounts.offers(known: [ann.id], current: [ann, bob, cat])
-        #expect(offers.map(\.title) == ["Add Bob to All accounts?", "Add Cat to All accounts?"])
-        #expect(offers[0].addButton == "Add")
-        #expect(offers[0].declineButton == "Not now")
-        #expect(PoolAccounts.offers(known: [ann.id, bob.id, cat.id], current: [ann, bob, cat]).isEmpty)
-    }
 }

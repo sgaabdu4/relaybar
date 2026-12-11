@@ -142,7 +142,6 @@ extension PoolController {
         let next = (steps.firstIndex { $0.stage == .signIn } ?? 0) + 1
         panel.showSteps(title: title, steps: steps.map(\.text), current: min(next, steps.count - 1))
         await Task.detached { try? await setup.pauseAgain() }.value
-        markKnown()
         return ended.unsigned
     }
 
