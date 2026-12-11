@@ -566,10 +566,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         waitingForLogin = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
                 guard let self else { return timer.invalidate() }
-                if !Set(self.visibleAccounts().map(\.id)).subtracting(known).isEmpty {
+                let added = self.visibleAccounts().map(\.id).filter { !known.contains($0) }
+                if !added.isEmpty {
                     timer.invalidate()
                     self.reload()
-                    self.pool.accountAppeared()
+                    self.pool.accountAppeared(added)
                 } else if Date().timeIntervalSince(started) > 900 {
                     timer.invalidate()
                 }

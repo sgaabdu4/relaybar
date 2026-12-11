@@ -162,6 +162,16 @@ struct PoolAccountsTests {
         #expect(!PoolAccounts.canPause(healthy.name, in: [healthy, reauth]))
     }
 
+    @Test func everyAddedAccountMissingFromTheHelperGetsASignIn() {
+        let dan = PoolAccountInput(id: "/h/.claude-dan", kind: .claude, name: "Dan", email: "dan@example.com")
+        let members = [
+            member("ann@example.com", .claude), PoolMember(credential: credential("dan@example.com", .claude), state: .signedOut),
+        ]
+        let rows = PoolAccounts.addedNeedingSignIn([bob.id, dan.id, ann.id], accounts: [ann, bob, cat, dan], members: members)
+        #expect(rows.map(\.account.name) == ["Bob", "Dan"])
+        #expect(rows.map { PoolAccounts.toggle($0) } == [.signIn(.claude), .signIn(.claude, target: "claude-dan@example.com.json")])
+    }
+
     @Test func offersNewAccounts() {
         let offers = PoolAccounts.offers(known: [ann.id], current: [ann, bob, cat])
         #expect(offers.map(\.title) == ["Add Bob to All accounts?", "Add Cat to All accounts?"])
