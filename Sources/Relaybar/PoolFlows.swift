@@ -271,6 +271,9 @@ extension PoolController {
         if session === current { session = nil }
         panel.close()
         await fetch()
+        let added = addedDuringSignIn
+        addedDuringSignIn = []
+        if !added.isEmpty { accountsAdded(added) }
     }
 
     @objc func addAnAccount() {
@@ -278,7 +281,11 @@ extension PoolController {
     }
 
     func accountAppeared(_ ids: [String]) {
-        if let session, session.active { session.accountsChanged() } else { accountsAdded(ids) }
+        if let session, session.active {
+            if !session.accountsChanged() { addedDuringSignIn += ids }
+        } else {
+            accountsAdded(ids)
+        }
     }
 
     @objc func changeOrder() {

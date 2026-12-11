@@ -33,6 +33,7 @@ final class PoolController: NSObject {
     var signing = false
     var openingSignIn = false
     var session: SignInSession?
+    var addedDuringSignIn: [String] = []
 
     init(app: App) {
         self.app = app
