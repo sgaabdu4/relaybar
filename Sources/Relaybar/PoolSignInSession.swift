@@ -50,13 +50,14 @@ final class SignInSession {
         }
     }
 
-    func accountsChanged() {
-        guard !single else { return }
+    func accountsChanged() -> Bool {
+        guard !single else { return false }
         let known = Set(ids)
         for account in pool.app.accounts where !known.contains(account.id) {
             ids.append(account.id)
             if let item = entry(account.id) { panel.append(item) }
         }
+        return true
     }
 
     private func account(_ id: String) -> Account? {
