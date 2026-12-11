@@ -13,7 +13,7 @@ from pathlib import Path
 from claude_files import claude_files
 from gate_config import JsonObject, JsonValue, nonproduction_source, repository_files
 from hook_launchers import project_hook
-from project_files import GIT_LISTING, keeping
+from project_files import GIT_LISTING, PROBLEMS_HEADER, keeping, problem_note
 
 HOOK_IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,200}")
 CLAUDE_WRAPPERS = frozenset({"CLAUDE.md", "CLAUDE.local.md"})
@@ -22,6 +22,7 @@ FAILED_COMMAND_LINE = re.compile(
 )
 
 # The HE Build handoff line, not a quoted or negated mention of it.
+UNCHANGED_PASS = "Hard Eng: unchanged since last passing check; not rerun."
 SHIP_CLAIM = re.compile(r"^[*_ ]*Ready for ship[*_]*\s*[—–-]", re.MULTILINE)
 
 
@@ -571,7 +572,7 @@ def completion_notice(agent: str | None, output: str) -> JsonObject:
     return {}
 
 
-def integrated_services(root: Path) -> list[str]:
+def integrated_services(root: Path, files: list[Path] | None = None) -> list[str]:
     import supabase_setup as sb
     from forge import detect_forge
     from source_scan import JAVASCRIPT
@@ -582,7 +583,7 @@ def integrated_services(root: Path) -> list[str]:
         "Dart": r"\b(?:import|export)\s+['\"](?:dart:|package:)",
     }
     suffixes = {".py", ".dart", *JAVASCRIPT}
-    files = repository_files(root)
+    files = repository_files(root) if files is None else files
     scopes = sb.supabase_deno_alias_scopes(root, files)
     found = {"Trello"} if (root / "trello.json").is_file() else set()
     if detect_forge(root) == "gitlab":
@@ -632,16 +633,17 @@ def failure_summary(log: str) -> str:
     labels = [f"{n} @ {p}" if named else n for n, p in failures]
     heading = "Failed gates: " + ", ".join(dict.fromkeys(labels)) + "\n"
     name, package = failures[0]
+    name = re.escape(name)
     owner = re.escape(f"{package}/" if package else "") or r"(?:\S*/)?"
-    start = re.search(rf"OUTPUT {owner}{re.escape(name)}[^\n]*\n", log)
+    start = re.search(rf"OUTPUT {owner}{name}[^\n]*\n", log)
     if start is None:
         return heading + bounded(log, tail=True)
     body = log[start.end() :]
     where = f" @ {re.escape(package)}" if package else r"(?: @ \S+)?"
-    finished = re.escape(name) + r"(?: \(exit|:)[^\n]*" + where + r"(?!\S)"
+    finished = name + r"(?: \(exit|:)[^\n]*" + where + r"(?!\S)"
     end = re.search(rf"(?m)^(?:CHECK|OUTPUT) \S*/\S+|(?:PASS|FAIL) {finished}", body)
     cut = end.start() if end else len(body)
-    beyond = rf"(?m)^FAIL {re.escape(name)}{where}: (?:findings beyond|\d+ recorded lines are fixed).*\n(?:  .*\n)*"
+    beyond = rf"(?m)^(?:FAIL {name}{where}: (?:findings beyond|\d+ recorded lines are fixed).*\n(?:  .*\n)*|Hard Eng: {name} stopped at its limit;.*\n)"
     return (
         heading
         + bounded(keep_debt_lines(body[:cut], log))
@@ -671,6 +673,11 @@ def show_decisions(root: Path, names: list[str], state: Path | None) -> str:
     )
 
 
+def check_words(base: str, building: bool) -> list[str]:
+    stage = ["--plan-stage", "Ready"] if building else []
+    return ["check", "--quick", "--base", base, *stage]
+
+
 def run_check(root: Path, base: str, building: bool) -> tuple[int, str]:
     import tempfile
 
@@ -689,12 +696,8 @@ def run_check(root: Path, base: str, building: bool) -> tuple[int, str]:
             check = subprocess.Popen(
                 [
                     sys.executable,
-                    str(root / ".hooks/hard-eng.py"),
-                    "check",
-                    "--quick",
-                    "--base",
-                    base,
-                    *(["--plan-stage", "Ready"] if building else []),
+                    str(root) + "/.hooks/hard-eng.py",
+                    *check_words(base, building),
                 ],
                 cwd=root,
                 stdout=log,
@@ -711,21 +714,55 @@ def run_check(root: Path, base: str, building: bool) -> tuple[int, str]:
             signal.signal(signal.SIGTERM, previous)
         log.seek(0)
         text = log.read().decode("utf-8", errors="replace")
+        if PROBLEMS_HEADER in text:
+            text = text.replace(problem_note(root), "")
         return returncode, text if returncode == 0 else failure_summary(text)
 
 
-def last_pass(state: Path | None) -> JsonValue:
+def last_check(state: Path | None) -> JsonObject:
+    """The session state, which keeps what the last passing check and the last failing check saw."""
     if state is None or not state.exists():
-        return None
+        return {}
     saved = json.loads(state.read_text())
-    return saved.get("verified") if isinstance(saved, dict) else None
+    return saved if isinstance(saved, dict) else {}
 
 
-def remember_pass(state: Path | None, verified: JsonObject) -> None:
-    """Record what the last passing check saw, so an unchanged turn need not rerun it."""
+def remember(state: Path | None, key: str, value: JsonValue) -> None:
+    """Record what the last check saw under `key`, so an unchanged turn need not rerun it."""
     if state is not None and state.exists():
         saved = json.loads(state.read_text())
-        state.write_text(json.dumps({**saved, "verified": verified}))
+        state.write_text(json.dumps({**saved, key: value}))
+
+
+def kept_reply(
+    root: Path, saved: JsonObject, verified: JsonObject
+) -> JsonObject | None:
+    from process_group import lock_time
+
+    if saved.get("verified") == verified:
+        return with_freshness(root, {"systemMessage": UNCHANGED_PASS})
+    failed = saved.get("failed")
+    if not (
+        isinstance(failed, dict)
+        and failed.get("verified") == verified
+        and lock_time(failed.get("lock")) == failed.get("at")
+    ):
+        return None
+    rerun = " ".join(check_words(str(verified["base"]), verified["building"] is True))
+    return failed_block(
+        str(failed.get("output")),
+        f"\nHard Eng: unchanged since the last failing check; not rerun. Cause fixed with no file edit → run `python3 .hooks/hard-eng.py {rerun}`; the next Stop then checks again.",
+    )
+
+
+def failed_block(output: str, notes: str) -> JsonObject:
+    return {
+        "decision": "block",
+        "reason": output.rstrip("\n")
+        + notes
+        + "\n\nVerification failed; don't claim done. Fix every finding (unrelated too) as its own commit, then reverify. Edits/commits not allowed → report + stop. "
+        + learning_context("failed verification"),
+    }
 
 
 def saved_session(state: Path | None) -> tuple[str, JsonObject]:
@@ -797,11 +834,16 @@ def completion(root: Path, payload: JsonObject, agent: str | None = None) -> Jso
     from settings_merge import paused_turn
     from turn_text import with_turn_problems
 
-    if (paused := paused_turn(payload)) is not None:
-        return paused
-    seen: list[tuple[str, list[str]]] = []
-    output = checked_session(root, payload, agent, seen)
-    return with_turn_problems(payload, output, root, seen[0] if seen else None)
+    if (output := paused_turn(payload)) == {}:
+        return output
+    if output is None:
+        seen: list[tuple[str, list[str]]] = []
+        output = checked_session(root, payload, agent, seen)
+        output = with_turn_problems(payload, output, root, seen[0] if seen else None)
+    if not (note := problem_note(root)):
+        return output
+    note, shown = note.rstrip("\n"), output.get("systemMessage")
+    return {**output, "systemMessage": f"{shown}\n{note}" if shown else note}
 
 
 def checked_session(
@@ -828,28 +870,24 @@ def checked_session(
             ).strip()
         base, head = session_scope(root, base, recorded)
         current = dirty_files(root, base, others)
-        changed = "".join(
-            f"{name}\n"
-            for name, digest in current.items()
-            if before.get(name) != digest
-        )
-        seen.append((base, changed.splitlines()))
-        notice, unfinished = planning_feedback(root, set(changed.splitlines()))
+        names = [name for name, digest in current.items() if before.get(name) != digest]
+        seen.append((base, names))
+        notice, unfinished = planning_feedback(root, set(names))
         if unfinished:
-            only = planning_only(root, set(changed.splitlines()))
+            only = planning_only(root, set(names))
             held = planning_hold(state, notice, (base, current), only)
             return held if "decision" in held else with_freshness(root, held)
         planning_clear(state)
-        if not changed.strip() and recorded:
+        if not names and recorded:
             return unchanged_notice(root, notice)
-        if notice and planning_only(root, set(changed.splitlines())):
+        if notice and planning_only(root, set(names)):
             return with_freshness(
                 root,
                 {"systemMessage": notice + ". Planning-only; no code checks run."},
             )
         tip = None if any(others()) else head
         return checked_changes(
-            root, payload, state, agent, (base, current, changed, notice, tip)
+            root, payload, state, agent, (base, current, names, notice, tip)
         )
     except failures as error:
         return {
@@ -863,31 +901,26 @@ def checked_changes(
     payload: JsonObject,
     state: Path | None,
     agent: str | None,
-    scope: tuple[str, dict[str, str], str, str, str | None],
+    scope: tuple[str, dict[str, str], list[str], str, str | None],
 ) -> JsonObject:
     """Run the check on the session's changes; a split keeps Semgrep's taint analysis bounded."""
     from plans import QUICK_PASS, SMALL_SIZE, build_in_progress
-    from process_group import covering_minutes, lock_and_pass, passed_note
+    from process_group import covering_minutes, lock_and_pass, lock_time, passed_note
     from turn_text import last_message
 
     base, current, changed, notice, tip = scope
     # HE Build keeps a plan Ready until its final gate; only its handoff needs Complete.
     building = not SHIP_CLAIM.search(last_message(payload)) and build_in_progress(
-        root, set(changed.splitlines())
+        root, set(changed)
     )
     verified: JsonObject = {
         "base": base,
         "files": dict(current),
         "building": building,
     }
-    if last_pass(state) == verified:
-        return with_freshness(
-            root,
-            {
-                "systemMessage": "Hard Eng: unchanged since last passing check; not rerun."
-            },
-        )
-    held, passed = lock_and_pass(root)
+    if (saved := last_check(state)) and (kept := kept_reply(root, saved, verified)):
+        return kept
+    held, passed, lock = lock_and_pass(root)
     if held:
         step = "check --plan-stage Ready" if building else "check"
         return {
@@ -901,26 +934,30 @@ def checked_changes(
         returncode, output, notice = 0, "", notice or passed_note(*covered)
     if SMALL_SIZE in output:
         building, notice = False, QUICK_PASS
-    decisions = show_decisions(root, changed.splitlines(), state)
+    decisions = show_decisions(root, changed, state)
     if returncode == 0:
         if state is not None and not state.exists():
             # A session that began outside this project passes once, then compares later turns.
             state.parent.mkdir(parents=True, exist_ok=True)
             state.write_text(json.dumps({"base": base, "dirty": {}}))
-        remember_pass(state, verified)
+        remember(state, "verified", verified)
         if decisions:
             return {"decision": "block", "reason": decisions.strip()}
         return with_freshness(root, passed_notice(building, notice, agent, output))
     from failures import repeat_note
 
-    return {
-        "decision": "block",
-        "reason": output.rstrip("\n")
-        + decisions
-        + repeat_note(root, output)
-        + "\n\nVerification failed; don't claim done. Fix every finding (unrelated too) as its own commit, then reverify. Edits/commits not allowed → report + stop. "
-        + learning_context("failed verification"),
-    }
+    if saved and output.startswith("Failed gates: "):
+        remember(
+            state,
+            "failed",
+            {
+                "verified": verified,
+                "output": output,
+                "lock": lock,
+                "at": lock_time(lock),
+            },
+        )
+    return failed_block(output, decisions + repeat_note(root, output))
 
 
 def handle_event(root: Path, event: str, agent: str) -> int:

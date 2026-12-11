@@ -20,6 +20,10 @@ SMALL_SIZE = "Size: small ("
 QUICK_PASS = (
     "Hard Eng: quick checks passed; the full check runs the tests and the other gates."
 )
+STATIC_PASS = (
+    "Hard Eng: static checks passed; the quick check runs format, lint and types, "
+    "and the full check runs the tests."
+)
 LABEL_FILLER = str.maketrans("", "", "_+/ ")
 NOT_APPLICABLE_PROOF = re.compile(r"\bN/A — \S")
 NOT_APPLICABLE_WORD = re.compile(r"(?i)\bN/A\b")
@@ -129,7 +133,11 @@ def is_documentation(path: Path, owner_language: str | None = None) -> bool:
 
 
 def report_stage(
-    failed: bool, stage: str | None, gates: list[str], quick: bool = False
+    failed: bool,
+    stage: str | None,
+    gates: list[str],
+    quick: bool = False,
+    static: bool = False,
 ) -> None:
     if failed:
         where = f" in {', '.join(sorted(gates))}" if gates else ""
@@ -138,6 +146,8 @@ def report_stage(
         print(
             "Hard Eng: planning checks passed — ready for build within the authorized scope."
         )
+    elif stage == "Complete" and static:
+        print(STATIC_PASS)
     elif stage == "Complete" and quick:
         print(QUICK_PASS)
     elif stage == "Complete":
@@ -581,40 +591,6 @@ def claimed_tests(sections: dict[str, str]) -> dict[str, list[tuple[str, str]]]:
     return found
 
 
-def newer_fields(
-    sections: dict[str, str],
-    status: str,
-    *,
-    legacy: bool,
-    changed: bool,
-    age: Callable[[], bool] | None,
-) -> list[str]:
-    """Old Complete plans skip Same cause; Single source and Retro bind only edited plans."""
-    errors: list[str] = []
-    context = sections.get("Repository context", "")
-    if not legacy:
-        if context.strip():
-            _collect(
-                errors,
-                lambda: reasoned(field(context, "Same cause"), "Same cause"),
-            )
-        if sections.get("Acceptance + steps", "").strip():
-            _collect(errors, lambda: acceptance_tests(sections))
-    if not changed:
-        return errors
-    soft: list[str] = []
-    if context.strip():
-        _collect(soft, lambda: field(context, "Single source"))
-    if status == "Complete" and sections.get("Verification", "").strip():
-        _collect(
-            soft,
-            lambda: reasoned(field(sections["Verification"], "Retro"), "Retro"),
-        )
-    if soft and (age is None or age()):
-        errors.extend(soft)
-    return errors
-
-
 def validate_plan(path: Path, *, changed: bool = True) -> str:
     """Unchanged Complete plans predate later rules such as the E2E field."""
     from plan_runs import active_plan_errors
@@ -750,6 +726,18 @@ def _git_output(root: Path, *args: str) -> str:
     )
 
 
+def origin_default(root: Path) -> str:
+    """The remote's default branch as this clone last saw it, with no network call; empty when it saw none."""
+    seen = subprocess.run(
+        ["git", "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    return seen.removeprefix("origin/")
+
+
 def release_references(root: Path) -> tuple[str, ...]:
     return keep(
         "references", ("release_references", str(root)), lambda: _references(root)
@@ -789,10 +777,11 @@ def plan_stages(
     root: Path, applicable: list[Path], scope: tuple[set[str], str], asks_size: bool
 ) -> dict[Path, str]:
     """The stage of each plan; a plan that the change does not hold is named as another task's when it fails."""
-    try:
-        return {path: plan_stage(root, path, *scope) for path in applicable}
-    except ValueError as error:
-        raise ValueError(f"{error}{OTHER_PLAN * asks_size}") from error
+    from plan_parent import each_stage
+
+    return each_stage(
+        applicable, lambda path: plan_stage(root, path, *scope), OTHER_PLAN * asks_size
+    )
 
 
 def validate_plans(

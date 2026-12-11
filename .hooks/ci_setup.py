@@ -80,11 +80,6 @@ JOB_TIMEOUTS = {
 }
 
 MAINTENANCE_EVENTS = {"schedule", "workflow_dispatch"}
-OLD_TRIGGERS = (
-    "on:\n  push:\n    branches-ignore:\n      - 'feature/**'\n  pull_request:\n"
-)
-OLD_BASE = "${{ github.event.pull_request.base.sha || github.event.before }}"
-NEW_BASE = "${{ inputs.base_sha || github.event.pull_request.base.sha || github.event.before }}"
 TEMPLATE = ".github/hard-eng.yml"
 TEMPLATE_BEFORE_MOVE = ".github/workflows/hard-eng.yml"
 BOOTSTRAP_TOOLS = [f"uv@{TOOL_VERSIONS['uv']}", "python@3.12"]
@@ -179,24 +174,25 @@ def template_text(source: Path) -> str:
     return (path if path.is_file() else source / TEMPLATE_BEFORE_MOVE).read_text()
 
 
-def workflow_triggers(source: Path, base: str) -> tuple[str, str]:
-    """The template trigger block and its copy for the project's base branch."""
+def workflow_triggers(source: Path, base: str, release: str = "") -> tuple[str, str]:
+    """The template trigger block and its copy for the project's base branch, and its default branch when a release PR merges into it."""
     template = template_text(source)
     block = template[template.index("on:\n") : template.index("\n\npermissions:") + 1]
-    # Only this source repository releases from develop.
     project = block.replace("      - develop\n", "", 1)
-    return block, project.replace("      - main\n", f"      - {base}\n", 1)
+    pushed = "".join(f"      - {n}\n" for n in dict.fromkeys((base, release or base)))
+    return block, project.replace("      - main\n", pushed, 1)
 
 
 def migrate_workflow_triggers(root: Path, source: Path, content: str) -> str:
-    """Move generated push/PR triggers to default-branch pushes plus workflow_call."""
+    """Add the default branch to the generated push trigger of a project that releases into it."""
     from shipping import load_policy
 
     policy = load_policy(root, required=False)
-    if policy is None or OLD_TRIGGERS not in content:
+    if policy is None:
         return content
-    _, triggers = workflow_triggers(source, policy["base"])
-    return content.replace(OLD_TRIGGERS, triggers, 1).replace(OLD_BASE, NEW_BASE, 1)
+    _, alone = workflow_triggers(source, policy["base"])
+    _, triggers = workflow_triggers(source, policy["base"], forge.release_branch(root))
+    return content.replace(alone, triggers, 1)
 
 
 def workflow_budget(root: Path, content: str) -> str:
@@ -331,7 +327,9 @@ def migrate_workflow_tools(content: str) -> str:
 
 def migrate_docs_path(source: Path, content: str) -> str:
     """Add the template's docs-only steps to a generated workflow without them."""
-    template = template_text(source)
+    from shards import without_record
+
+    template = without_record(template_text(source))
     setup = "      - uses: oven-sh/setup-bun@"
     checks = "      - name: Run required checks\n"
     if "id: impact" in content:
@@ -510,7 +508,9 @@ def migrate_affected_tools(
         return content
     if "        env:\n" not in content.split(marker, 1)[1].split("\n      - ", 1)[0]:
         return content
-    template = template_text(source)
+    from shards import without_record
+
+    template = without_record(template_text(source))
     required = workflow_tools(root, config)
     known = {tool.split("@", 1)[0] for tool in required}
     if any(
@@ -555,15 +555,27 @@ def migrate_tool_cache(source: Path, content: str) -> str:
 
 
 def migrate_gate_record(source: Path, content: str) -> str:
-    """Add the template's record of passed gates before the first check run of a generated workflow."""
-    from shards import RECORD_STEP
+    """Give the first check run of a generated workflow the template's record of passed gates: restored before it and saved after it, also after a failure. This is the only place that adds the two steps; a workflow with one of them, or with the old one-step record that saved only after a pass, gets both again."""
+    from shards import RECORD_STEP, SAVE_STEP, step_end, without_record
 
     template = template_text(source)
     checks = "      - name: Run required checks\n"
-    if RECORD_STEP in content or RECORD_STEP not in template or checks not in content:
+    if (
+        (RECORD_STEP in content and SAVE_STEP in content)
+        or RECORD_STEP not in template
+        or checks not in content
+    ):
         return content
-    step = template[template.index(RECORD_STEP) : template.index(checks)]
-    return content.replace(checks, step + checks, 1)
+    old = "      - name: Keep the record of passed gates\n"
+    if (found := content.find(old)) >= 0:
+        content = content[:found] + content[step_end(content, found + len(old)) :]
+    content = without_record(content)
+    restore = template[template.index(RECORD_STEP) : template.index(checks)]
+    save = template.index(SAVE_STEP)
+    save_step = template[save : step_end(template, save + len(SAVE_STEP))]
+    start = content.index(checks)
+    end = step_end(content, start + len(checks))
+    return content[:start] + restore + content[start:end] + save_step + content[end:]
 
 
 def drop_tool_cache(content: str) -> str:
@@ -787,11 +799,11 @@ def adapt_ci(
         )
         migrated = migrate_affected_tools(root, source, config, migrated)
         migrated = migrate_docs_token(migrate_impact_token(migrated))
-        migrated = migrate_gate_record(source, migrated)
         template = source / TEMPLATE
         migrated = add_fallow_report(
             template.read_text() if template.is_file() else "", migrated
         )
+        migrated = migrate_gate_record(source, migrated)
         migrated = migrate_swift_runner(
             config, migrate_runner_variable(migrate_launcher(source, migrated))
         )
@@ -844,7 +856,9 @@ def adapt_ci(
     if "hard-eng" not in checks:
         checks.append("hard-eng")
     tools = workflow_tools(root, config)
-    block, triggers = workflow_triggers(source, policy["base"])
+    block, triggers = workflow_triggers(
+        source, policy["base"], forge.release_branch(root)
+    )
     rendered = _replace_extra_sdk_tools(
         template_text(source), workflow_extra_tools(root, config)
     )
@@ -957,28 +971,28 @@ GATES_FILE = "hard-eng.gates.json"
 
 def configure_github_ci(
     root: Path, source: Path, config: GateConfig, changes: dict[str, str]
-) -> None:
+) -> list[str]:
     from local_stack_setup import plan_local_stack
 
     plan_local_stack(root, changes)
     if forge.detect_forge(root) == "gitlab":
         gitlab_ci.configure_gitlab_ci(root, config, changes)
-        return
+        return []
     workflow = ".github/workflows/hard-eng.yml"
     configure_ci(root, source, config, changes)
     if workflow in changes:
         add_workflow_checks(config)
-    if workflow in changes or (root / workflow).is_file():
-        from dependency_bump import write_bump_workflow
-
-        write_bump_workflow(root, source, config, changes)
     if (
         workflow not in changes
         and not (root / workflow).is_file()
         and not project_workflows(root)
     ):
-        return
+        return []
     # This workflow removes the Claude footer that the cloud GitHub proxy adds to PR bodies, and checks the PR text.
     content = (source / PR_TEXT).read_text()
     if not (root / PR_TEXT).is_file() or (root / PR_TEXT).read_text() != content:
         changes[PR_TEXT] = content
+    old = ".github/workflows/hard-eng-bump.yml"
+    file = root / old
+    ours = file.is_file() and file.resolve() == root.resolve() / old
+    return [old] if ours and "dependency_bump.py publish" in file.read_text() else []

@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 
+from project_files import keeping
 from ui_needs import (
     RouteGroup,
     UiEvidence,
@@ -33,7 +34,8 @@ def _parse(argv: list[str]) -> tuple[argparse.Namespace, dict[str, str]]:
     args = parser.parse_args(argv)
     given: dict[str, str] = {}
     for item in args.route:
-        route, _, page = item.partition("=")
+        route, mark, page = item.partition("=/")
+        page = mark[1:] + page
         if not (ROUTE_PARAM.search(route) and page.startswith("/")):
             raise ValueError(
                 f"look prepare: --route takes ROUTE=PAGE for a route with a [name] part, not {item}"
@@ -46,6 +48,7 @@ def _parse(argv: list[str]) -> tuple[argparse.Namespace, dict[str, str]]:
     return args, given
 
 
+@keeping("records")
 def _evidence(root: Path) -> UiEvidence:
     found = head_evidence(root)
     if isinstance(found, UiEvidence):
@@ -90,7 +93,7 @@ def prepare(root: Path, argv: list[str]) -> int:
             + ", ".join(f"--route '{route}=<page>'" for route in unset)
         )
     for group, page in pages:
-        url = f"{args.url.rstrip('/')}{page}" if page else args.url
+        url = page_url(args.url, page) if page else args.url
         argv = [
             "capture",
             url,
@@ -102,12 +105,30 @@ def prepare(root: Path, argv: list[str]) -> int:
         ]
         if code := browser.browser_command(root, argv):
             return code
-    found = _evidence(root)
-    if missing := [group for group in found.groups if group.problem]:
-        raise ValueError(
-            f"look prepare: {missing_text(found.head, missing, found.saved_sign_ins)}"
-        )
-    if found.drift:
-        raise ValueError(f"look prepare: {found.drift}")
-    host = ["--host", args.host] if args.host else []
-    return look_command(root, [*host, *_images(root, found.groups)])
+    with keeping("records"):
+        found = _evidence(root)
+        if missing := [group for group in found.groups if group.problem]:
+            raise ValueError(
+                f"look prepare: {missing_text(found.head, missing, found.saved_sign_ins)}"
+            )
+        if found.drift:
+            raise ValueError(f"look prepare: {found.drift}")
+        plans = sorted({plan for group in found.groups for plan in group.plans})
+        if len(plans) > 1:
+            print(
+                f"Hard Eng: look prepare: the route groups name {len(plans)} plans "
+                f"({', '.join(plans)}), so look runs with no plan and no earlier "
+                "verdict carries; to carry one, run `python3 .hooks/hard-eng.py look "
+                "--plan <plan> <images>` on the images of that plan's routes.",
+                flush=True,
+            )
+        scope = ["--plan", plans[0]] if len(plans) == 1 else []
+        host = ["--host", args.host] if args.host else []
+        return look_command(root, [*scope, *host, *_images(root, found.groups)])
+
+
+def page_url(base: str, page: str) -> str:
+    """The base URL with the page after its path; a query of the base stays at the end."""
+    path, mark, query = base.partition("?")
+    joined = f"{path.rstrip('/')}{page}"
+    return f"{joined}{'&' if '?' in page else '?'}{query}" if mark else joined

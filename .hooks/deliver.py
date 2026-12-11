@@ -5,10 +5,39 @@ from argparse import ArgumentParser, Namespace
 from collections.abc import Callable
 from pathlib import Path
 
+DELIVER_COMMANDS = frozenset(
+    {
+        "adopt",
+        "bloat-audit",
+        "bug-audit",
+        "challenge",
+        "env-config",
+        "local-stack",
+        "ship",
+        "gap-issue",
+        "ci-usage",
+        "hot-paths",
+        "live-change",
+        "tool-pins",
+        "shard-times",
+        "pr-text",
+        "text-walls",
+        "ui-library",
+        "e2e-cleanup",
+        "e2e-tag",
+    }
+)
+
 
 def add_deliver_commands(add_parser: Callable[..., ArgumentParser]) -> None:
     add_parser("pre-push", help="Verify the actual commits being pushed")
-    add_parser("adopt", help="Record old findings once as shrink-only debt")
+    add_parser(
+        "adopt", help="Record old findings or count this PR's fixes"
+    ).add_argument(
+        "--update",
+        action="store_true",
+        help="In a Hard Eng update branch: scan, and run only the gates this release changed",
+    )
     usage = add_parser(
         "ci-usage", help="Report billed GitHub Actions minutes by workflow and job"
     )
@@ -169,9 +198,12 @@ def _deliver_service(root: Path, args: Namespace) -> int | None:
     return None
 
 
-def deliver(root: Path, args: Namespace, adopt: Callable[[], int]) -> int:
+def deliver(root: Path, args: Namespace, adopt: Callable[[bool], int]) -> int:
     if args.command == "adopt":
-        return adopt()
+        from process_group import drop_git_location
+
+        drop_git_location()
+        return adopt(args.update)
     if args.command in ("e2e-cleanup", "e2e-tag"):
         from e2e_cleanup import run_cli
 

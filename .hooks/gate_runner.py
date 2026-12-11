@@ -1,4 +1,4 @@
-"""Run native gate commands and handle the three agreed hook events."""
+"""Run native gate commands and handle the three agreed hook events; `problem add <kind> <text>` records an environment problem that the Stop hook and check show, and `problem close <number>` closes it."""
 
 import fcntl
 import os
@@ -27,18 +27,19 @@ from ci_jobs import (
     add_text_commands,
     language_filter,
     language_groups,
+    merging_in_workflow,
 )
 from dart_boundaries import (
     leave_out_copies,
     validate_dart_boundaries,
     validate_dart_typing,
 )
-from debt import OUTPUTS, remember, without_fixes
+from debt import AFTER_RUN, OUTPUTS, judge_later, judged_update, remember, without_fixes
 from dependency_graph import SOURCE_SUFFIXES, biome_children
 from forge import is_ci_env
 from gate_config import Gate, GateConfig, Group, Report, nonproduction_source
 from generated_marks import generated_sources
-from project_files import keeping, stop_keeping
+from project_files import KEPT, keeping, problem_note, stop_keeping
 from python_setup import (
     leave_out_tests,
     require_import_contract,
@@ -291,6 +292,7 @@ def run_gate(
             files,
             group["path"],
             partial(passes_alone, group, timeout=limit, groups=groups),
+            limit,
         ):
             return False
     started = time.monotonic()
@@ -592,7 +594,8 @@ def run_limited_gate(
         stop = stopped_note(result.returncode)
         print(
             f"{'PASS' if result.returncode == 0 or unfixed else 'FAIL'} {gate['name']} "
-            f"(exit {result.returncode}; elapsed {time.monotonic() - started:.3f}s)"
+            f"(exit {result.returncode}; elapsed {time.monotonic() - started:.3f}s"
+            f"; limit {timeout:g}s per command)"
             f" @ {group['path']}"
             + (stop or parallel_hint(result.returncode, tests, command, report_path)),
             flush=True,
@@ -607,11 +610,18 @@ def run_limited_gate(
         subprocess.TimeoutExpired,
         subprocess.CalledProcessError,
     ) as error:
-        unrun = gate_times.run_not_finished(error, group, gate, related_base)
-        text = str(error) if unrun else remember(group, gate, str(error))
+        shown, note = gate_times.stopped_at_limit(
+            ROOT, group, gate, related_base, error
+        )
+        text = (
+            str(shown)
+            if gate_times.run_not_finished(shown, group, gate, related_base)
+            else remember(group, gate, str(shown))
+        )
         print(
             f"FAIL {gate['name']}: {text}; "
-            f"elapsed {time.monotonic() - started:.3f}s @ {group['path']}"
+            f"elapsed {time.monotonic() - started:.3f}s; limit {timeout:g}s per command @ {group['path']}"
+            + (f"\n{note}" if note else "")
         )
         return True
 
@@ -628,23 +638,23 @@ def check_lock(root: Path) -> Generator[IO[str]]:
         yield lock
 
 
-def proven_elsewhere(base: str | None, quick: bool = False) -> bool:
-    """A merged PR or verified upstream release already proved this change."""
+def proven_elsewhere(
+    base: str | None, quick: bool = False, judge: LanguageFilter | None = NO_LANGUAGES
+) -> bool:
+    """A merged PR or verified upstream release already proved this change; with `judge` None, CI's impact step leaves an update's debt record to a later judge; else the judge takes the gates of those languages."""
     from update import check_scaffold_update
 
     if base is None:
         return False
     if is_ci_env():
-        from ci_usage import reused_pull_request
+        from ci_usage import reused_check
 
-        if head := reused_pull_request(ROOT, base):
-            print(
-                f"Commit {head} passed the required checks and covers this change; "
-                "not repeating them.",
-                flush=True,
-            )
+        if reused_check(ROOT, base):
             return True
-    return check_scaffold_update(ROOT, base, sources=not quick, rules_proven=False)
+    proven = check_scaffold_update(ROOT, base, sources=not quick, rules_proven=False)
+    if quick or judge is None or not judged_update(ROOT, base):
+        return proven
+    return not adopt(judged=base, chosen=judge) if proven else judge_later(ROOT, base)
 
 
 @keeping("freshness")
@@ -678,11 +688,7 @@ def run_gates(groups: list[Group], timeout: float, related: str | None) -> bool 
     return result
 
 
-def merging_in_workflow(shard: str | None) -> bool:
-    return shard == "merge" and is_ci_env()
-
-
-@keeping("references", "listings")
+@keeping("references", "listings", "records")
 def check(
     timeout: float | None = None,
     base: str | None = None,
@@ -714,12 +720,14 @@ def check(
     require_ci_base(base, ROOT)
     base = push_base(ROOT, base)
     config = parse_config((ROOT / "hard-eng.gates.json").read_text())
+    from debt import checked_rules, judged_late, judging_job, refused_at_end
+
     if shard == "merge":
         from shards import proven_shard
 
         if proven_shard(ROOT):
             return 0
-    elif proven_elsewhere(base, quick):
+    elif proven_elsewhere(base, quick, languages if judging_job(shard) else None):
         if shard:
             from shards import mark_shard
 
@@ -728,7 +736,7 @@ def check(
 
     with check_lock(ROOT) as lock:
         installed = read_installed(lock, ROOT)
-        partial = (
+        narrowed = (
             (ci_owned := leaves_full_check_to_ci(ROOT, quick, full, shard))
             or quick
             or languages != NO_LANGUAGES
@@ -736,7 +744,7 @@ def check(
             or related_tests
             or shard is not None
         )
-        start = clean_start(lock, ROOT, base, plan_stage, partial)
+        start = clean_start(lock, ROOT, base, plan_stage, narrowed)
         every = load_groups(
             ROOT,
             plans.plan_base(ROOT, base, plan_stage),
@@ -744,43 +752,37 @@ def check(
             workflow_checked=merging_in_workflow(shard),
         )
         groups = quick_groups(
-            language_groups(every, languages), quick, installed, static, ci_owned
+            ROOT, language_groups(every, languages), quick, installed, static, ci_owned
         )
         if shard:
             from shards import shard_groups
 
             groups = shard_groups(groups, shard)
-        from debt import require_shrink
-
-        require_shrink(ROOT, base)
         timeout = timeout or gate_budget(ROOT)
         import change_size
-        from comments import validate_rules
 
         if verify_plan:
             plan_stage = change_size.judged_stage(ROOT, base, plan_stage, quick=quick)
-        changed_file_rules(
-            validate_rules(
-                ROOT, base, shard != "merge", full=not quick, stage=plan_stage
-            ),
-            quick,
-            verify_plan,
-        )
+        rules = checked_rules(ROOT, base, shard != "merge", quick, plan_stage)
+        changed_file_rules(rules[0], quick, verify_plan)
         plans.validate_records(ROOT, base)
         before_gates(groups, quick, base)
-        stop_keeping("listings")
+        stop_keeping("listings", "records")
         if shard != "merge":
             provision_tools(ROOT, groups, timeout)
             if not quick:
                 judge_settings(groups, timeout, config)
         related = base if related_tests else None
         started, failed = time.time(), run_gates(groups, timeout, related) is not False
+        failed |= refused_at_end(rules[1]) | judged_late(
+            partial(adopt, chosen=languages), FAILED_GATES, shard, ROOT, base
+        )
         save_installed(lock, installed, ROOT)
         failed |= verify_plan and change_size.plan_skips(
             ROOT, base, groups, int(started)
         )
         failed |= not quick and ci_duties(ROOT, base, groups, failed, production_files)
-        plans.report_stage(failed, plan_stage, FAILED_GATES, quick)
+        plans.report_stage(failed, plan_stage, FAILED_GATES, quick, static)
         record_pass(lock, ROOT, start, failed, groups)
         if shard:
             from shards import mark_shard
@@ -810,16 +812,14 @@ def judge_settings(groups: list[Group], timeout: float, config: GateConfig) -> N
     from gitleaks_entries import validate_entries
     from resolved_settings import validate_resolved
 
-    all_groups: list[Group] = [
-        *config["packages"],
-        {"path": ".", "checks": config["shared"]},
-    ]
+    every = gate_config.config_groups(config)
     validate_entries(ROOT, timeout)
-    validate_resolved(ROOT, groups, timeout, all_groups, defer_gate_judges=True)
+    validate_resolved(ROOT, groups, timeout, every, defer_gate_judges=True)
 
 
 def before_gates(groups: list[Group], quick: bool, base: str | None) -> None:
-    """A full check prints the commit note; a quick check with a base names the changed Dart files of its first runs."""
+    """A full check prints the commit note; a quick check with a base names the changed Dart files of its first runs; every check names its root and base to the freshness verdicts."""
+    KEPT["references"][("freshness base",)] = (ROOT, base or "")
     CHANGED_DART.clear()
     if not quick:
         import change_size
@@ -856,24 +856,34 @@ def deliver(args: "Namespace") -> int:
     return run_command(ROOT, args, adopt)
 
 
-def adopt() -> int:
-    """Record the findings the existing code fails with as shrink-only debt."""
+@keeping("references")
+def adopt(
+    update: bool = False,
+    judged: str | None = None,
+    chosen: LanguageFilter = NO_LANGUAGES,
+) -> int:
+    """Record old findings at an install or update; in a later PR, drop the fixed ones and count the PR. `judged`: CI derives an update PR's record again from that base."""
     from debt import record, settled_run
+    from debt_update import judge_update, unrun, update_run
     from gate_config import load_groups
-    from gate_times import gate_budget
     from tool_setup import ensure_python_runtime
 
     ensure_python_runtime()
-    with check_lock(ROOT):
+    with nullcontext() if AFTER_RUN else check_lock(ROOT):
         groups = load_groups(ROOT)
-        timeout = gate_budget(ROOT)
-        provision_tools(ROOT, groups, timeout)
+        update = update or judged is not None
+        run = update_run(ROOT, groups, judged, chosen) if update else groups
+        timeout = gate_times.gate_budget(ROOT)
+        provision_tools(ROOT, run, timeout)
         RECORDING.set()
         try:
-            settled_run(ROOT, lambda: run_gates(groups, timeout, None))
+            settled_run(ROOT, lambda: run_gates(unrun(run), timeout, None), update)
         finally:
             RECORDING.clear()
-        return record(ROOT, groups, set(FAILED_GATES), OUTPUTS)
+        found = set(FAILED_GATES), OUTPUTS
+        if judged:
+            return judge_update(ROOT, judged, (groups, run), found, chosen)
+        return record(ROOT, groups, *found, run, update)
 
 
 def check_command(args: "Namespace") -> int:
@@ -904,6 +914,10 @@ def check_command(args: "Namespace") -> int:
 def main() -> int:
     import argparse
 
+    if sys.argv[1:2] == ["problem"]:
+        from failures import problem_command
+
+        return problem_command(ROOT, sys.argv[2:])
     if "pre-push" in (Path(sys.argv[0]).name, *sys.argv[1:2]) and not {
         "-h",
         "--help",
@@ -929,7 +943,7 @@ def main() -> int:
         )
     )
     impacts.add_argument("--base", required=True)
-    from deliver import add_deliver_commands
+    from deliver import DELIVER_COMMANDS, add_deliver_commands
 
     add_deliver_commands(commands.add_parser)
     add_text_commands(commands.add_parser)
@@ -957,30 +971,6 @@ def main() -> int:
     return handle_event(ROOT, args.command, args.agent)
 
 
-DELIVER_COMMANDS = frozenset(
-    {
-        "adopt",
-        "bloat-audit",
-        "bug-audit",
-        "challenge",
-        "env-config",
-        "local-stack",
-        "ship",
-        "gap-issue",
-        "ci-usage",
-        "hot-paths",
-        "live-change",
-        "tool-pins",
-        "shard-times",
-        "pr-text",
-        "text-walls",
-        "ui-library",
-        "e2e-cleanup",
-        "e2e-tag",
-    }
-)
-
-
 def run() -> None:
     """Run the command line; print one `Hard Eng:` line and exit 1 on an error."""
     try:
@@ -998,3 +988,10 @@ def run() -> None:
     ) as error:
         print(f"Hard Eng: {error}", file=sys.stderr)
         raise SystemExit(1) from error
+    finally:
+        if (
+            sys.argv[1:2] == ["check"]
+            and "--commit-secrets" not in sys.argv
+            and (note := problem_note(ROOT))
+        ):
+            print(note, end="", flush=True)

@@ -15,7 +15,7 @@ from gate_config import ALL_ZERO_OBJECT_ID, changed_files, initial_point
 from generated_marks import generated_sources
 from plans import _is_test as is_test_path
 from plans import default_branch_point
-from project_files import GIT_LISTING
+from project_files import GIT_LISTING, instruction_lint
 from source_scan import (
     JAVASCRIPT,
     SLASH,
@@ -922,16 +922,6 @@ def added_switch_offs(
     return found
 
 
-def whole_refusals(root: Path, changed: set[str] | None = None) -> list[str]:
-    from whole_project import validate_whole_project
-
-    try:
-        validate_whole_project(root, changed=changed)
-    except ValueError as error:
-        return [str(error)]
-    return []
-
-
 def validate_rules(
     root: Path,
     base: str | None,
@@ -984,15 +974,25 @@ def validate_suppressions(
         )
     changed = files | added.keys() | removed.keys()
     refusals = [switch_off_refusal(found)] if found else []
-    refusals += whole_refusals(root, changed) if full else []
+    if any(added.values()):
+        from secret_text import one_piece_keys
+
+        refusals += one_piece_keys(added, UNOWNED)
+    if full:
+        from whole_project import whole_blocks
+
+        refusals += whole_blocks(root, changed, added, point)
     if refusals:
-        raise ValueError("\n".join(refusals))
+        from debt import RuleFindings
+
+        raise RuleFindings("\n".join(refusals), changed)
     if not full:
         from env_config import env_config_quick_check
 
         env_config_quick_check(root, added, changed)
     if not empty:
         ui_source_check(root, added)
+        instruction_lint(root, added)
         if screens:
             text_walls_check(root, point, joins, added, removed)
     return changed

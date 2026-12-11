@@ -46,8 +46,9 @@ def lone_value(own: set[float], other: set[float]) -> tuple[float, float] | None
     return None
 
 
-def slot_drift(own: Slots, other: Slots) -> tuple[str, int, float, float] | None:
-    """The first slot where neither picture's values lie within the other's, with a value of `own` that `other` lacks and its nearest value there; a slot that one picture does not hold is not compared."""
+def slot_drift(own: Slots, other: Slots) -> list[tuple[str, int, float, float]]:
+    """Each slot where neither picture's values lie within the other's, with a value of `own` that `other` lacks and its nearest value there; a slot that one picture does not hold is not compared."""
+    hits: list[tuple[str, int, float, float]] = []
     for (name, index), values in own.items():
         theirs = other.get((name, index))
         if (
@@ -55,8 +56,27 @@ def slot_drift(own: Slots, other: Slots) -> tuple[str, int, float, float] | None
             and (hit := lone_value(values, theirs))
             and lone_value(theirs, values)
         ):
-            return name, index, *hit
-    return None
+            hits.append((name, index, *hit))
+    return hits
+
+
+def length_text(hits: Sequence[tuple[str, int, float, float]]) -> str:
+    """Each drifted length once; a padding that drifts on fewer than four sides names them, so two values of one element are not read as two parts."""
+    grouped: dict[tuple[str, float, float], list[int]] = {}
+    for kind, index, a, b in hits:
+        grouped.setdefault((kind, a, b), []).append(index)
+    texts = []
+    for (kind, a, b), indexes in grouped.items():
+        sides = ""
+        if kind == "padding" and len(indexes) < 4:
+            from ui_spacing import SIDES
+
+            names = [SIDES[index] for index in indexes]
+            sides = " " + (
+                f"{', '.join(names[:-1])} and {names[-1]}" if names[1:] else names[0]
+            )
+        texts.append(f"{kind}{sides} {a:g} against {b:g}")
+    return " and ".join(texts)
 
 
 def part_at(
@@ -69,27 +89,33 @@ def part_at(
     )
 
 
-def drift_problem(records: Sequence[Mapping[str, object]]) -> str | None:
-    """The first part that two records at one width draw with lengths where neither record's set lies within 1px of the other's, naming both images; parts match when region, tag and role, list container, lead size, line count and control count match, and siblings that differ inside one record or a list with fewer cells are not drift."""
+def drift_problem(records: Sequence[Mapping[str, object]]) -> list[str]:
+    """One line for each part that two records at one width draw with lengths where neither record's set lies within 1px of the other's, by width and part, naming the first two images that differ and each such length once; parts match when region, tag and role, list container, lead size (a first child with no text, or a picture before the first text), line count, control count, child tags (a run of one tag counts once), an own border or background and the largest shown text size match, and siblings that differ inside one record or a list with fewer cells are not drift."""
     seen: dict[tuple[object, str], dict[str, list[Mapping[str, object]]]] = {}
     for record in records:
         for part in measured_parts(record):
             key = (record.get("width"), json.dumps(part.get("key")))
             seen.setdefault(key, {}).setdefault(str(record["image"]), []).append(part)
+    lines: list[str] = []
     for (width, _), pictures in sorted(seen.items(), key=lambda item: str(item[0])):
         images = list(pictures)
         slots = {image: slot_values(pictures[image]) for image in images}
         for index, first in enumerate(images):
             for second in images[index + 1 :]:
-                if not (hit := slot_drift(slots[first], slots[second])):
+                if not (hits := slot_drift(slots[first], slots[second])):
                     continue
-                name, side, x, y = hit
+                name, side, x, _ = hits[0]
                 at = part_at(pictures[first], name, side, x)
-                return (
-                    f"{first} and {second} draw the same part ({at}) with {name} {x:g} against {y:g} at {width} px; "
-                    "use one part on both screens, or give one of them a different region or structure"
+                lengths = length_text(hits)
+                lines.append(
+                    f"{first} and {second} draw the same part ({at}) with {lengths} at {width} px; "
+                    "use one part on both screens, or give one of them a different region, structure, border or background"
                 )
-    return None
+                break
+            else:
+                continue
+            break
+    return lines
 
 
 def library_file(root: Path, visible: Iterable[str]) -> str | None:
@@ -132,12 +158,14 @@ def current_records(
     root: Path, head: str, evidence: Path, *, allow_dirty: bool = False
 ) -> list[Mapping[str, object]]:
     """The browser records of the evidence folder that count at the head."""
-    from capture_fresh import capture_current
+    from capture_fresh import ask_changes, capture_current
     from ui_proof import browser_record_files
 
+    records = [record for _, record in browser_record_files(evidence)]
+    ask_changes(root, {str(record.get("commit")) for record in records}, head)
     return [
         record
-        for _, record in browser_record_files(evidence)
+        for record in records
         if capture_current(root, record, head, allow_dirty=allow_dirty)
     ]
 
@@ -153,4 +181,6 @@ def screens_problem(
 ) -> str | None:
     """The drift between the current captures, then the library route rule for the changed library file `library`."""
     records = current_records(root, head, evidence, allow_dirty=allow_dirty)
-    return drift_problem(records) or library_problem(library, routes, records)
+    return "\n".join(drift_problem(records)) or library_problem(
+        library, routes, records
+    )

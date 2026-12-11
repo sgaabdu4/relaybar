@@ -3,14 +3,7 @@
 from pathlib import Path
 from typing import cast
 
-from look_records import (
-    _same,
-    branch_heads,
-    branch_records,
-    failing_images,
-    of_branch,
-    on_branch,
-)
+from look_records import _same, branch_records, failing_images
 
 NEEDED = 1
 VERDICTS = ("clean", "findings")
@@ -31,13 +24,14 @@ def branch_point(root: Path, head: str) -> str:
 
 def counted(root: Path, head: str, point: str, passes: list[str]) -> int:
     """How many of these passes are reads on this branch: a commit of the branch of `head` (see `of_branch`) that is not `point` or before it."""
-    heads = branch_heads(root, head)
-    on = {
-        commit: of_branch(root, commit, head, heads)
-        and not (point and on_branch(root, commit, point))
-        for commit in set(passes)
-    }
-    return sum(on[commit] for commit in passes)
+    wanted = set(passes)
+    if wanted <= {head}:
+        return len(passes)
+    from look_branch import branch_commits, held_by
+
+    held = branch_commits(root, wanted, head, point)
+    before = held_by(root, held, point) if point else set()
+    return sum(commit in held and commit not in before for commit in passes)
 
 
 def entry_passes(record: dict[str, object], item: dict[str, object]) -> list[str]:
@@ -65,7 +59,7 @@ def entry_passes(record: dict[str, object], item: dict[str, object]) -> list[str
 
 def _verdicts(root: Path, head: str) -> list[dict[str, object]]:
     """The clean and findings records of this branch, newest first."""
-    return [record for _, record in branch_records(root, head, VERDICTS)]
+    return [record for _, record in branch_records(root, head, (*VERDICTS, "partial"))]
 
 
 def _earlier(records: list[dict[str, object]], item: dict[str, object]) -> list[str]:
@@ -82,6 +76,18 @@ def _earlier(records: list[dict[str, object]], item: dict[str, object]) -> list[
 def _failing(record: dict[str, object]) -> set[str] | None:
     """The digests that a Fail names in a findings record, none in any other record, and None when the Fails name no image."""
     return failing_images(record) if record.get("outcome") == "findings" else set()
+
+
+def rewritten(root: Path, head: str, passes: list[str]) -> bool:
+    """Whether the newest read, the last pass, is an earlier head of this branch that a history rewrite left out of `head`: only the branch's reflog holds it, so a carry adds its own head to keep the read on another branch with the same tree. A newest read that `head` holds already travels with it, and a stamp would move it past a later branch point."""
+    from look_branch import branch_heads, held_by
+
+    newest = passes[-1] if passes else head
+    return (
+        newest != head
+        and newest in branch_heads(root, head)
+        and not held_by(root, [newest], head)
+    )
 
 
 def with_passes(
@@ -101,13 +107,18 @@ def with_passes(
     for item in cast(list[dict[str, object]], record["images"]):
         digest = str(item.get("sha256"))
         if digest not in sent:
-            item["passes"] = entry_passes(base, kept[digest])
+            carried = entry_passes(base, kept[digest])
+            stamp = rewritten(root, head, carried)
+            item["passes"] = [*carried, head] if stamp else carried
             continue
         passes: list[str] = _earlier(records, item)
         if (
             item.get("read") is True
             and "carried_from" not in item
-            and record.get("outcome") in VERDICTS
+            and (
+                record.get("outcome") in VERDICTS
+                or item.get("name") in cast(list[str], record.get("kept", []))
+            )
         ):
             held = failing is None or digest in failing
             passes = [] if held else [*passes, head]
