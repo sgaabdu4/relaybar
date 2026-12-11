@@ -122,16 +122,6 @@ enum PoolDialogs {
             go: hosts.isEmpty ? "Move" : "Remove and Move", destructive: true)
     }
 
-    static func offer(_ offer: PoolAccountOffer) -> Bool {
-        let name = offer.account.name
-        let alert = NSAlert()
-        alert.messageText = offer.title
-        alert.informativeText = "\(name) is now in Relaybar. Relaybar opens the browser so you can sign \(name) in to the helper once."
-        alert.addButton(withTitle: offer.addButton)
-        alert.addButton(withTitle: offer.declineButton)
-        return run(alert) == .alertFirstButtonReturn
-    }
-
     static func failure(host: String, message: String, setUp: () -> Void) -> PoolRetry {
         let canSetUp = PoolSSHSetup.needsKey(message)
         while true {

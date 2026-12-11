@@ -2,12 +2,6 @@ import AppKit
 import RelaybarCore
 
 extension PoolController {
-    private var knownKey: String { "poolKnown" }
-
-    func markKnown() {
-        UserDefaults.standard.set(app.accounts.map(\.id), forKey: knownKey)
-    }
-
     func progress(_ panel: PoolProgressPanel) -> @Sendable (String) -> Void {
         { text in Task { @MainActor in panel.update(message: text) } }
     }
@@ -108,7 +102,6 @@ extension PoolController {
             await performStop(joined: false)
             return
         }
-        markKnown()
         await fetch()
         await checkTailscale(host: host, panel: panel, title: title)
         if !ended.unsigned.isEmpty {
@@ -206,7 +199,6 @@ extension PoolController {
         let worked = await attempt(host: host, title: title, panel: panel) { try await setup.join(host: host, progress: report) }
         guard worked else { return }
         panel.close()
-        markKnown()
         await fetch()
         await checkTailscale(host: host, panel: panel, title: title)
         finish(host: host, note: nil)
@@ -343,7 +335,6 @@ extension PoolController {
             report = await Task.detached {
                 setup.stop(sudoPassword: attempt, progress: { step in Task { @MainActor in panel.update(message: Self.words(step)) } })
             }.value
-            UserDefaults.standard.removeObject(forKey: knownKey)
             clearCache()
             keysLeft += report.keysLeft
             lingerStays += report.lingerStays

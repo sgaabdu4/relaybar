@@ -35,13 +35,6 @@ public enum PoolAccountAction: Equatable, Sendable {
     case blocked(String)
 }
 
-public struct PoolAccountOffer: Equatable, Sendable {
-    public let account: PoolAccountInput
-    public let title: String
-    public let addButton = "Add"
-    public let declineButton = "Not now"
-}
-
 public enum PoolAccounts {
     public static func rows(accounts: [PoolAccountInput], members: [PoolMember]) -> [PoolAccountRow] {
         let matched: [(PoolAccountInput, PoolMember?)] = accounts.map { account in
@@ -125,12 +118,6 @@ public enum PoolAccounts {
         case .pause(let name): try await management.setPaused(name: name, paused: true)
         case .resume(let name): try await management.setPaused(name: name, paused: false)
         case .signIn, .blocked: break
-        }
-    }
-
-    public static func offers(known: Set<String>, current: [PoolAccountInput]) -> [PoolAccountOffer] {
-        current.filter { !known.contains($0.id) }.map {
-            PoolAccountOffer(account: $0, title: "Add \($0.name) to All accounts?")
         }
     }
 }
