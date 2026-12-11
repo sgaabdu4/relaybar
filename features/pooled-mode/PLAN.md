@@ -215,8 +215,8 @@ Before: ![Menu before](../../docs/plan/menu-before.jpg)
 Proposed: ![Combine accounts: menu, steps, typed address, T3 Code, controls, stop](../../docs/plan/combine-accounts.jpg)
 Proposed (Add a computer, 2026-10-29): ![Add a computer: tick boxes, steps, password, Tailscale sign-in, T3 Code link, done, remove](../../docs/plan/add-a-computer.jpg)
 Proposed (Move the helper, approved 2026-10-31): ![Move the helper: menu item, pick the new computer, steps, sign in again, done, another Mac reconnects, old computer offline](../../docs/plan/move-the-helper.jpg)
-Proposed (Add an account while combined, 2026-12-11): ![Sign in to each account list, opened for the added account](../../build/mock/add-account-sign-in.jpg)
-Mock approval: Human-loop — "It needs to show the popup to sign in or copy link whenever I add account" (owner in chat, 2026-12-11, about the sign-in list the app already shows)
+Proposed (Add an account while combined, 2026-12-11): ![Sign in to each account window, opened for the added account](../../build/after/add-account-sign-in-window.png)
+Mock approval: Human-loop — "yes" (owner in chat, 2026-12-11, asked "Do you approve the sign-in window as shown in the picture above (Copy Link and Sign In for the added account) for this fix?" after seeing this image)
 Capture: HTML mocks with the app's sizes and colours, rendered at 2x with headless Chrome; sample names only. Copied to `docs/plan/` for the PR.
 Review: "Combine accounts…" menu item, first alert with the "Runs on" pop-up and the tick box, the open pop-up with "Another computer…", the address dialog, the SSH failure message, sign-in list with the browser, T3 Code with "Claude+" as the default above the single-account entries, the T3 Code usage source, the menu with both combined cards, the "All accounts" submenu (ticked, paused, signed out, last Codex account, "Change order…"), the order dialog, the "in use" and "paused" states on account cards (combined cards removed after review), the "Set Up Tailscale…" offer and its checklist, the add-account alert, the item on another Mac, both stop alerts. A design audit on 2026-10-29 rebuilt every scene at the app's real sizes with native parts. The user approved the flow and the account controls. On 2026-10-29 the user asked for typed addresses; the three address scenes were added. The whole plan still awaits approval to build. On 2026-12-11 the add-account alert scene was replaced in the app by the "Sign in to each account" list for the added account, as the owner asked: "It needs to show the popup to sign in or copy link whenever I add account".
 Controls: None — native AppKit menus, alerts and panels only; the project sets no `ui_paths`, so there is no shared part to reuse.
@@ -238,7 +238,7 @@ Rules:
 - Accessibility: Pass — native menu items, alerts and buttons keep AppKit sizes and screen-reader labels.
 - Widths: N/A — macOS menus and panels have one fixed width.
 - Performance: Pass — one credentials read and one usage read per minute while combined, cached between reads (`PoolController.fetch`).
-Decision: an account added while combined opens the existing "Sign in to each account" window as it is, with Copy Link and Sign In, and its look, wording and buttons stay unchanged in this fix — owner in chat, 2026-12-11: "It needs to show the popup to sign in or copy link whenever I add account"
+Decision: an account added while combined opens the existing "Sign in to each account" window as it is, with Copy Link and Sign In, and its look, wording and buttons stay unchanged in this fix because the owner asked for that window, not a redesign — owner in chat, 2026-12-11: "It needs to show the popup to sign in or copy link whenever I add account"
 
 ## Verification
 
