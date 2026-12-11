@@ -91,6 +91,12 @@ public enum PoolAccounts {
         rows(accounts: accounts, members: members).filter { $0.credential != nil }
     }
 
+    public static func addedNeedingSignIn(_ ids: [String], accounts: [PoolAccountInput], members: [PoolMember]) -> [PoolAccountRow] {
+        rows(accounts: accounts, members: members).filter {
+            ids.contains($0.account.id) && ($0.state == .notInHelper || $0.state == .signedOut)
+        }
+    }
+
     public static func reSignIn(_ row: PoolAccountRow) -> PoolAccountAction {
         guard row.account.email != nil else { return .blocked(missingEmailMessage(row.account)) }
         return .signIn(row.account.kind, target: row.credential?.name)

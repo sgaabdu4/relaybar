@@ -285,8 +285,8 @@ extension PoolController {
         app.chooseAndAddAccount()
     }
 
-    func accountAppeared() {
-        if let session, session.active { session.accountsChanged() } else { accountsAdded() }
+    func accountAppeared(_ ids: [String]) {
+        if let session, session.active { session.accountsChanged() } else { accountsAdded(ids) }
     }
 
     @objc func changeOrder() {
@@ -611,18 +611,17 @@ extension PoolController {
         }
     }
 
-    func accountsAdded() {
+    func accountsAdded(_ ids: [String]) {
         guard state != nil, !busy else { return }
         Task {
-            await fetch()
-            let current = inputs()
-            guard let saved = UserDefaults.standard.stringArray(forKey: knownKey) else { return markKnown() }
-            let missing = Set(PoolAccounts.rows(accounts: current, members: members).filter { $0.state == .notInHelper }.map(\.account.id))
-            let offers = PoolAccounts.offers(known: Set(saved), current: current).filter { missing.contains($0.account.id) }
-            markKnown()
-            for offer in offers where PoolDialogs.offer(offer) {
+            await fetchAfterChange()
+            for row in PoolAccounts.addedNeedingSignIn(ids, accounts: inputs(), members: members) {
                 guard state != nil else { return }
-                await signIn(offer.account)
+                switch PoolAccounts.toggle(row) {
+                case .signIn(_, let target): await signIn(row.account, target: target)
+                case .blocked(let message): app.show("\(row.account.name) cannot be signed in to All accounts", message)
+                case .pause, .resume: break
+                }
             }
         }
     }
