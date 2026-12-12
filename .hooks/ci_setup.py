@@ -555,17 +555,16 @@ def migrate_tool_cache(source: Path, content: str) -> str:
 
 
 def migrate_gate_record(source: Path, content: str) -> str:
-    """Give the first check run of a generated workflow the template's record of passed gates: restored before it and saved after it, also after a failure. This is the only place that adds the two steps; a workflow with one of them, or with the old one-step record that saved only after a pass, gets both again."""
+    """Give the first check run of a generated workflow the template's record of passed gates: restored before it and saved after it, also after a failure. This is the only place that adds the two steps; a workflow with one of them, or with the old one-step record that saved only after a pass, gets both again, and a workflow with both keeps them with the kept-store skip."""
+    from ci_jobs import with_store_skip
     from shards import RECORD_STEP, SAVE_STEP, step_end, without_record
 
     template = template_text(source)
     checks = "      - name: Run required checks\n"
-    if (
-        (RECORD_STEP in content and SAVE_STEP in content)
-        or RECORD_STEP not in template
-        or checks not in content
-    ):
+    if RECORD_STEP not in template or checks not in content:
         return content
+    if RECORD_STEP in content and SAVE_STEP in content:
+        return with_store_skip(content)
     old = "      - name: Keep the record of passed gates\n"
     if (found := content.find(old)) >= 0:
         content = content[:found] + content[step_end(content, found + len(old)) :]
@@ -847,14 +846,7 @@ def adapt_ci(
             file=sys.stderr,
         )
         return
-    shipping = config.get("shipping")
-    checks = shipping.get("checks") if isinstance(shipping, dict) else None
-    if not isinstance(checks, list) or not all(
-        isinstance(check, str) for check in checks
-    ):
-        raise ValueError("Generated CI requires shipping checks in gate configuration")
-    if "hard-eng" not in checks:
-        checks.append("hard-eng")
+    require_shipping_checks(config)
     tools = workflow_tools(root, config)
     block, triggers = workflow_triggers(
         source, policy["base"], forge.release_branch(root)
@@ -876,6 +868,15 @@ def adapt_ci(
         config,
         changes,
     )
+
+
+def require_shipping_checks(config: GateConfig) -> None:
+    shipping = config.get("shipping")
+    checks = shipping.get("checks") if isinstance(shipping, dict) else None
+    if not isinstance(checks, list) or not all(isinstance(c, str) for c in checks):
+        raise ValueError("Generated CI requires shipping checks in gate configuration")
+    if "hard-eng" not in checks:
+        checks.append("hard-eng")
 
 
 def without_workflow_gates(root: Path, changes: dict[str, str | None]) -> str | None:

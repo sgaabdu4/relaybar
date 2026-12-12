@@ -31,6 +31,39 @@ MCP_FILES = (
 )
 SKILL_SUBMODULES = ".agents/skill-sources/"
 PIN_TABLE = ".hooks/tool_setup.py"
+DEPENDENCY_MANIFEST_FILES = frozenset(
+    {
+        "package.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "pyproject.toml",
+        "uv.lock",
+        "poetry.lock",
+        "Pipfile",
+        "Pipfile.lock",
+        "setup.cfg",
+        "pubspec.yaml",
+        "pubspec.lock",
+        "deno.json",
+        "deno.jsonc",
+        "deno.lock",
+        "Cargo.toml",
+        "Cargo.lock",
+        "go.mod",
+        "go.sum",
+        "Package.swift",
+        "Package.resolved",
+        "Podfile",
+        "Podfile.lock",
+        "Gemfile",
+        "Gemfile.lock",
+        "composer.json",
+        "composer.lock",
+    }
+)
 INSTALL_STEP = "run the project's install to write the file, "
 KINDS = {".toml": "TOML", ".yaml": "YAML", ".yml": "YAML"}
 KEPT: dict[str, dict[tuple[str, ...], object]] = {}
@@ -40,6 +73,22 @@ JSONC = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', re.DOTALL)
 TRAILING_COMMA = re.compile(r",(\s*[}\]])")
 # A file watcher answers late on a busy Mac; a listing gains nothing from it.
 GIT_LISTING = ("git", "-c", "core.fsmonitor=")
+
+
+def is_gitlab_ci() -> bool:
+    return os.environ.get("GITLAB_CI") == "true"
+
+
+def is_ci_env() -> bool:
+    return os.environ.get("GITHUB_ACTIONS") == "true" or is_gitlab_ci()
+
+
+def git_folder(root: Path) -> Path:
+    """The work tree's own Git folder: `.git`, or the folder that its `gitdir:` line names."""
+    folder = root / ".git"
+    if folder.is_file():
+        folder = root / folder.read_text().split("gitdir:", 1)[1].strip()
+    return folder
 
 
 @contextmanager
@@ -438,13 +487,23 @@ def instruction_name(root: Path, name: str) -> bool:
     return bool(found) and (root / skill[1:] / "SKILL.md").is_file()
 
 
-def instruction_lint(root: Path, added: dict[str, list[tuple[int, str]]]) -> None:
-    if lint := {
+def instruction_lint(
+    root: Path, added: dict[str, list[tuple[int, str]]], changed: set[str]
+) -> None:
+    lint = {
         name: lines for name, lines in added.items() if instruction_name(root, name)
-    }:
+    }
+    skills = [
+        name
+        for name in changed
+        if name.startswith(".agents/skills/")
+        and name.count("/") > 2
+        and name.endswith(".md")
+    ]
+    if lint or skills:
         from rule_files import instruction_check
 
-        instruction_check(root, lint)
+        instruction_check(root, lint, skills)
 
 
 def problem_note(root: Path | str) -> str:

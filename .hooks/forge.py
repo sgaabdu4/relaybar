@@ -11,10 +11,14 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from time import sleep
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from urllib.parse import quote, urlparse
 
 from gate_config import JsonValue
+from project_files import is_gitlab_ci
+
+if TYPE_CHECKING:
+    from shipping import ShippingError
 
 SEGMENT = re.compile(r"^[A-Za-z0-9_.-]+$")
 SCP_REMOTE = re.compile(r"^[^@\s/:]+@([^:\s/]+):(.+)$")
@@ -33,12 +37,14 @@ READ_TRIES = 5
 READ_WAIT_SECONDS = 300.0
 READ_BACKOFF_SECONDS = 10.0
 _GIVEN_UP: list[str] = []
+NO_TOKEN = "No token found"
+_SIGNED_OUT: dict[tuple[str, str | None], str] = {}
 
 
 def valid_project_path(raw: str) -> str | None:
     """Validate an owner/repo or group/subgroup/project path without .git."""
     cleaned = raw.strip("/").removesuffix(".git")
-    parts = cleaned.split("/") if cleaned else []
+    parts: list[str] = cleaned.split("/") if cleaned else []
     if len(parts) < 2:
         return None
     if any(
@@ -95,16 +101,8 @@ def is_gitlab_host(host: str) -> bool:
     return lower == "gitlab.com" or lower.startswith("gitlab.") or ".gitlab." in lower
 
 
-def is_gitlab_ci() -> bool:
-    return os.environ.get("GITLAB_CI") == "true"
-
-
 def is_gitlab_only() -> bool:
     return is_gitlab_ci() and os.environ.get("GITHUB_ACTIONS") != "true"
-
-
-def is_ci_env() -> bool:
-    return os.environ.get("GITHUB_ACTIONS") == "true" or is_gitlab_ci()
 
 
 def remote_origin_url(root: Path) -> str:
@@ -230,12 +228,51 @@ def glab_repo_arg(host: str, project: str) -> str:
     return project if ":" in host else f"{host}/{project}"
 
 
+def glab_host_args(hostname: str | None) -> list[str]:
+    return ["--hostname", hostname] if hostname and ":" not in hostname else []
+
+
+def signed_out(root: Path, hostname: str | None) -> str:
+    """After a failed glab call: a hint when glab has no token for the host, from one `glab auth status` per project and host."""
+    key = (str(root), hostname)
+    if key not in _SIGNED_OUT:
+        try:
+            status = subprocess.run(
+                ["glab", "auth", "status", *glab_host_args(hostname)],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=glab_host_env(hostname),
+                check=False,
+            ).stderr
+        except (OSError, subprocess.SubprocessError):
+            status = ""
+        _SIGNED_OUT[key] = (
+            f". glab is signed out of {hostname or 'this GitLab host'}: set GITLAB_TOKEN to an access token for it"
+            if NO_TOKEN in status
+            else ""
+        )
+    return _SIGNED_OUT[key]
+
+
+def glab_failure(root: Path, hostname: str | None, message: str) -> ShippingError:
+    """A failed glab call; a rate limit gets the sign-in hint only once its reads give up, so a read that waits and then passes runs no status check."""
+    from shipping import ShippingError
+
+    hint = "" if RATE_LIMITED.search(message) else signed_out(root, hostname)
+    return ShippingError(message + hint)
+
+
 def glab(
     root: Path, *args: str, hostname: str | None = None, timeout: float = 30.0
 ) -> str:
-    from shipping import _run
+    from shipping import ShippingError, _run
 
-    return _run(root, "glab", args, timeout, env=glab_host_env(hostname))
+    try:
+        return _run(root, "glab", args, timeout, env=glab_host_env(hostname))
+    except ShippingError as error:
+        raise glab_failure(root, hostname, str(error)) from error
 
 
 def rate_limit_wait(message: str, tries: int) -> float | None:
@@ -248,7 +285,7 @@ def rate_limit_wait(message: str, tries: int) -> float | None:
     return READ_BACKOFF_SECONDS * 2 ** (tries - 1)
 
 
-def glab_read[T](read: Callable[[], T]) -> T:
+def glab_read[T](read: Callable[[], T], root: Path, hostname: str | None) -> T:
     """Run one GitLab read; a rate limit waits and reads again, at most READ_TRIES tries and READ_WAIT_SECONDS of waiting. Once one read gives up, every later refusal of the process fails with its error."""
     from shipping import ShippingError
 
@@ -266,6 +303,7 @@ def glab_read[T](read: Callable[[], T]) -> T:
             if tries >= READ_TRIES or waited + wait > READ_WAIT_SECONDS:
                 _GIVEN_UP.append(
                     f"{error}; waited {waited:g} seconds over {tries} tries"
+                    + signed_out(root, hostname)
                 )
                 raise ShippingError(_GIVEN_UP[0]) from error
             sleep(wait)
@@ -280,15 +318,14 @@ def glab_api(
     paginate: bool = False,
     extra: tuple[str, ...] = (),
 ) -> str:
-    host_args = ["--hostname", hostname] if hostname and ":" not in hostname else []
     args = [
         "api",
-        *host_args,
+        *glab_host_args(hostname),
         *(["--paginate"] if paginate else []),
         *extra,
         endpoint,
     ]
-    return glab_read(lambda: glab(root, *args, hostname=hostname))
+    return glab_read(lambda: glab(root, *args, hostname=hostname), root, hostname)
 
 
 def parse_paginated_json(text: str, description: str) -> list[dict[str, JsonValue]]:

@@ -1,5 +1,6 @@
 """Order gates and run the gate chains of separate packages at the same time."""
 
+import io
 import os
 import posixpath
 import re
@@ -8,7 +9,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple
+from typing import NamedTuple, TextIO, override
 
 from dependency_graph import reachable
 from gate_config import Gate, Group
@@ -57,6 +58,22 @@ QUICK_ROLES = frozenset(
 )
 CI_OWNED_ROLES = frozenset({"tests", "security", "performance"})
 CI_LEAVES = threading.Event()
+
+
+class NoCoverage(threading.Event):
+    """Set for a static check; also true on the thread of a coverage-free preview (#1048): neither run has measured coverage."""
+
+    preview = threading.local()
+
+    def previewing(self) -> bool:
+        return getattr(self.preview, "on", False)
+
+    @override
+    def is_set(self) -> bool:
+        return super().is_set() or self.previewing()
+
+
+STATIC_RUN = NoCoverage()
 STATIC_ROLES = frozenset(
     {
         "complexity",
@@ -258,32 +275,12 @@ def reads_coverage(gate: Gate) -> bool:
     return gate.get("report", {}).get("type") in COVERAGE_READERS
 
 
-FALLOW_DEFAULT_MAP = "coverage/coverage-final.json"
-
-
-def writes_default_map(directory: Path, gates: list[Gate]) -> bool:
-    """A tests gate whose map lands where Fallow reads one with no flag."""
-    from fallow_resolved import written_coverage
-
-    reports = [
-        gate["report"]["coverage"]
-        for gate in gates
-        if gate.get("report", {}).get("type") == "lcov-tests"
-        and "coverage" in gate["report"]
-    ]
-    return (directory / FALLOW_DEFAULT_MAP).resolve() in written_coverage(
-        directory, reports
-    )
-
-
-def needs_coverage(gate: Gate, root: Path, directory: Path, beside: list[Gate]) -> bool:
-    """A coverage reader that cannot run without the file the tests gate writes: Fallow reads the default map that a tests gate in its folder writes, or a file it names."""
+def needs_coverage(gate: Gate, root: Path, directory: Path) -> bool:
+    """A coverage reader that cannot run without the file the tests gate writes: Dart Decimate, or a Fallow gate that `--static` cannot run as one native command without coverage."""
     if gate.get("report", {}).get("type") == "fallow":
         from fallow_settings import names_coverage
 
-        return writes_default_map(directory, beside) or names_coverage(
-            gate["command"], root, directory
-        )
+        return names_coverage(gate["command"], root, directory)
     return reads_coverage(gate)
 
 
@@ -366,10 +363,13 @@ def start(
     if source is None:
         return run
 
-    def blocked(_group: Group, gate: Gate) -> bool:
+    def blocked(group: Group, gate: Gate) -> bool:
         print(
             f"BLOCKED {gate['name']}: it reads the coverage of {source}, which failed"
         )
+        from fallow_settings import run_preview
+
+        run_preview(run, group, gate)
         return True
 
     return blocked
@@ -918,6 +918,28 @@ def action_for(
     )
 
 
+class WholeLines(io.TextIOBase):
+    """Stdout while gates run at once: `print` writes a text and its newline apart, so each thread's text waits for its newline and the target gets whole lines only."""
+
+    def __init__(self, target: TextIO) -> None:
+        self.target = target
+        self.held: dict[int, str] = {}
+
+    @override
+    def write(self, s: str, /) -> int:
+        thread = threading.get_ident()
+        text = self.held.get(thread, "") + s
+        cut = text.rfind("\n") + 1
+        self.held[thread] = text[cut:]
+        if cut:
+            self.target.write(text[:cut])
+        return len(s)
+
+    @override
+    def flush(self) -> None:
+        self.target.flush()
+
+
 def run_checks(
     checks: list[Check],
     run: Callable[[Group, Gate], bool],
@@ -940,6 +962,7 @@ def run_checks(
     finished: set[int] = set()
     broken: set[int] = set()
     failed = False
+    sys.stdout = shown = WholeLines(sys.stdout)
     try:
         with ThreadPoolExecutor(max_workers=plan.workers) as pool:
             try:
@@ -969,5 +992,8 @@ def run_checks(
                 stop_groups()
                 raise
     finally:
+        sys.stdout = shown.target
+        if left := "".join(f"{text}\n" for text in shown.held.values() if text):
+            shown.target.write(left)
         STOPPED.clear()
     return failed

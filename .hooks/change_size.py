@@ -32,11 +32,13 @@ from plans import (
     validate_plan,
 )
 from project_files import (
+    DEPENDENCY_MANIFEST_FILES,
     GIT_LISTING,
     KEPT,
     MCP_FILES,
     PIN_TABLE,
     SKILL_SUBMODULES,
+    git_folder,
     keep,
     keeping,
     parallel_map,
@@ -332,41 +334,6 @@ def update_needs_no_plan(
     return True
 
 
-DEPENDENCY_MANIFEST_FILES = frozenset(
-    {
-        "package.json",
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "bun.lock",
-        "bun.lockb",
-        "pyproject.toml",
-        "uv.lock",
-        "poetry.lock",
-        "Pipfile",
-        "Pipfile.lock",
-        "setup.cfg",
-        "pubspec.yaml",
-        "pubspec.lock",
-        "deno.json",
-        "deno.jsonc",
-        "deno.lock",
-        "Cargo.toml",
-        "Cargo.lock",
-        "go.mod",
-        "go.sum",
-        "Package.swift",
-        "Package.resolved",
-        "Podfile",
-        "Podfile.lock",
-        "Gemfile",
-        "Gemfile.lock",
-        "composer.json",
-        "composer.lock",
-    }
-)
-
-
 def _is_dependency_file(path: PurePosixPath) -> bool:
     if PROTECTED_DIRECTORIES.intersection(path.parts[:-1]):
         return False
@@ -390,20 +357,37 @@ def _bump_candidate(name: str) -> bool:
     )
 
 
-def bump_only(root: Path, base: str, changed: set[str]) -> bool:
-    """The change moves only dependency versions or pins, judged by path first, then by content."""
-    if not changed or not all(_bump_candidate(name) for name in changed):
+def _bump_note(name: str) -> bool:
+    """Root Markdown that the size rule counts as documentation, such as a README; a plan or a rule file keeps its own check."""
+    path = Path(name)
+    return (
+        path.parent == Path(".")
+        and is_documentation(path)
+        and not is_plan_path(path)
+        and path.name not in PROTECTED_NAMES
+    )
+
+
+def bump_with_notes(root: Path, base: str, changed: set[str]) -> bool:
+    """The change moves only dependency versions or pins, beside root notes and the debt file: judged by path first, stopping at the first other path, then by content."""
+    bumped = set()
+    for name in changed:
+        if _bump_candidate(name):
+            bumped.add(name)
+        elif name != DEBT_FILE and not _bump_note(name):
+            return False
+    if not bumped:
         return False
     from dependency_versions import versions_only
 
-    return versions_only(root, base, changed)
+    return versions_only(root, base, bumped)
 
 
 def dependency_bump_needs_no_plan(
-    root: Path, base: str | None, changed: set[str], explicit_stage: bool
+    root: Path, base: str | None, changed: set[str]
 ) -> bool:
-    """A change of only dependency versions or pins needs no plan, whoever made it; every CI gate still runs on it."""
-    if explicit_stage or base is None or not bump_only(root, base, changed):
+    """A change of only dependency versions or pins, alone or beside root documentation, needs no plan, whoever made it and at any stage; every CI gate still runs on it."""
+    if base is None or not bump_with_notes(root, base, changed):
         return False
     print("Plan: only dependency versions or pins changed; no plan needed.")
     return True
@@ -460,11 +444,8 @@ def _verdict(
 
 def merge_point(root: Path) -> str | None:
     """While a merge is in progress: the merge base of the release reference with both merge parents."""
-    folder = root / ".git"
     try:
-        if folder.is_file():
-            folder = root / folder.read_text().split("gitdir:", 1)[1].strip()
-        merging = (folder / "MERGE_HEAD").is_file()
+        merging = (git_folder(root) / "MERGE_HEAD").is_file()
     except (OSError, IndexError):
         return None
     for reference in release_references(root) if merging else ():
@@ -899,6 +880,22 @@ def judged_stage(
         return reached
 
 
+def deferred_stage(
+    root: Path, base: str | None, stage: str | None, quick: bool, verify: bool
+) -> tuple[str | None, list[str]]:
+    """#1028: the stage that the plans reach; a plan refusal waits until the gates have run, so their faults show in the same run, and the run still fails."""
+    if not verify:
+        return stage, []
+    from plans import ScopeError
+
+    try:
+        return judged_stage(root, base, stage, quick=quick), []
+    except ScopeError:
+        raise
+    except ValueError as error:
+        return stage, [str(error)]
+
+
 def _history(root: Path, point: str | None) -> list[Callable[[], object]]:
     from plan_hotfix import hotfix_problem
     from plan_order import order_problem
@@ -941,9 +938,10 @@ def plan_tests(root: Path, base: str | None) -> set[str]:
             sections = plan_sections(content, allow_placeholders=True)
             references, requirements = acceptance_tests(sections)
             names.update(name for _, name in references)
-            tests = requirement_tests(root) if requirements else {}
-            for requirement in requirements:
-                names.update(name for _, _, name in tests.get(requirement, []))
+            if requirements:
+                tests = requirement_tests(root)
+                for requirement in requirements:
+                    names.update(name for _, _, name in tests.get(requirement, []))
     return names
 
 
