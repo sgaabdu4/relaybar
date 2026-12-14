@@ -224,6 +224,11 @@ struct PoolConfigTests {
             all: Self.allModels, codex: Self.codexCatalog, list: #"{"models":[{"slug":"gpt-old"}]}"#, listAge: 7 * 3600)
         let slugs = try (JSONSerialization.jsonObject(with: Data(contentsOf: refreshed.list)) as? [String: Any])?["models"]
         #expect((slugs as? [[String: Any]])?.compactMap { $0["slug"] as? String } == ["gpt-6-sol", "gpt-6-luna"])
+
+        let updatedCodex = try runCodexPlus(
+            all: Self.allModels, codex: Self.codexCatalog, list: #"{"models":[{"slug":"gpt-old"}]}"#, listAge: 3600)
+        #expect(updatedCodex.curl.contains("http://127.0.0.1:8317/v1/models?client_version=9.8.7"))
+        #expect(try String(contentsOf: updatedCodex.list, encoding: .utf8).contains("gpt-6-luna"))
     }
 
     @Test func settingsAndConfigPointAtTheHelper() throws {

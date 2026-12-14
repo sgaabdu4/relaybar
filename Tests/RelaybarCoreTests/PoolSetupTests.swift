@@ -93,20 +93,23 @@ struct PoolSetupTests {
         #expect(harness.trashed.urls.isEmpty)
     }
 
-    @Test func refreshLaunchersRewritesOnlyRelaybarLaunchers() async throws {
+    @Test func refreshLaunchersUpdatesOnlyRelaybarsCodexPlus() async throws {
         let harness = try seeded()
         helperLifecycle(harness)
         let setup = PoolSetup(env: harness.env())
         try await setup.combineOnThisMac()
         try PoolFile.writeOwned(PoolConfig.codexPlus(), to: harness.paths.codexPlus, executable: true)
-        try Data("mine\n".utf8).write(to: harness.paths.claudePlus)
+        PoolFile.remove(harness.paths.claudePlus)
         PoolFile.remove(harness.paths.agyPlus)
         try setup.refreshLaunchers()
         #expect(
             try String(contentsOf: harness.paths.codexPlus, encoding: .utf8)
                 == PoolConfig.codexPlus(models: harness.paths.codexModels.path))
-        #expect(try String(contentsOf: harness.paths.claudePlus, encoding: .utf8) == "mine\n")
+        #expect(!FileManager.default.fileExists(atPath: harness.paths.claudePlus.path))
         #expect(try String(contentsOf: harness.paths.agyPlus, encoding: .utf8) == PoolConfig.agyPlus())
+        try Data("mine\n".utf8).write(to: harness.paths.codexPlus)
+        try setup.refreshLaunchers()
+        #expect(try String(contentsOf: harness.paths.codexPlus, encoding: .utf8) == "mine\n")
     }
 
     @Test func aCodexPlusOfAnotherProgramLeavesNoClaudePlus() async throws {
