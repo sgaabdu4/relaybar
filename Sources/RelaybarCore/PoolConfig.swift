@@ -106,11 +106,47 @@ public enum PoolConfig {
             + "ANTHROPIC_BASE_URL=\"http://127.0.0.1:\(Pool.port)\" ANTHROPIC_AUTH_TOKEN=\"$key\" exec \(program) \"$@\"\n"
     }
 
-    public static func codexPlus(keyCommand: [String]? = nil, binary: String? = nil) -> String {
+    public static func codexPlus(keyCommand: [String]? = nil, binary: String? = nil, models: String? = nil) -> String {
         let program = binary.map { "\"\($0)\"" } ?? "codex"
         let overrides = codexProvider(keyCommand: keyCommand).map { "-c " + Shell.quote("\($0.0)=\($0.1)") }.joined(separator: " ")
-        return "#!/bin/sh\n# \(PoolFile.marker).\nexec \(program) \(overrides) \"$@\"\n"
+        guard let models else { return "#!/bin/sh\n# \(PoolFile.marker).\nexec \(program) \(overrides) \"$@\"\n" }
+        let read = (keyCommand ?? ["/usr/bin/security", "find-generic-password", "-s", Pool.accessService, "-w"]).map(Shell.quote)
+            .joined(separator: " ")
+        let catalog = Shell.quote("model_catalog_json=\"\(escape(models))\"")
+        return """
+            #!/bin/sh
+            # \(PoolFile.marker).
+            list=\(Shell.quote(models))
+            tool=$(command -v \(program))
+            if [ ! -s "$list" ] || [ -n "$(find "$list" -mmin +360 2>/dev/null)" ] || [ "$tool" -nt "$list" ]; then
+              [ -s "$list" ] && touch "$list"
+              (
+                dir=$(mktemp -d "${TMPDIR:-/tmp}/relaybar.XXXXXX") || exit 1
+                trap 'rm -rf "$dir"' EXIT
+                key=$(\(read)) || exit 1
+                version=$(\(program) --version 2>/dev/null | awk 'END { print $NF }')
+                printf 'header = "Authorization: Bearer %s"\\n' "$key" | curl -sf --max-time 20 -K - -o "$dir/all" "\(Pool.base.absoluteString)/v1/models" &&
+                  printf 'header = "Authorization: Bearer %s"\\n' "$key" | curl -sf --max-time 20 -K - -o "$dir/codex" "\(Pool.base.absoluteString)/v1/models?client_version=$version" &&
+                  /usr/bin/osascript -l JavaScript -e '\(gptOnlyScript)' "$dir/all" "$dir/codex" "$list"
+              ) </dev/null >/dev/null 2>&1 &
+            fi
+            if [ -s "$list" ]; then exec \(program) \(overrides) -c \(catalog) "$@"; fi
+            exec \(program) \(overrides) "$@"
+
+            """
     }
+
+    private static let gptOnlyScript = [
+        "function run(a) {",
+        "ObjC.import(\"Foundation\");",
+        "const read = (p) => JSON.parse($.NSString.stringWithContentsOfFileEncodingError(p, $.NSUTF8StringEncoding, null).js);",
+        "const gpt = read(a[0]).data.filter((m) => m.owned_by === \"openai\").map((m) => m.id);",
+        "const catalog = read(a[1]);",
+        "catalog.models = catalog.models.filter((m) => gpt.includes(m.slug));",
+        "if (!catalog.models.length) throw new Error(\"no GPT models\");",
+        "if (!$(JSON.stringify(catalog)).writeToFileAtomicallyEncodingError(a[2], true, $.NSUTF8StringEncoding, null)) throw new Error(\"not written\");",
+        "}",
+    ].joined(separator: " ")
 
     public static func agyPlus(keyCommand: String? = nil, binary: String? = nil) -> String {
         let read = keyCommand ?? "/usr/bin/security find-generic-password -s \"\(Pool.accessService)\" -w"

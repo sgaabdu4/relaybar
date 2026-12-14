@@ -77,8 +77,10 @@ struct PoolSetupTests {
         helperLifecycle(harness)
         let setup = PoolSetup(env: harness.env())
         try await setup.combineOnThisMac()
+        try Data(#"{"models":[{"slug":"gpt-6-sol"}]}"#.utf8).write(to: harness.paths.codexModels)
         let report = setup.stop()
         #expect(report.finished)
+        #expect(!FileManager.default.fileExists(atPath: harness.paths.codexModels.path))
         #expect(PoolState.load(harness.paths) == nil)
         let settings = try harness.home.json(t3Path)
         #expect((settings["defaultModelSelection"] as? [String: String])?["instanceId"] == "claudeAgent")
@@ -89,6 +91,22 @@ struct PoolSetupTests {
         #expect(!FileManager.default.fileExists(atPath: harness.paths.codexPlus.path))
         #expect(!FileManager.default.fileExists(atPath: harness.paths.agyPlus.path))
         #expect(harness.trashed.urls.isEmpty)
+    }
+
+    @Test func refreshLaunchersRewritesOnlyRelaybarLaunchers() async throws {
+        let harness = try seeded()
+        helperLifecycle(harness)
+        let setup = PoolSetup(env: harness.env())
+        try await setup.combineOnThisMac()
+        try PoolFile.writeOwned(PoolConfig.codexPlus(), to: harness.paths.codexPlus, executable: true)
+        try Data("mine\n".utf8).write(to: harness.paths.claudePlus)
+        PoolFile.remove(harness.paths.agyPlus)
+        try setup.refreshLaunchers()
+        #expect(
+            try String(contentsOf: harness.paths.codexPlus, encoding: .utf8)
+                == PoolConfig.codexPlus(models: harness.paths.codexModels.path))
+        #expect(try String(contentsOf: harness.paths.claudePlus, encoding: .utf8) == "mine\n")
+        #expect(try String(contentsOf: harness.paths.agyPlus, encoding: .utf8) == PoolConfig.agyPlus())
     }
 
     @Test func aCodexPlusOfAnotherProgramLeavesNoClaudePlus() async throws {
@@ -324,7 +342,9 @@ struct PoolSetupTests {
         }
         #expect(try snapshot(harness, [".claude", ".codex"]) == before)
         #expect(try String(contentsOf: harness.paths.claudePlus, encoding: .utf8) == PoolConfig.claudePlus())
-        #expect(try String(contentsOf: harness.paths.codexPlus, encoding: .utf8) == PoolConfig.codexPlus())
+        #expect(
+            try String(contentsOf: harness.paths.codexPlus, encoding: .utf8) == PoolConfig.codexPlus(models: harness.paths.codexModels.path)
+        )
         let instances = try #require(try harness.home.json(t3Path)["providerInstances"] as? [String: [String: Any]])
         let claude = try #require(instances["claudeAgent_all_accounts"])
         let codex = try #require(instances["codex_all_accounts"])
@@ -334,7 +354,7 @@ struct PoolSetupTests {
         #expect(
             (claude["environment"] as? [[String: Any]])?.map { $0["name"] as? String } == ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"])
         for file in [harness.paths.claudePlus, harness.paths.codexPlus] {
-            #expect(try !String(contentsOf: file, encoding: .utf8).contains("Bearer"))
+            #expect(try String(contentsOf: file, encoding: .utf8).range(of: "[0-9a-f]{32}", options: .regularExpression) == nil)
         }
         #expect(setup.stop().finished)
         #expect(try snapshot(harness, [".claude", ".codex"]) == before)
@@ -380,10 +400,6 @@ struct PoolSetupTests {
         #expect(try setup.refreshUpdateScript())
         #expect(try Data(contentsOf: harness.paths.updateScript) == harness.script)
         #expect(try !PoolSetup(env: harness.env(script: false)).refreshUpdateScript())
-        PoolFile.remove(harness.paths.agyPlus)
-        #expect(!FileManager.default.fileExists(atPath: harness.paths.agyPlus.path))
-        try setup.ensureAgyPlus()
-        #expect(PoolFile.isOwned(harness.paths.agyPlus))
         var joined = try #require(PoolState.load(harness.paths))
         joined.joined = true
         try joined.save(harness.paths)

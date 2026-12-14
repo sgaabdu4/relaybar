@@ -44,6 +44,7 @@ public struct PoolPaths: Sendable {
     public var binary: URL { helper.appendingPathComponent("current/cli-proxy-api") }
     public var updateScript: URL { appSupport.appendingPathComponent("relaybar-helper.sh") }
     public var state: URL { appSupport.appendingPathComponent("pool.json") }
+    public var codexModels: URL { appSupport.appendingPathComponent("codex-models.json") }
     public var agents: URL { home.appendingPathComponent("Library/LaunchAgents") }
     public var claudePlus: URL { home.appendingPathComponent(".local/bin/claude+") }
     public var codexPlus: URL { home.appendingPathComponent(".local/bin/codex+") }

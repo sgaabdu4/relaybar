@@ -283,11 +283,21 @@ public struct PoolSetup: Sendable {
         return true
     }
 
-    public func ensureAgyPlus() throws {
-        guard let state = PoolState.load(env.paths), state.steps.contains(.terminalCommands),
-            !FileManager.default.fileExists(atPath: env.paths.agyPlus.path)
-        else { return }
-        try PoolFile.writeOwned(PoolConfig.agyPlus(), to: env.paths.agyPlus, executable: true)
+    public func refreshLaunchers() throws {
+        guard let state = PoolState.load(env.paths), state.steps.contains(.terminalCommands) else { return }
+        for (url, text) in Self.launchers(env.paths) {
+            let exists = FileManager.default.fileExists(atPath: url.path)
+            if !exists || (PoolFile.isOwned(url) && PoolFile.contents(url) != text) {
+                try PoolFile.writeOwned(text, to: url, executable: true)
+            }
+        }
+    }
+
+    static func launchers(_ paths: PoolPaths) -> [(URL, String)] {
+        [
+            (paths.claudePlus, PoolConfig.claudePlus()), (paths.codexPlus, PoolConfig.codexPlus(models: paths.codexModels.path)),
+            (paths.agyPlus, PoolConfig.agyPlus()),
+        ]
     }
 
     public func stop(sudoPassword: String? = nil, progress: @Sendable (PoolStep) -> Void = { _ in }) -> PoolTeardownReport {
@@ -359,9 +369,7 @@ public struct PoolSetup: Sendable {
         progress("Setting up claude+, codex+ and agy+")
         state.record(.terminalCommands)
         try state.save(paths)
-        try PoolFile.writeOwned(PoolConfig.claudePlus(), to: paths.claudePlus, executable: true)
-        try PoolFile.writeOwned(PoolConfig.codexPlus(), to: paths.codexPlus, executable: true)
-        try PoolFile.writeOwned(PoolConfig.agyPlus(), to: paths.agyPlus, executable: true)
+        for (url, text) in Self.launchers(paths) { try PoolFile.writeOwned(text, to: url, executable: true) }
         guard env.t3Installed else { return }
         progress("Adding Claude+ and Codex+ to T3 Code")
         let t3 = env.t3
