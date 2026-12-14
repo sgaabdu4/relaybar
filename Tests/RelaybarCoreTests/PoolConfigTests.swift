@@ -128,6 +128,104 @@ struct PoolConfigTests {
         #expect(agyDefault.contains("key=$(/usr/bin/security find-generic-password -s \"Relaybar access key\" -w)"))
     }
 
+    private func runCodexPlus(all: String, codex: String, list: String? = nil, listAge: TimeInterval = 0) throws -> (
+        output: [String], list: URL, curl: [String]
+    ) {
+        let home = try Fixture()
+        let listURL = home.root.appendingPathComponent("Library/Application Support/Relaybar/codex-models.json")
+        try home.write("Library/Application Support/Relaybar/pool.json", "{}")
+        try home.write("fixtures/all.json", all)
+        try home.write("fixtures/codex.json", codex)
+        try home.write("tmp/.keep", "")
+        try home.write(
+            "bin/codex",
+            "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'codex-cli 9.8.7'; exit 0; }\nfor a in \"$@\"; do echo \"ARG=$a\"; done\n")
+        try home.write(
+            "bin/curl",
+            "#!/bin/sh\ncat >> \"$HOME/curl.log\"\nfor a in \"$@\"; do echo \"$a\" >> \"$HOME/curl.log\"; done\nout=\nurl=\n"
+                + "while [ $# -gt 0 ]; do case \"$1\" in -o) out=$2; shift;; http*) url=$1;; esac; shift; done\n"
+                + "case \"$url\" in *client_version=*) cp \"$HOME/fixtures/codex.json\" \"$out\";; *) cp \"$HOME/fixtures/all.json\" \"$out\";; esac\n"
+        )
+        let script = PoolConfig.codexPlus(keyCommand: ["/bin/echo", "fixture-key"], models: listURL.path)
+        try home.write("bin/codex+", script)
+        for name in ["codex", "codex+", "curl"] {
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o755], ofItemAtPath: home.root.appendingPathComponent("bin/\(name)").path)
+        }
+        if let list {
+            try home.write("Library/Application Support/Relaybar/codex-models.json", list)
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSinceNow: listAge > 0 ? -listAge : 60)], ofItemAtPath: listURL.path)
+        }
+        let process = Process()
+        process.executableURL = home.root.appendingPathComponent("bin/codex+")
+        process.arguments = ["app-server"]
+        process.environment = [
+            "PATH": home.root.appendingPathComponent("bin").path + ":/usr/bin:/bin", "HOME": home.root.path,
+            "TMPDIR": home.root.appendingPathComponent("tmp").path,
+        ]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+        let tmp = home.root.appendingPathComponent("tmp")
+        for _ in 0..<(list != nil && listAge == 0 ? 10 : 200) {
+            if FileManager.default.fileExists(atPath: home.root.appendingPathComponent("curl.log").path),
+                (try FileManager.default.contentsOfDirectory(atPath: tmp.path)) == [".keep"]
+            {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        let curl = (try? String(contentsOf: home.root.appendingPathComponent("curl.log"), encoding: .utf8)) ?? ""
+        return (
+            String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init), listURL,
+            curl.split(separator: "\n").map(String.init)
+        )
+    }
+
+    private static let allModels =
+        #"{"data":[{"id":"gpt-6-sol","owned_by":"openai"},{"id":"claude-opus-5-5","owned_by":"anthropic"},{"id":"gemini-4-neon","owned_by":"antigravity"},{"id":"gpt-6-luna","owned_by":"openai"}]}"#
+    private static let codexCatalog =
+        #"{"models":[{"slug":"gpt-6-sol","visibility":"list","note":"ünï {[\"quoted\"]}"},{"slug":"claude-opus-5-5","visibility":"list"},{"slug":"gemini-4-neon","visibility":"list"},{"slug":"gpt-6-luna","visibility":"hide"}]}"#
+
+    @Test func codexPlusUsesTheGPTListOnlyWhenPresent() throws {
+        let first = try runCodexPlus(all: Self.allModels, codex: Self.codexCatalog)
+        #expect(first.output.count == 17 && first.output.last == "ARG=app-server")
+        #expect(!first.output.contains { $0.contains("model_catalog_json") })
+        let ready = try runCodexPlus(all: Self.allModels, codex: Self.codexCatalog, list: Self.codexCatalog)
+        #expect(ready.output.suffix(3) == ["ARG=-c", "ARG=model_catalog_json=\"\(ready.list.path)\"", "ARG=app-server"])
+        #expect(ready.curl.isEmpty)
+    }
+
+    @Test func codexPlusRefreshKeepsOnlyGPTModels() throws {
+        let run = try runCodexPlus(all: Self.allModels, codex: Self.codexCatalog)
+        let written = try JSONSerialization.jsonObject(with: Data(contentsOf: run.list)) as? [String: Any]
+        let models = try #require(written?["models"] as? [[String: Any]])
+        #expect(models.map { $0["slug"] as? String } == ["gpt-6-sol", "gpt-6-luna"])
+        #expect(models.first?["note"] as? String == "ünï {[\"quoted\"]}")
+        #expect(run.curl.contains("http://127.0.0.1:8317/v1/models"))
+        #expect(run.curl.contains("http://127.0.0.1:8317/v1/models?client_version=9.8.7"))
+        #expect(run.curl.contains("header = \"Authorization: Bearer fixture-key\""))
+        #expect(!run.curl.contains { $0.hasPrefix("-H") || $0.contains("Bearer") && !$0.hasPrefix("header") })
+
+        let none = try runCodexPlus(all: #"{"data":[{"id":"claude-opus-5-5","owned_by":"anthropic"}]}"#, codex: Self.codexCatalog)
+        #expect(!FileManager.default.fileExists(atPath: none.list.path))
+
+        let kept = try runCodexPlus(
+            all: "not json", codex: Self.codexCatalog, list: #"{"models":[{"slug":"gpt-old"}]}"#, listAge: 7 * 3600)
+        #expect(try String(contentsOf: kept.list, encoding: .utf8) == #"{"models":[{"slug":"gpt-old"}]}"#)
+        #expect(kept.curl.contains("http://127.0.0.1:8317/v1/models"))
+        #expect(kept.output.contains("ARG=model_catalog_json=\"\(kept.list.path)\""))
+
+        let refreshed = try runCodexPlus(
+            all: Self.allModels, codex: Self.codexCatalog, list: #"{"models":[{"slug":"gpt-old"}]}"#, listAge: 7 * 3600)
+        let slugs = try (JSONSerialization.jsonObject(with: Data(contentsOf: refreshed.list)) as? [String: Any])?["models"]
+        #expect((slugs as? [[String: Any]])?.compactMap { $0["slug"] as? String } == ["gpt-6-sol", "gpt-6-luna"])
+    }
+
     @Test func settingsAndConfigPointAtTheHelper() throws {
         let fresh = try #require(PoolReplace.claudeSettings(existing: nil, home: "/home/sam"))
         let root = try #require(try JSONSerialization.jsonObject(with: fresh) as? [String: Any])

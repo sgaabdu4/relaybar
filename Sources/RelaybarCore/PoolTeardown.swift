@@ -157,6 +157,7 @@ public enum PoolTeardown {
             for file in [paths.claudePlus, paths.codexPlus, paths.agyPlus, paths.claudeAll, paths.codexAll] where PoolFile.isOwned(file) {
                 PoolFile.remove(file)
             }
+            PoolFile.remove(paths.codexModels)
         case .t3Entries: try env.t3.removePoolEntries()
         case .t3UsageSource: try env.t3.removeUsageSource()
         case .t3Default:

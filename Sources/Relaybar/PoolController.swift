@@ -61,7 +61,7 @@ final class PoolController: NSObject {
         let setup = PoolSetup(env: environment())
         Task.detached {
             _ = try? setup.refreshUpdateScript()
-            try? setup.ensureAgyPlus()
+            try? setup.refreshLaunchers()
         }
         Task {
             await settlePending(force: true)
