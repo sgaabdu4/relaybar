@@ -22,12 +22,13 @@ from coverage_sources import (
 from dart_coverage import erased_dart
 from dart_test_report import dart_events, failure_summary
 from fallow_report import finding_lines as fallow_findings
-from fallow_report import reads_coverage, sdk_binaries, validate_fallow, write_istanbul
+from fallow_report import reads_coverage, validate_fallow, write_istanbul
 from gate_config import Gate, Group, JsonObject
 from gate_schedule import (
     CI_LEAVES,
     QUICK_ROLES,
     STATIC_ROLES,
+    STATIC_RUN,
     leave_out,
     left_to_ci,
     needs_coverage,
@@ -41,10 +42,10 @@ from scan_findings import (
     deno_audit_findings,
     import_linter_findings,
     jscpd_findings,
+    no_finding_reason,
     performance_budget_findings,
     performance_xcode_findings,
     semgrep_findings,
-    tool_error,
     trivy_findings,
     validate_semgrep_log,
 )
@@ -77,16 +78,6 @@ def dart_test_failure(
     return None
 
 
-def emit_dart_test_failure(
-    result: subprocess.CompletedProcess[bytes] | None,
-    tests: bool,
-    kind: str,
-    path: Path | None,
-) -> None:
-    if summary := dart_test_failure(result, tests, kind, path):
-        print(summary)
-
-
 def quick_groups(
     root: Path,
     groups: list[Group],
@@ -96,6 +87,7 @@ def quick_groups(
     ci_owned: bool = False,
 ) -> list[Group]:
     (CI_LEAVES.set if ci_owned else CI_LEAVES.clear)()
+    (STATIC_RUN.set if static else STATIC_RUN.clear)()
     if not quick:
         return leave_to_ci(groups) if ci_owned else groups
     from process_group import INSTALL_ROLES, install_key
@@ -119,21 +111,22 @@ def quick_groups(
     ]
     if not static:
         return chosen
-    beside: dict[str, list[Gate]] = {}
-    for group in groups:
-        beside.setdefault(group["path"], []).extend(group["checks"])
+    from fallow_settings import without_coverage
+
+    for group in chosen:
+        group["checks"] = [
+            without_coverage(gate, root / group["path"]) for gate in group["checks"]
+        ]
     kept, left = leave_out(
         chosen,
-        lambda group, gate: needs_coverage(
-            gate, root, root / group["path"], beside[group["path"]]
-        ),
+        lambda group, gate: needs_coverage(gate, root, root / group["path"]),
     )
     if left:
         print(
             "Hard Eng: --static left out "
             + ", ".join(f"{group['path']}/{gate['name']}" for group, gate in left)
-            + ": each needs the coverage that the tests gate writes. "
-            "Run `check --full` to run them.",
+            + ": each needs the coverage that the tests gate writes, or is not one "
+            "native scan without it. Run `check --full` to run them.",
             flush=True,
         )
     return kept
@@ -760,7 +753,9 @@ def validate_scanner_report(
         waiting = freshness_waiting(gate, directory)
         validate_freshness(path, gate, waiting=waiting, directory=directory)
     elif scanner == "fallow":
-        validate_fallow(path, sdk_binaries(directory), directory)
+        from fallow_settings import checked_fallow
+
+        checked_fallow(path, directory)
     elif scanner == "semgrep":
         validate_semgrep(path, directory)
     elif scanner == "deno-audit":
@@ -780,8 +775,13 @@ def scanner_result(
 ) -> bool:
     """A failed scan shows its findings from its report, as the tool prints none.
 
-    True when the scanner exited 1 and no release fixes any vulnerability it reported.
+    True when the scanner exited 1 and no release fixes any vulnerability it reported, or a static Fallow run found only CRAP scores from estimated coverage.
     """
+    if code == 1 and scanner == "fallow" and STATIC_RUN.is_set():
+        from fallow_settings import static_pass
+
+        if static_pass(path, directory):
+            return True
     if code == 0:
         try:
             validate_scanner_report(scanner, gate, path, command, directory, timeout)
@@ -801,8 +801,9 @@ def scanner_result(
             print(
                 f"{gate['name']}: Add a [build-system] table to pyproject.toml and run `uv sync`."
             )
-        if not lines and gate.get("report", {}).get("stdout") is True:
-            print(f"{gate['name']}: {tool_error(path, directory)}")
+        stdout = gate.get("report", {}).get("stdout") is True
+        if not lines and (problem := no_finding_reason(path, directory, stdout)):
+            print(f"{gate['name']}: {problem}")
     return False
 
 
@@ -812,7 +813,9 @@ def print_findings(scanner: str, gate: Gate, path: Path, directory: Path) -> lis
         return []
     read = FINDING_READERS[scanner]
     lines = fallow_findings(path, directory) if read is fallow_findings else read(path)
-    for line in lines:
+    from debt_rules import ordered_findings
+
+    for line in ordered_findings(lines, directory, from_root=read is jscpd_findings):
         print(f"{gate['name']}: {line}")
     return lines
 

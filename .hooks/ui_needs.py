@@ -4,6 +4,7 @@ import hashlib
 import re
 from collections import Counter
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from local_ui_proof import (
@@ -18,15 +19,19 @@ from local_ui_proof import (
     evidence_root,
     local_visible_context,
 )
-from ui_plan_owner import plans_reference_problem
+from ui_plan_owner import (
+    plans_reference_problem,
+    surface_line,
+    surface_routes_or_problem,
+)
 from ui_proof import (
     ROUTE_PARAM,
     UNCHANGED_LINE,
+    NewFindings,
     guideline_problem,
     is_native,
     reference_problem,
     reference_section,
-    surface_routes,
 )
 
 NOT_SLUG = re.compile(r"[^A-Za-z0-9]+")
@@ -146,6 +151,7 @@ def _route_groups(
     dirty_ui: bool,
     min_mtime_ns: int,
     split: bool,
+    new_findings: NewFindings,
 ) -> tuple[RouteGroup, ...]:
     """Each route group with the plans that name it, judged on its own, so one refusal can name every group that lacks a clean capture; a shared library change makes each listed route its own group, as the library rule needs a capture of each."""
     keys: list[tuple[str, ...]]
@@ -159,7 +165,14 @@ def _route_groups(
     groups: list[RouteGroup] = []
     for routes, name in zip(keys, capture_names(keys), strict=True):
         clean, problem = _local_browser_proof(
-            root, evidence, head, list(routes), dirty_ui, min_mtime_ns, name
+            root,
+            evidence,
+            head,
+            list(routes),
+            dirty_ui,
+            min_mtime_ns,
+            name,
+            new_findings,
         )
         plans = tuple(
             plan
@@ -168,6 +181,95 @@ def _route_groups(
         )
         groups.append(RouteGroup(routes, name, plans, clean, problem))
     return tuple(groups)
+
+
+def _unread_surface_problem(
+    root: Path,
+    active: dict[str, str],
+    plan_routes: dict[str, tuple[str, ...]],
+    visible: list[str],
+) -> str | None:
+    if not plan_routes or any(plan_routes.values()):
+        return None
+    unread = [
+        f"{name}: `{line}`"
+        for name in plan_routes
+        if (line := surface_line(active[name])) is not None
+    ]
+    if not unread:
+        return None
+    problem = (
+        "these Surface lines name no route: "
+        + "; ".join(unread)
+        + "; put each route right after the surface kind, starting with `/`, "
+        "as in `Surface: Existing — /settings, rendered by ...`"
+    )
+    from ui_drift import library_file
+
+    if (library := library_file(root, visible)) is not None:
+        problem += f"; {library} is in the shared UI library, so the plan's Surface must name 2 or more routes"
+    return problem
+
+
+def _plan_routes(
+    active: dict[str, str], visible: list[str]
+) -> tuple[dict[str, tuple[str, ...]], str | None]:
+    plan_routes: dict[str, tuple[str, ...]] = {}
+    for name, text in active.items():
+        if (
+            reference_section(text)
+            and not UNCHANGED_LINE.match(reference_section(text))
+            and reference_problem(text, visible, "", False) is None
+        ):
+            routes, problem = surface_routes_or_problem(text)
+            if problem:
+                return {}, f"{name}: {problem}"
+            plan_routes[name] = tuple(routes)
+    return plan_routes, None
+
+
+def _web_evidence(
+    root: Path,
+    evidence: Path,
+    head: str,
+    active: dict[str, str],
+    plan_routes: dict[str, tuple[str, ...]],
+    visible: list[str],
+    dirty_ui: bool,
+    min_mtime_ns: int,
+    new_findings: NewFindings,
+    point: partial[str],
+) -> tuple[UiEvidence | str | None, tuple[RouteGroup, ...]]:
+    if problem := _unread_surface_problem(root, active, plan_routes, visible):
+        return problem, ()
+    from ui_drift import library_file, screens_problem
+    from ui_regress import regress_problem
+
+    library = library_file(root, visible) if plan_routes else None
+    groups = _route_groups(
+        root,
+        evidence,
+        head,
+        plan_routes,
+        dirty_ui,
+        min_mtime_ns,
+        library is not None,
+        new_findings,
+    )
+    if any(group.problem for group in groups):
+        return UiEvidence(head, groups, saved_sign_ins=saved_sign_ins(evidence)), groups
+    routes = sorted({route for group in plan_routes.values() for route in group})
+    screens = [(list(group.clean), group.plans) for group in groups]
+    if drift := screens_problem(
+        root,
+        head,
+        evidence,
+        library,
+        routes if plan_routes else None,
+        allow_dirty=dirty_ui,
+    ) or regress_problem(root, evidence, screens, active, point):
+        return UiEvidence(head, groups, drift=drift), groups
+    return None, groups
 
 
 def ui_evidence(
@@ -191,13 +293,9 @@ def ui_evidence(
         for text in active.values()
         if UNCHANGED_LINE.match(ref := reference_section(text))
     ]
-    plan_routes = {
-        name: tuple(surface_routes(text))
-        for name, text in active.items()
-        if reference_section(text)
-        and not UNCHANGED_LINE.match(reference_section(text))
-        and reference_problem(text, visible, "", False) is None
-    }
+    plan_routes, syntax_problem = _plan_routes(active, visible)
+    if syntax_problem:
+        return syntax_problem
     if unchanged:
         if problem := _unchanged_plans_problem(
             root, evidence, unchanged, head, base_branch, dirty_ui, min_mtime_ns
@@ -205,34 +303,36 @@ def ui_evidence(
             return problem
         if not plan_routes:
             return None
+    from ui_regress import branch_base, old_finder
+
+    point = partial(branch_base, root, base_branch, head)
+    new_findings = old_finder(root, evidence, point)
     groups: tuple[RouteGroup, ...] = ()
     if not is_native(list(dict.fromkeys((*visible, *candidates))), root):
-        from ui_drift import library_file, screens_problem
-
-        library = library_file(root, visible) if plan_routes else None
-        groups = _route_groups(
+        early, groups = _web_evidence(
             root,
             evidence,
             head,
+            active,
             plan_routes,
+            visible,
             dirty_ui,
             min_mtime_ns,
-            library is not None,
+            new_findings,
+            point,
         )
-        if any(group.problem for group in groups):
-            return UiEvidence(head, groups, saved_sign_ins=saved_sign_ins(evidence))
-        routes = sorted({route for group in plan_routes.values() for route in group})
-        if drift := screens_problem(
-            root,
-            head,
-            evidence,
-            library,
-            routes if plan_routes else None,
-            allow_dirty=dirty_ui,
-        ):
-            return UiEvidence(head, groups, drift=drift)
-    scopes = [*plan_routes.values(), *(routes for _, routes in unchanged)]
-    listed = [route for scope in scopes for route in scope] if all(scopes) else []
+        if early is not None:
+            return early
+    unchanged_scopes = [routes for _, routes in unchanged]
+    listed = (
+        [
+            route
+            for scope in (*plan_routes.values(), *unchanged_scopes)
+            for route in scope
+        ]
+        if all(unchanged_scopes)
+        else []
+    )
     look = _local_look_problem(
         root,
         evidence,
@@ -241,7 +341,14 @@ def ui_evidence(
         not groups,
         min_mtime_ns,
         lambda opened: _opened_sets_problem(
-            root, evidence, head, listed, dirty_ui, min_mtime_ns, opened
+            root,
+            evidence,
+            head,
+            listed,
+            dirty_ui,
+            min_mtime_ns,
+            opened,
+            new_findings,
         ),
     )
     return UiEvidence(head, groups, look=look)

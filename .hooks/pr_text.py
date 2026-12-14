@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 from gate_config import JsonObject, JsonValue
 from project_files import GIT_LISTING
+from source_scan import split_outside
 
 if TYPE_CHECKING:
     from shipping import _PullRequest
@@ -122,25 +123,6 @@ def _diagrams(body: str) -> list[str]:
     ]
 
 
-def _split_statements(line: str) -> list[str]:
-    """Split a line at semicolons that are outside quotes and brackets."""
-    parts: list[str] = []
-    depth = 0
-    quoted = False
-    start = 0
-    for index, char in enumerate(line):
-        if char == '"':
-            quoted = not quoted
-        elif not quoted and char in "([{":
-            depth += 1
-        elif not quoted and char in ")]}":
-            depth = max(depth - 1, 0)
-        elif char == ";" and not quoted and depth == 0:
-            parts.append(line[start:index])
-            start = index + 1
-    return [*parts, line[start:]]
-
-
 def _flow_statements(block: str) -> list[str]:
     lines = [line.strip() for line in block.split("\n")]
     if lines and lines[0] == "---" and "---" in lines[1:]:
@@ -164,7 +146,7 @@ def _flow_statements(block: str) -> list[str]:
                 return []
             header = True
             line = line[head.end() :]
-        statements.extend(_split_statements(ENTITY_CODE.sub("\x00", line)))
+        statements.extend(split_outside(ENTITY_CODE.sub("\x00", line)))
     return [
         statement.strip()
         for statement in statements
@@ -235,6 +217,12 @@ def _label_problems(body: str) -> list[str]:
 def body_problems(body: str) -> list[str]:
     """List every failing PR body rule in one pass; empty when it passes."""
     problems: list[str] = []
+    opening = next((line for line in body.splitlines() if line.strip()), "")
+    if opening.rstrip() != "## Summary":
+        problems.append(
+            "PR body must open with a `## Summary` heading and bullets on what "
+            "changes for the user"
+        )
     if not UNDO_LINE.search(body):
         problems.append(
             "PR body needs a line that starts `Undo:` and lists the undo steps"
@@ -527,11 +515,13 @@ def _release_base(root: Path, base: str | None, shipping_base: str) -> bool:
     )
 
 
-def _local_pr_text(root: Path, body_file: str, base: str | None) -> int:
+def local_body_problems(
+    root: Path, body: str, base: str | None, pictures: Path | None
+) -> list[str]:
+    """What CI's text and screen checks find in a body that is not sent yet; a local picture path counts when it exists under `pictures`."""
     from plans import default_branch_point
     from shipping import ShippingError, load_policy
 
-    body = sys.stdin.read() if body_file == "-" else Path(body_file).read_text()
     problems = body_problems(body)
     try:
         policy = load_policy(root, required=False)
@@ -544,7 +534,8 @@ def _local_pr_text(root: Path, body_file: str, base: str | None) -> int:
     if base_error is not None:
         problems.append(base_error)
     if policy is not None and policy["ui_paths"] and base_error is None and not release:
-        ref = base or default_branch_point(root) or "HEAD"
+        fork = base and (_git_out(root, "merge-base", "HEAD", base) or base)
+        ref = fork or default_branch_point(root) or "HEAD"
         try:
             files = _local_changed_files(root, ref)
         except ValueError as error:
@@ -563,12 +554,21 @@ def _local_pr_text(root: Path, body_file: str, base: str | None) -> int:
                     policy["ui_paths"],
                     lambda plan: (root / plan).read_text(),
                     gitlab=_local_gitlab_context(root),
+                    pictures=pictures,
                     read_before=lambda old_name: [
                         held_text(root, reference, old_name)
                         for reference in before_refs
                     ],
+                    root=root,
                 )
             )
+    return problems
+
+
+def _local_pr_text(root: Path, body_file: str, base: str | None) -> int:
+    body = sys.stdin.read() if body_file == "-" else Path(body_file).read_text()
+    pictures = None if body_file == "-" else Path(body_file).resolve().parent
+    problems = local_body_problems(root, body, base, pictures)
     if problems:
         joined = "\n".join(problems)
         print(f"Hard Eng: {joined}", file=sys.stderr)
@@ -723,6 +723,8 @@ def _ui_form_problems(
     *,
     gitlab: tuple[str, str | None] | None = None,
     read_before: Callable[[str], Sequence[str | None] | str | None] | None = None,
+    root: Path,
+    pictures: Path | None = None,
 ) -> list[str]:
     from look import block_problem
     from ship_evidence import (
@@ -741,13 +743,13 @@ def _ui_form_problems(
     urls: list[str] = []
     ui_paths = file_names(files, patterns)
     try:
-        urls = attachment_urls(body, ui_paths, patterns, gitlab=gitlab)
+        urls = attachment_urls(body, ui_paths, patterns, gitlab=gitlab, local=pictures)
     except ValueError as error:
         problems.append(str(error))
     after_count = (
         len(urls) // 2
         if urls
-        else (after_attachment_count(body, gitlab) if ui_paths else 0)
+        else (after_attachment_count(body, gitlab, pictures) if ui_paths else 0)
     )
     if after_count and (problem := block_problem(body, after_count)):
         problems.append(problem)
@@ -759,15 +761,26 @@ def _ui_form_problems(
             and item.get("status") != "removed"
             and isinstance(item.get("patch"), str)
             else None,
+            bool(item.get("previous_filename") or item.get("status") == "renamed"),
         )
         for item in files
         for name, is_new in ui_names(item, patterns)
     ]
-    source_texts = _source_texts(raw_changes, read_plan)
+    source_texts = _source_texts(
+        [(name, patch) for name, patch, _ in raw_changes], read_plan
+    )
+
+    def read_optional(path: str) -> str | None:
+        try:
+            return read_plan(path)
+        except (KeyError, OSError, ValueError):
+            return None
+
     changes = [
-        Change(name, patch, source_texts.get(name)) for name, patch in raw_changes
+        Change(name, patch, source_texts.get(name), renamed=renamed)
+        for name, patch, renamed in raw_changes
     ]
-    visible = visible_files(changes)
+    visible = visible_files(changes, root, read_optional)
     if not visible:
         return problems
     note = bool(UI_APPEARANCE_UNCHANGED.search(body))
@@ -856,6 +869,7 @@ def ui_problems(
         patterns,
         lambda plan: _read_remote(root, owner, name, plan, head_sha),
         read_before=_remote_base_reader(root, owner, name, head_sha, base_sha),
+        root=root,
     )
 
 

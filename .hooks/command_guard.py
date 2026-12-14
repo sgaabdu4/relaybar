@@ -1,4 +1,4 @@
-"""The checks of the PreToolUse command hook (Claude Code and Antigravity): refuse a merge that skips ship, a command that skips a Git hook, a PR body that breaks the PR text rules, and foreground polling (HE-NO-FOREGROUND-POLL)."""
+"""The checks of the PreToolUse command hook (Claude Code and Antigravity): refuse a merge that skips ship, a command that skips a Git hook, a PR body that breaks the PR text rules, a kill by name, blanket staging, an inline comment body, and foreground polling (HE-NO-FOREGROUND-POLL)."""
 
 import json
 import sys
@@ -40,6 +40,7 @@ CONFIG_UNSETS = frozenset(("--unset", "--unset-all", "unset"))
 CONFIG_SECTION_REMOVALS = frozenset(
     ("--remove-section", "remove-section", "--rename-section", "rename-section")
 )
+PRODUCTION_HINTS = ("prod", "npm", "yarn", "bun")
 
 
 def _after_flags(words: list[str], start: int, wanted: Callable[[str], bool]) -> int:
@@ -61,25 +62,31 @@ def _word_edge(letter: str) -> bool:
     return not (letter.isalnum() or letter == "_")
 
 
-def _ends_in_gh(word: str) -> bool:
-    return word.endswith("gh") and _word_edge(word[-3:-2])
+def _ends_in(word: str, tool: str) -> bool:
+    return word.endswith(tool) and _word_edge(word[-len(tool) - 1 : -len(tool)])
 
 
-def _starts_a_write(word: str) -> bool:
-    return any(
+def _starts_a_write(verbs: tuple[str, ...]) -> Callable[[str], bool]:
+    return lambda word: any(
         word.startswith(name) and _word_edge(word[len(name) : len(name) + 1])
-        for name in ("create", "edit")
+        for name in verbs
     )
 
 
 def pr_write_words(bare: str) -> bool:
-    """Whether the command has a word ending in `gh`, then `pr`, then a word starting with `create` or `edit`, with only flags between."""
+    """Whether the command has a word ending in `gh`, then `pr`, then a word starting with `create` or `edit`, or a word ending in `glab`, then `mr`, then `create`, `new` or `update`, with only flags between."""
     words = bare.split()
     for index, word in enumerate(words):
-        if _ends_in_gh(word):
-            after = _after_flags(words, index + 1, "pr".__eq__)
-            if after and _after_flags(words, after, _starts_a_write):
-                return True
+        if not word.endswith(("gh", "glab")):
+            continue
+        for tool, noun, verbs in (
+            ("gh", "pr", ("create", "edit")),
+            ("glab", "mr", ("create", "new", "update")),
+        ):
+            if _ends_in(word, tool):
+                after = _after_flags(words, index + 1, noun.__eq__)
+                if after and _after_flags(words, after, _starts_a_write(verbs)):
+                    return True
     return False
 
 
@@ -154,7 +161,11 @@ def pr_text_refusal(payload: dict[object, object]) -> dict[str, object] | None:
 
     from pr_create_check import pr_tool_problem
 
-    problem = pr_tool_problem(tool, tool_input, Path(__file__).resolve().parents[1])
+    cwd = payload.get("cwd")
+    root = Path(__file__).resolve().parents[1]
+    problem = pr_tool_problem(
+        tool, tool_input, root, cwd if isinstance(cwd, str) else None
+    )
     return deny(f"PR text refused: {problem}") if problem else None
 
 
@@ -163,8 +174,13 @@ def pr_write_refusal(
 ) -> dict[str, object] | None:
     """A Bash call that opens a PR or sets its body, in another form or with a body that breaks the PR text rules. An ANSI-C quote can spell any word, so a command with one is always read."""
     if "$'" not in command and (
-        "gh" not in bare
-        or not ("create" in bare or "edit" in bare)
+        not (
+            ("gh" in bare and ("create" in bare or "edit" in bare))
+            or (
+                "glab" in bare
+                and ("create" in bare or "update" in bare or "new" in bare)
+            )
+        )
         or not pr_write_words(bare)
     ):
         return None
@@ -188,7 +204,7 @@ class _ShellWords:
         self.segments: list[list[str]] = []
         self.current: list[str] = []
         self.word: list[str] | None = None
-        self.quoted = self.target = False
+        self.quoted = self.target = self.ansi_next = False
 
     def read(self) -> list[list[str]]:
         text = self.text
@@ -198,16 +214,24 @@ class _ShellWords:
             if letter == "\\":
                 self.add(text[self.at : self.at + 1])
                 self.at += 1
+                self.ansi_next = False
             elif letter in "'\"":
                 self.quote(letter)
             elif letter in "<>" or text[self.at - 1 : self.at + 1] == "&>":
                 self.redirect()
+                self.ansi_next = False
             elif letter in BREAKS:
                 self.end_word()
                 if letter not in " \t\r":
                     self.end_segment()
+                self.ansi_next = False
+            elif letter == "#" and self.word is None:
+                end = text.find("\n", self.at)
+                self.at = len(text) if end < 0 else end
+                self.ansi_next = False
             else:
                 self.add(letter)
+                self.ansi_next = letter == "$"
         self.end_word()
         self.end_segment()
         return self.segments
@@ -218,6 +242,7 @@ class _ShellWords:
         self.word.append(letters)
 
     def quote(self, mark: str) -> None:
+        ansi, self.ansi_next = mark == "'" and self.ansi_next, False
         self.add("")
         self.quoted = True
         while self.at < len(self.text):
@@ -230,7 +255,7 @@ class _ShellWords:
                 and letter == "\\"
                 and self.at < len(self.text)
                 and self.text[self.at] in '$`"\\\n'
-            ):
+            ) or (ansi and letter == "\\" and self.at < len(self.text)):
                 letter = self.text[self.at]
                 self.at += 1
             self.add(letter)
@@ -354,10 +379,187 @@ def gate_skip_refusal(
     return None
 
 
+KILL_WHY = "killing by name can stop other agents' processes: stop only the PID or session you got when you started the process, never a PID that pgrep or ps found by name."
+STAGE_WHY = "stage named paths: `git add <paths>`."
+KILL_STEP = f"Kill refused: {KILL_WHY}"
+STAGE_STEP = f"Staging refused: {STAGE_WHY}"
+COMMENT_STEP = "Comment refused: write the comment from a file: `--input <file>` or `-F body=@<file>`."
+LEADS = frozenset(
+    ("sudo", "env", "xargs", "nohup", "exec", "command", "time", "!", "{", "(")
+    + ("if", "then", "else", "elif", "do", "while", "until")
+)
+KILLERS = frozenset(("pkill", "killall"))
+BLANKET_ADDS = ("-A", "--all", ".", "./")
+VALUE_FLAGS = frozenset(("-m", "-F", "-c", "-C", "-t", "--message", "--file"))
+FIELD_FLAGS = frozenset(("-f", "-F", "--field", "--raw-field"))
+
+
+def lead_word(words: list[str]) -> str:
+    """The program a simple command runs, past `sudo`, `xargs`, shell control words and other leads, their flags and variable settings; none for a `command -v` lookup."""
+    for at, word in enumerate(words):
+        if word == "command" and words[at + 1 : at + 2] in (["-v"], ["-V"]):
+            return ""
+        if word not in LEADS and word[:1] != "-" and "=" not in word:
+            return word.rsplit("/", 1)[-1]
+    return ""
+
+
+def blanket(words: list[str]) -> bool:
+    """Whether a `git add` stages everything, with `.` or with `-A` or `-u` and no path, or a `git commit` stages every tracked change with `-a` or `--all`."""
+    if "add" in words:
+        tail = words[words.index("add") + 1 :]
+        paths = [w for w in tail if w[:1] != "-"]
+        flags = [w for w in tail if w in BLANKET_ADDS or w == "--update"]
+        return any(w in (".", "./") for w in paths) or (
+            not paths and bool(flags or [w for w in tail if short_flag(w, "Au")])
+        )
+    if "commit" not in words:
+        return False
+    tail = words[words.index("commit") + 1 :]
+    return any(
+        (w == "--all" or short_flag(w, "a"))
+        and (at == 0 or tail[at - 1] not in VALUE_FLAGS)
+        for at, w in enumerate(tail)
+    )
+
+
+def short_flag(word: str, letters: str) -> bool:
+    """Whether a cluster of short flags holds one of `letters` before a flag whose value is attached."""
+    if word[:1] != "-" or word[1:2] == "-":
+        return False
+    for letter in word[1:]:
+        if letter in letters:
+            return True
+        if letter in "mFCct":
+            return False
+    return False
+
+
+def flag_values(words: list[str]) -> list[str]:
+    """The words with each field or body value that is attached to its flag split off."""
+    split: list[str] = []
+    for word in words:
+        head, sep, tail = word.partition("=")
+        if sep and head in ("--field", "--raw-field", "--body"):
+            split += [head, tail]
+        elif word[:2] in ("-f", "-F", "-b") and len(word) > 2:
+            split += [word[:2], word[2:].removeprefix("=")]
+        else:
+            split.append(word)
+    return split
+
+
+def inline_body(words: list[str]) -> bool:
+    """Whether a `gh` comment write sets its body in shell text, not from a file; the subcommand words right after `gh`, past a repository flag, choose the form."""
+    at = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "gh"), 0)
+    rest = words[at + 1 :]
+    if rest[1:2] in (["-R"], ["--repo"]):
+        del rest[1:3]
+    elif rest[1:2] and rest[1].startswith("--repo="):
+        del rest[1]
+    sub, words = rest[:2], flag_values(rest)
+    if sub[:1] == ["api"]:
+        from itertools import pairwise
+
+        return "comments" in "/".join(words).split("/") and any(
+            flag in FIELD_FLAGS
+            and value.startswith("body=")
+            and not (flag in ("-F", "--field") and value.startswith("body=@"))
+            for flag, value in pairwise(words)
+        )
+    return "comment" in sub and any(w in ("--body", "-b") for w in words)
+
+
+def fed_kill(segments: list[list[str]]) -> bool:
+    """Whether `kill` takes its PIDs from `pgrep`: a substitution, which the shell reader puts right after the `kill`, or a pipe into `xargs kill`."""
+    from itertools import pairwise
+
+    return any(
+        lead_word(first) == "pgrep"
+        and lead_word(second) == "kill"
+        and second[0] == "xargs"
+        or lead_word(first) == "kill"
+        and "$" in first
+        and lead_word(second) == "pgrep"
+        for first, second in pairwise(segments)
+    )
+
+
+def shared_refusal(
+    command: str, agy: bool, kills: bool, stages: bool, comments: bool
+) -> dict[str, object] | None:
+    """A kill by name, blanket staging or a comment body built in shell text, which reach other agents' work or carry PR text into the shell; the caller names which ones the command may hold."""
+    try:
+        if any(mark in command for mark in ("<<", "$(", "`", "$'")):
+            from merge_guard import command_segments
+
+            segments = command_segments(command, fold=False)
+        else:
+            segments = shell_segments(command.replace("\\\n", ""))
+    except ValueError:
+        return None
+    if kills and ({lead_word(w) for w in segments} & KILLERS or fed_kill(segments)):
+        return deny(KILL_STEP, agy)
+    if stages and any(lead_word(w) == "git" and blanket(w) for w in segments):
+        return deny(STAGE_STEP, agy)
+    if comments and any(lead_word(w) == "gh" and inline_body(w) for w in segments):
+        return deny(COMMENT_STEP, agy)
+    return None
+
+
+QUESTION_TOOL = "AskUserQuestion"
+SUBAGENT_QUESTION = "Question refused: a subagent does not ask the person; decide the reversible choice and report it to your coordinator."
+
+
+def question_refusal(payload: dict[object, object]) -> dict[str, object] | None:
+    """A question card from a subagent, or one whose question or options offer a skip that the person did not name first."""
+    if payload.get("agent_id"):
+        return deny(SUBAGENT_QUESTION)
+    tool_input = payload.get("tool_input")
+    asked = tool_input.get("questions") if isinstance(tool_input, dict) else None
+    parts: list[object] = []
+    for item in asked if isinstance(asked, list) else []:
+        if isinstance(item, dict):
+            options = item.get("options")
+            parts += [item.get("question"), item.get("header")]
+            parts += [
+                option.get(key)
+                for option in (options if isinstance(options, list) else [])
+                if isinstance(option, dict)
+                for key in ("label", "description")
+            ]
+    lowered = "\n\n".join(part for part in parts if isinstance(part, str)).lower()
+    from turn_text import SKIP_WORDS
+
+    if not any(word in lowered for word in SKIP_WORDS):
+        return None
+    from functools import partial
+
+    from gate_config import JsonObject
+    from person_words import person_in
+    from turn_rules import skip_problem
+
+    path = payload.get("transcript_path")
+    named: JsonObject = {"transcript_path": path if isinstance(path, str) else ""}
+    found = skip_problem(lowered, partial(person_in, named), "The question card")
+    return deny(f"Question refused: {found}") if found else None
+
+
+def production_refusal(
+    command: str, bare_lower: str, cwd: str, agy: bool
+) -> dict[str, object] | None:
+    from production_scan import production_problem
+
+    problem = production_problem(command, bare_lower, cwd)
+    return deny(f"Production data change refused: {problem}", agy) if problem else None
+
+
 def decision(payload: object) -> dict[str, object] | None:
     if not isinstance(payload, dict):
         return None
     tool = payload.get("tool_name")
+    if tool == QUESTION_TOOL:
+        return question_refusal(payload)
     if tool != "Bash" and isinstance(tool, str) and tool.endswith(PR_TOOLS):
         return pr_text_refusal(payload)
     if (parsed := _parse_command(payload)) is None:
@@ -367,6 +569,25 @@ def decision(payload: object) -> dict[str, object] | None:
     if refusal := pr_write_refusal(command, bare_lower, cwd, agy):
         return refusal
     if refusal := gate_skip_refusal(command, bare_lower, cwd, agy):
+        return refusal
+    kills = "pkill" in bare_lower or "killall" in bare_lower or "pgrep" in bare_lower
+    stages = "git" in bare_lower and ("add" in bare_lower or "commit" in bare_lower)
+    comments = (
+        "gh" in bare_lower
+        and "comment" in bare_lower
+        and ("body" in bare_lower or " -b" in bare_lower)
+    )
+    if (kills or stages or comments) and (
+        refusal := shared_refusal(command, agy, kills, stages, comments)
+    ):
+        return refusal
+    prod, npm, yarn, bun = PRODUCTION_HINTS
+    if (
+        prod in bare_lower
+        or npm in bare_lower
+        or yarn in bare_lower
+        or bun in bare_lower
+    ) and (refusal := production_refusal(command, bare_lower, cwd, agy)):
         return refusal
     if skip_poll or ("sleep" not in command and "select(" not in command):
         return None

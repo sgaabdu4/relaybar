@@ -1,8 +1,10 @@
 """Whole-project rule findings in the debt record: which may be recorded, and which a change still fails with."""
 
+import os
 import subprocess
 from collections import Counter
 from pathlib import Path
+from typing import cast
 
 from debt import (
     ADOPT,
@@ -13,9 +15,9 @@ from debt import (
     load_record,
     neutral,
     still_found,
-    update_change,
 )
 from gate_config import DEBT_FILE
+from project_files import KEPT
 
 
 def rule_key(header: str) -> str:
@@ -23,11 +25,13 @@ def rule_key(header: str) -> str:
 
 
 def never_recorded(key: str, hit: str) -> bool:
-    """A hit about a secret is never old debt: a whole rule about secrets, or an env-config hit that stores one."""
+    """A hit about a secret or a deploy with no Sentry DSN is never old debt: a whole rule about secrets, or an env-config hit that stores one or deploys with no DSN."""
+    from env_config import DEPLOYS
     from env_config_values import SECRET_FINDINGS
 
     return key in NEVER_RULES or (
-        key == "HE-ENV-CONFIG" and any(found in hit for found in SECRET_FINDINGS)
+        key == "HE-ENV-CONFIG"
+        and any(found in hit for found in (*SECRET_FINDINGS, DEPLOYS))
     )
 
 
@@ -36,13 +40,16 @@ def rule_form(hit: str) -> str:
 
 
 def on_added(hit: str, places: dict[str, set[int]]) -> bool:
-    place = hit.split(maxsplit=1)[0] if hit[:1].strip() else ""
-    at = place.find(":", 1)
+    if not hit[:1].strip():
+        return False
+    at = hit.find(":", 1)
     while at > 0:
-        rest = place[at + 1 :]
-        if digits := rest[: len(rest) - len(rest.lstrip(DIGITS))]:
-            return int(digits) in places.get(place[:at], ())
-        at = place.find(":", at + 1)
+        rest = hit[at + 1 :]
+        if (digits := rest[: len(rest) - len(rest.lstrip(DIGITS))]) and int(
+            digits
+        ) in places.get(hit[:at], ()):
+            return True
+        at = hit.find(":", at + 1)
     return False
 
 
@@ -116,13 +123,14 @@ def counts(
         return found
     from comments import diff_lines
     from debt import base_record
-    from debt_change import received_record
+    from debt_change import join_target, merged_record
 
-    if (merged := received_record(root, base)) is None:
+    target = join_target(root, base) or base
+    if (merged := merged_record(root, target)) is None:
         return found
     theirs = places_of(diff_lines(root, merged[0])[0])
     held = {name: lines & theirs.get(name, set()) for name, lines in places.items()}
-    mine = base_record(root, base)
+    mine = base_record(root, target)
     for (header, hits), row in zip(kinds, found, strict=True):
         key = rule_key(header)
         spare = merged[1].rules.get(key, Counter()) - (
@@ -139,21 +147,50 @@ def counts(
     return found
 
 
-def rule_lines(root: Path, base: str | None) -> dict[str, Counter[str]]:
-    """The whole project's rule findings that may be recorded: none about secrets, none on a line this change adds."""
+def scan_rules(
+    root: Path, base: str | None
+) -> tuple[dict[str, Counter[str]], Counter[str], list[str]]:
+    """Scan whole-project rules once: recordable findings, unrecordable named rule counts, and unheaded setup instructions."""
+    from debt_change import join_target
     from whole_project import whole_kinds
 
-    places = added_places(root, base) if base is not None else {}
+    target = join_target(root, base) if base is not None else None
+    places = added_places(root, target) if target is not None else {}
     kinds = whole_kinds(root)
     lines: dict[str, Counter[str]] = {}
+    refused: Counter[str] = Counter()
+    notes: list[str] = []
     for (header, hits), row in zip(
-        kinds, counts(root, base, places, kinds), strict=True
+        kinds, counts(root, target, places, kinds), strict=True
     ):
         key = rule_key(header)
         for hit, (line, count, _) in zip(hits, row, strict=True):
-            if count and not never_recorded(key, hit):
+            if not key:
+                notes.append(hit)
+            elif never_recorded(key, hit):
+                refused[f"rule {key}"] += 1
+            elif count:
                 lines.setdefault(key, Counter())[DIGIT_RUN.sub("N", line)] += count
-    return lines
+    return lines, refused, notes
+
+
+def rule_lines(root: Path, base: str | None) -> dict[str, Counter[str]]:
+    """The whole project's rule findings that may be recorded: none about secrets, none on a line this change adds."""
+    return scan_rules(root, base)[0]
+
+
+def _rule_places(
+    root: Path, base: str | None, added: dict[str, list[tuple[int, str]]]
+) -> tuple[str | None, dict[str, set[int]]]:
+    if (
+        base is not None
+        and os.environ.get("CI_MERGE_REQUEST_EVENT_TYPE") == "merged_result"
+    ):
+        from debt_change import join_target
+
+        if (resolved := join_target(root, base)) is not None and resolved != base:
+            return resolved, added_places(root, resolved)
+    return base, places_of(added)
 
 
 def recorded_rules(
@@ -162,12 +199,15 @@ def recorded_rules(
     added: dict[str, list[tuple[int, str]]],
     base: str | None,
     changed: set[str] | None,
+    *,
+    check_fixed: bool = True,
 ) -> list[tuple[str, list[str]]]:
     """The rule findings beyond the record: a hit on an added line is new even when its form is recorded. While an update's record waits for `adopt`, every other old hit passes."""
     record = load_record(root)
     if record is None or not (record.rules or record.pending):
         return kinds
-    found = counts(root, base, places_of(added), kinds)
+    target, places = _rule_places(root, base, added)
+    found = counts(root, target, places, kinds)
     available = {
         key: Counter(rule_form(line) for line in found.elements())
         for key, found in record.rules.items()
@@ -185,16 +225,19 @@ def recorded_rules(
                 if taken < need:
                     new.append(hit)
         left.append((header, new))
-    if record.pending:
+    if record.pending or not check_fixed:
         return left
     gone = fixed_lines(root, available, changed)
-    if gone and not (base is not None and update_change(root, base)):
-        left.append(
-            (
-                f"HE-DEBT-SHRINK-ONLY: {len(gone)} recorded rule lines are fixed; run {ADOPT} to drop them from {DEBT_FILE}",
-                gone[:20],
+    if gone:
+        from debt_change import keeps_fixed_rules
+
+        if not keeps_fixed_rules(root, target):
+            left.append(
+                (
+                    f"HE-DEBT-SHRINK-ONLY: {len(gone)} recorded rule lines are fixed; run {ADOPT} to drop them from {DEBT_FILE}",
+                    gone[:20],
+                )
             )
-        )
     return left
 
 
@@ -222,18 +265,20 @@ def fixed_lines(
 
 def known_rule_lines(
     root: Path, base: str | None, limit: Record | None, left_out: Counter[str]
-) -> dict[str, Counter[str]]:
-    """The rule lines to record: all at an install or update; else only those the record, or for a waiting mark the base tree, already holds."""
-    rules = rule_lines(root, base)
+) -> tuple[dict[str, Counter[str]], Counter[str], list[str]]:
+    """The rule lines to record plus unrecordable rule counts and setup notes: all at an install or update; else only those the record, or for a waiting mark the base tree, already holds."""
+    rules, refused, notes = scan_rules(root, base)
     known = None if limit is None or limit.pending else limit.rules
     if limit is not None and limit.pending and base is not None:
-        known = base_rules(root, base)
+        from debt_change import join_target
+
+        known = base_rules(root, join_target(root, base) or base)
     if known is not None:
         for key, found in rules.items():
             kept = still_found(known.get(key, Counter()), found)
             left_out[f"rule {key}"] = (found - kept).total()
             rules[key] = kept
-    return {key: found for key, found in rules.items() if found}
+    return {key: found for key, found in rules.items() if found}, refused, notes
 
 
 def base_rules(root: Path, base: str) -> dict[str, Counter[str]]:
@@ -260,3 +305,110 @@ def base_rules(root: Path, base: str) -> dict[str, Counter[str]]:
         ):
             subprocess.run([*git, *step], capture_output=True, check=True)
         return rule_lines(tree, None)
+
+
+def env_blocking_finding(hit: str) -> bool:
+    """True when an HE-ENV-CONFIG line must be fixed on a companion env branch rather than carried from base."""
+    from env_config import ENV_DIR
+
+    return hit.startswith(
+        (f"{ENV_DIR}/", f"{ENV_DIR}:", "hard-eng.gates.json:")
+    ) or never_recorded("HE-ENV-CONFIG", hit)
+
+
+def clean_env_fix(
+    root: Path, base: str, record: Record, *, check_disk: bool = True
+) -> bool:
+    """Whether a companion env branch carries only pre-existing non-blocking base HE-ENV-CONFIG findings."""
+    recorded = record.rules.get("HE-ENV-CONFIG")
+    if recorded and any(env_blocking_finding(hit) for hit in recorded):
+        return False
+    if not check_disk:
+        return True
+    from debt_change import committed_names
+    from env_config import companion_env_findings
+    from env_config_values import env_json_files
+
+    changed_env = set(env_json_files(sorted(committed_names(root, base))))
+    compared = companion_env_findings(
+        root,
+        base,
+        changed_env,
+        has_recorded=bool(recorded),
+        blocking=env_blocking_finding,
+    )
+    if compared is None:
+        return False
+    live, base_hits, live_hardcoded, base_hardcoded = compared
+    if not live and not recorded:
+        return True
+    allowed = [hit for hit in base_hits if not env_blocking_finding(hit)]
+    if Counter(live) - Counter(allowed) or Counter(live_hardcoded) - Counter(
+        base_hardcoded
+    ):
+        return False
+    if not recorded:
+        return True
+    recorded_counts = Counter(rule_form(line) for line in recorded.elements())
+    allowed_counts: Counter[str] = Counter()
+    for hit in allowed:
+        line, count, _ = old_count(hit, {})
+        allowed_counts[rule_form(line)] += count
+    return not (recorded_counts - allowed_counts)
+
+
+def env_record_stale(tree: Path, record: Record) -> bool:
+    """True when `record` holds a blocking HE-ENV-CONFIG line or differs from live non-blocking findings on `tree`."""
+    from env_config import env_config_findings
+
+    recorded = record.rules.get("HE-ENV-CONFIG", Counter())
+    if any(env_blocking_finding(hit) for hit in recorded):
+        return True
+    live: Counter[str] = Counter()
+    for hit in env_config_findings(tree):
+        if not env_blocking_finding(hit):
+            line, count, _ = old_count(hit, {})
+            live[rule_form(line)] += count
+    saved = Counter(rule_form(line) for line in recorded.elements())
+    return saved != live
+
+
+def ordered_findings(
+    lines: list[str], directory: Path, from_root: bool = False
+) -> list[str]:
+    """#1042: the findings that name a line the change adds, then the rest, then both counts; as they are when the check names no base. Paths start at the gate folder, or at the root for a reader that prints them so."""
+    kept = KEPT.get("references", {})
+    named = cast("tuple[Path, str] | None", kept.get(("freshness base",)))
+    if not lines or named is None or not named[1]:
+        return lines
+    root, base = named
+    added = cast("dict[str, set[int]] | None", kept.get(("added lines", base)))
+    if added is None:
+        try:
+            added = added_places(root, base)
+        except subprocess.CalledProcessError:
+            return lines
+        kept[("added lines", base)] = added
+    own: list[str] = []
+    rest: list[str] = []
+    for line in lines:
+        folder = root if from_root else directory
+        (own if names_added(line, folder, root, added) else rest).append(line)
+    count = f"on lines this change adds: {len(own)}; elsewhere: {len(rest)}"
+    return [*own, *rest, count]
+
+
+def names_added(
+    line: str, directory: Path, root: Path, added: dict[str, set[int]]
+) -> bool:
+    """A word `path:line` or `path:first-last` of the finding names a line the change adds."""
+    for word in line.split():
+        path, colon, place = word.rpartition(":")
+        first, _, last = place.partition("-")
+        if not (colon and path and first.isdigit() and (last or "0").isdigit()):
+            continue
+        name = os.path.relpath(directory / path, root).replace(os.sep, "/")
+        lines = range(int(first), int(last or first) + 1)
+        if not added.get(name, set()).isdisjoint(lines):
+            return True
+    return False

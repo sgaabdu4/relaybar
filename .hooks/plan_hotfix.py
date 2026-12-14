@@ -19,6 +19,7 @@ HOTFIX_LINES = 200
 HEAD_BYTES = 2048
 QUOTED = re.compile(r'"[^"\n]*\w[^"\n]*"|“[^”\n]*\w[^”\n]*”')
 STEPS = "\n## Acceptance + steps\n"
+UNQUOTED = ("git", "-c", "core.quotePath=false")
 
 
 def header(text: str) -> str:
@@ -60,11 +61,11 @@ def follow_up(root: Path, plan: str, text: str) -> tuple[Path | None, str | None
     return found, None
 
 
-def _size(root: Path, point: str, names: list[str]) -> tuple[int, int]:
+def _size(root: Path, span: list[str], names: list[str]) -> tuple[int, int]:
     if not names:
         return 0, 0
     done = subprocess.run(
-        ["git", "diff", "--numstat", "--no-renames", point, "--", *names],
+        [*UNQUOTED, "diff", "--numstat", "--no-renames", *span, "--", *names],
         cwd=root,
         capture_output=True,
         text=True,
@@ -83,6 +84,48 @@ def _size(root: Path, point: str, names: list[str]) -> tuple[int, int]:
     return len(names), lines
 
 
+def stacked_start(root: Path, point: str, own: set[str]) -> str | None:
+    """#1135: after the hotfix plan's first commit, a commit that adds a plan other than the hotfix's and its follow-up starts work stacked on the hotfix."""
+    commits = f"{point}..HEAD"
+    log = subprocess.run(
+        [*UNQUOTED, "log", "--reverse", "--no-renames", "--format=%x00%H"]
+        + ["--name-status", commits],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    started = False
+    for block in log.split("\0")[1:]:
+        commit, *entries = [line for line in block.splitlines() if line]
+        names = [entry.split("\t", 1) for entry in entries]
+        if started and any(
+            state == "A" and name not in own and is_plan_path(Path(name))
+            for state, name in names
+        ):
+            return commit
+        started = started or any(name in own for _, name in names)
+    return None
+
+
+def own_span(
+    root: Path, point: str, own: set[str], changed: set[str]
+) -> tuple[list[str], set[str]]:
+    """The diff range of the hotfix's own commits, and the files they change."""
+    start = stacked_start(root, point, own)
+    if start is None:
+        return [point], changed
+    span = [point, f"{start}^"]
+    listed = subprocess.run(
+        [*UNQUOTED, "diff", "--name-only", "--no-renames", *span],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    return span, set(listed.splitlines())
+
+
 def own_problems(
     root: Path, point: str, plan: str, text: str, changed: set[str]
 ) -> list[str]:
@@ -93,8 +136,11 @@ def own_problems(
             f"{plan}: Hotfix: needs the person's words in quotes, as "
             '`Hotfix: "<their words>" — <place>`'
         )
-    if problem := follow_up(root, plan, text)[1]:
+    found, problem = follow_up(root, plan, text)
+    if problem:
         problems.append(problem)
+    own = {plan} | ({found.relative_to(root).as_posix()} if found else set())
+    span, changed = own_span(root, point, own, changed)
     folders = plan_folders(root)
     diff = sorted(
         name
@@ -108,7 +154,7 @@ def own_problems(
             f"{plan}: Hotfix — the change touches {outside[0]}{more}, which no step "
             "names; name it in a step, or move that work to the follow-up plan"
         )
-    files, lines = _size(root, point, diff)
+    files, lines = _size(root, span, diff)
     if files > HOTFIX_FILES or lines > HOTFIX_LINES:
         problems.append(
             f"{plan}: Hotfix — the change has {lines} changed lines in {files} files, "
@@ -141,17 +187,56 @@ def held_problem(root: Path, plan: str, text: str, changed: set[str]) -> str | N
     )
 
 
-def _landed(root: Path, point: str, plan: str) -> bool:
-    """A hotfix plan whose `Hotfix:` line the branch point holds has landed: a later edit is the follow-up's work, not the hotfix."""
-    blob = f"{point}:{plan}"
-    found = subprocess.run(
-        ["git", "show", blob],
+def is_hotfix_text(text: str) -> bool:
+    return "\nHotfix:" in f"\n{header(text)}"
+
+
+def _holds(root: Path, commit: str, plan: str) -> bool:
+    """Whether `commit` holds the plan with its `Hotfix:` line: at the branch point it has landed, so a later edit is the follow-up's work."""
+    from change_size import held_text
+
+    text = held_text(root, commit, plan)
+    return text is not None and is_hotfix_text(text)
+
+
+def _carried(root: Path, plan: str) -> bool:
+    """A join carries a hotfix that the default branch's tip holds; its own PR into the default branch judged it, and a hand edit in the join keeps the join's review."""
+    from forge import release_branch
+
+    return _holds(root, f"refs/remotes/origin/{release_branch(root)}", plan)
+
+
+def unlanded_commits(root: Path, point: str) -> tuple[str, set[str]] | None:
+    """The default-branch commit HEAD contains and the commits in `point..HEAD` that the default branch lacks."""
+    from forge import release_branch
+
+    ref = f"refs/remotes/origin/{release_branch(root)}"
+    base = subprocess.run(
+        ["git", "merge-base", "HEAD", ref],
         cwd=root,
         capture_output=True,
         text=True,
         check=False,
     )
-    return not found.returncode and "\nHotfix:" in f"\n{header(found.stdout)}"
+    merged = base.stdout.strip() if base.returncode == 0 else ""
+    if not merged or merged == point:
+        return None
+    span = f"{point}..HEAD"
+    done = subprocess.run(
+        ["git", "rev-list", span, "--not", ref],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return (merged, set(done.stdout.splitlines())) if done.returncode == 0 else None
+
+
+def carried(root: Path, point: str, merged: str, plan: str, text: str) -> bool:
+    """The branch brings, unchanged, a hotfix plan that the merged default-branch commit holds and its branch point lacks."""
+    from change_size import held_text
+
+    return not _holds(root, point, plan) and held_text(root, merged, plan) == text
 
 
 def _is_hotfix(path: Path) -> bool:
@@ -176,8 +261,9 @@ def hotfix_problem(root: Path, point: str | None) -> None:
             continue
         text = path.read_text()
         plan = path.relative_to(root).as_posix()
-        if plan in changed and not _landed(root, point, plan):
-            problems += own_problems(root, point, plan, text, changed)
+        if plan in changed and not _holds(root, point, plan):
+            if not _carried(root, plan):
+                problems += own_problems(root, point, plan, text, changed)
         elif problem := held_problem(root, plan, text, changed):
             problems.append(problem)
     if problems:

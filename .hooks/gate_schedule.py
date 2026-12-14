@@ -1,5 +1,6 @@
 """Order gates and run the gate chains of separate packages at the same time."""
 
+import io
 import os
 import posixpath
 import re
@@ -8,7 +9,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple
+from typing import NamedTuple, TextIO, override
 
 from dependency_graph import reachable
 from gate_config import Gate, Group
@@ -57,6 +58,22 @@ QUICK_ROLES = frozenset(
 )
 CI_OWNED_ROLES = frozenset({"tests", "security", "performance"})
 CI_LEAVES = threading.Event()
+
+
+class NoCoverage(threading.Event):
+    """Set for a static check; also true on the thread of a coverage-free preview (#1048): neither run has measured coverage."""
+
+    preview = threading.local()
+
+    def previewing(self) -> bool:
+        return getattr(self.preview, "on", False)
+
+    @override
+    def is_set(self) -> bool:
+        return super().is_set() or self.previewing()
+
+
+STATIC_RUN = NoCoverage()
 STATIC_ROLES = frozenset(
     {
         "complexity",
@@ -72,16 +89,10 @@ STATIC_ROLES = frozenset(
 READ_ONLY_ROLES = (
     QUICK_ROLES
     | SCAN_ROLES
+    | STATIC_ROLES
     | {
         "tests",
         "performance",
-        "complexity",
-        "dead-code",
-        "duplicates",
-        "dead-code-duplicates",
-        "dependencies",
-        "types-lint",
-        "react",
         "deployment",
         "container-vulnerabilities",
         "boundaries",
@@ -92,13 +103,7 @@ READ_ONLY_ROLES = (
     }
 )
 METADATA_SCAN_ROLES = frozenset(
-    {
-        "secrets-history",
-        "vulnerabilities",
-        "freshness",
-        "workflows",
-        "ci-security",
-    }
+    {"secrets-history", "vulnerabilities", "freshness", "workflows", "ci-security"}
 )
 
 
@@ -112,9 +117,9 @@ def early_scan(gate: Gate) -> bool:
 
 
 def writes(gate: Gate) -> bool:
-    if "writes" in gate:
-        return gate["writes"]
-    return gate.get("role") not in READ_ONLY_ROLES
+    return (
+        gate["writes"] if "writes" in gate else gate.get("role") not in READ_ONLY_ROLES
+    )
 
 
 def timed(gate: Gate) -> bool:
@@ -133,9 +138,8 @@ def stays_after(item: Check, earlier: Check) -> bool:
 
 
 def _metadata_vs_build(first: Gate, second: Gate) -> bool:
-    return (
-        first.get("role") == "build" and second.get("role") in METADATA_SCAN_ROLES
-    ) or (second.get("role") == "build" and first.get("role") in METADATA_SCAN_ROLES)
+    roles = {first.get("role"), second.get("role")}
+    return "build" in roles and bool(roles & METADATA_SCAN_ROLES)
 
 
 def _disturbs_scan(writer: Check, scan: Check, reach: dict[str, set[str]]) -> bool:
@@ -147,6 +151,27 @@ def _disturbs_scan(writer: Check, scan: Check, reach: dict[str, set[str]]) -> bo
     )
 
 
+def _insert_writer(order: list[Check], item: Check, links: dict[str, set[str]]) -> None:
+    p, cap = item[0]["path"], None
+    if item[1].get("role") == "generated":
+        cap = next(
+            (
+                i
+                for i, (g, _) in enumerate(order)
+                if p != g["path"]
+                and inside(g, item[0])
+                and p in links.get(g["path"], ())
+            ),
+            None,
+        )
+    own = [o for o in order[cap:] if o[0]["path"] == p] if cap is not None else []
+    if cap is not None:
+        order[cap:] = [o for o in order[cap:] if o[0]["path"] != p]
+    after = [i + 1 for i, o in enumerate(order[:cap]) if stays_after(item, o)]
+    pos = max(after, default=0)
+    order[pos:pos] = [*own, item]
+
+
 def gate_order(
     checks: list[Check], reach: dict[str, set[str]] | None = None
 ) -> list[Check]:
@@ -154,17 +179,14 @@ def gate_order(
     writers and overlapping report cleaners finish; other readers; performance last."""
     links = reach or {}
     setup = [item for item in checks if item[1].get("role") == "lockfiles"]
-    perf = [
-        item for item in checks if timed(item[1]) and item[1].get("role") != "lockfiles"
-    ]
+    perf = [x for x in checks if timed(x[1]) and x[1].get("role") != "lockfiles"]
     scans = [item for item in checks if early_scan(item[1])]
     order: list[Check] = []
     for item in checks:
         if item[1].get("role") == "lockfiles" or timed(item[1]) or early_scan(item[1]):
             continue
         if writes(item[1]):
-            after = [i + 1 for i, other in enumerate(order) if stays_after(item, other)]
-            order.insert(max(after, default=0), item)
+            _insert_writer(order, item, links)
         else:
             order.append(item)
     buckets: dict[int, list[Check]] = {}
@@ -178,12 +200,8 @@ def gate_order(
             default=0,
         )
         buckets.setdefault(pos, []).append(item)
-    merged: list[Check] = []
-    for i, item in enumerate(order):
-        merged.extend(buckets.get(i, ()))
-        merged.append(item)
-    merged.extend(buckets.get(len(order), ()))
-    return setup + merged + perf
+    merged = [x for i, item in enumerate(order) for x in (*buckets.get(i, ()), item)]
+    return setup + merged + buckets.get(len(order), []) + perf
 
 
 def related(first: Group, second: Group, reach: dict[str, set[str]]) -> bool:
@@ -258,32 +276,12 @@ def reads_coverage(gate: Gate) -> bool:
     return gate.get("report", {}).get("type") in COVERAGE_READERS
 
 
-FALLOW_DEFAULT_MAP = "coverage/coverage-final.json"
-
-
-def writes_default_map(directory: Path, gates: list[Gate]) -> bool:
-    """A tests gate whose map lands where Fallow reads one with no flag."""
-    from fallow_resolved import written_coverage
-
-    reports = [
-        gate["report"]["coverage"]
-        for gate in gates
-        if gate.get("report", {}).get("type") == "lcov-tests"
-        and "coverage" in gate["report"]
-    ]
-    return (directory / FALLOW_DEFAULT_MAP).resolve() in written_coverage(
-        directory, reports
-    )
-
-
-def needs_coverage(gate: Gate, root: Path, directory: Path, beside: list[Gate]) -> bool:
-    """A coverage reader that cannot run without the file the tests gate writes: Fallow reads the default map that a tests gate in its folder writes, or a file it names."""
+def needs_coverage(gate: Gate, root: Path, directory: Path) -> bool:
+    """A coverage reader that cannot run without the file the tests gate writes: Dart Decimate, or a Fallow gate that `--static` cannot run as one native command without coverage."""
     if gate.get("report", {}).get("type") == "fallow":
         from fallow_settings import names_coverage
 
-        return writes_default_map(directory, beside) or names_coverage(
-            gate["command"], root, directory
-        )
+        return names_coverage(gate["command"], root, directory)
     return reads_coverage(gate)
 
 
@@ -366,10 +364,13 @@ def start(
     if source is None:
         return run
 
-    def blocked(_group: Group, gate: Gate) -> bool:
+    def blocked(group: Group, gate: Gate) -> bool:
         print(
             f"BLOCKED {gate['name']}: it reads the coverage of {source}, which failed"
         )
+        from fallow_settings import run_preview
+
+        run_preview(run, group, gate)
         return True
 
     return blocked
@@ -918,6 +919,28 @@ def action_for(
     )
 
 
+class WholeLines(io.TextIOBase):
+    """Stdout while gates run at once: `print` writes a text and its newline apart, so each thread's text waits for its newline and the target gets whole lines only."""
+
+    def __init__(self, target: TextIO) -> None:
+        self.target = target
+        self.held: dict[int, str] = {}
+
+    @override
+    def write(self, s: str, /) -> int:
+        thread = threading.get_ident()
+        text = self.held.get(thread, "") + s
+        cut = text.rfind("\n") + 1
+        self.held[thread] = text[cut:]
+        if cut:
+            self.target.write(text[:cut])
+        return len(s)
+
+    @override
+    def flush(self) -> None:
+        self.target.flush()
+
+
 def run_checks(
     checks: list[Check],
     run: Callable[[Group, Gate], bool],
@@ -940,6 +963,7 @@ def run_checks(
     finished: set[int] = set()
     broken: set[int] = set()
     failed = False
+    sys.stdout = shown = WholeLines(sys.stdout)
     try:
         with ThreadPoolExecutor(max_workers=plan.workers) as pool:
             try:
@@ -969,5 +993,8 @@ def run_checks(
                 stop_groups()
                 raise
     finally:
+        sys.stdout = shown.target
+        if left := "".join(f"{text}\n" for text in shown.held.values() if text):
+            shown.target.write(left)
         STOPPED.clear()
     return failed

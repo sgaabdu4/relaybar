@@ -13,17 +13,22 @@ from dependency_graph import (
     expand_dependents,
     impact_inputs,
     is_workflow,
+    reachable,
     readers_above,
-    shared_only,
+    shared_for,
 )
-from generated_marks import LISTED, generated_sources, listed_with_blobs
+from generated_marks import LISTED, generated_sources, line_counts, listed_with_blobs
 from project_files import (
     GIT_LISTING,
+    KEPT,
+    SOURCE_FILE,
     biome_formatters,
     group_locks,
     json_text,
     keep,
+    kept_text,
     parse_project_text,
+    project_names,
     read_project_file,
     refuse_ignored_locks,
     sized_source,
@@ -36,7 +41,6 @@ type JsonObject = dict[str, JsonValue]
 
 
 ALL_ZERO_OBJECT_ID = re.compile(r"0{40}|0{64}")
-SOURCE_FILE = ".hooks/hard-eng-source.json"
 DEBT_FILE = "hard-eng.debt.json"
 WAITING_HEAD = '{\n  "version": 1,\n  "pending": "'
 BASE_FIRST = "A fix in tracked files goes on the base branch as its own commit, since the update is built from it."
@@ -177,7 +181,7 @@ def listed_names(root: Path) -> list[str]:
     return listed_with_blobs(root)
 
 
-def regular_file(path: Path) -> bool:
+def regular_file(path: str | Path) -> bool:
     try:
         return os.lstat(path).st_mode & FILE_TYPE_BITS == stat.S_IFREG
     except OSError:
@@ -187,10 +191,10 @@ def regular_file(path: Path) -> bool:
 def regular_files(
     root: Path, names: list[str] | None = None
 ) -> tuple[list[Path], list[str]]:
-    names = listed_names(root) if names is None else names
-    pairs = [(root / name, name) for name in names]
-    kept = [pair for pair in pairs if regular_file(pair[0])]
-    return [path for path, _ in kept], [name for _, name in kept]
+    names = project_names(root, listed_names(root)) if names is None else names
+    base = f"{root}/"
+    kept = [name for name in names if regular_file(base + name)]
+    return [root / name for name in kept], kept
 
 
 def repository_files(root: Path, names: list[str] | None = None) -> list[Path]:
@@ -263,14 +267,13 @@ def validate_file_sizes(
             raise ValueError(
                 "File-size exceptions require an exact existing file, reason and evidence"
             )
-    generated = generated_sources(root, names)
-    failures = []
-    for path, name in sized:
-        if name in generated or name in exceptions:
-            continue
-        lines = len(path.read_bytes().splitlines())
-        if lines > 1000:
-            failures.append(f"{name}: {lines} lines")
+    skipped = {*generated_sources(root, names), *exceptions}
+    kept = [(path, name) for path, name in sized if name not in skipped]
+    failures = [
+        f"{name}: {lines} lines"
+        for name, lines in line_counts(root, kept).items()
+        if lines > 1000
+    ]
     if failures:
         raise ValueError(
             "HE-FILE-LENGTH: Handwritten files exceed 1000 physical lines: "
@@ -464,7 +467,7 @@ def changed_packages(
     )
     if isinstance(narrowed, str):
         return narrowed
-    if narrowed == set(by_path) or names - other != installed_update_paths(root, base):
+    if narrowed == set(by_path) or (names - other) - installed_update_paths(root, base):
         return selected
     print(
         "Hard Eng update in this change matches its verified release; checking the "
@@ -538,23 +541,6 @@ def packages_for(
     return selected
 
 
-def shared_for(root: Path, shared: Group, names: set[str], base: str) -> Group:
-    """No package reads the change: documentation, and a debt record whose shared gate lines did not change, keep the secret scan alone; any other file runs every shared check."""
-    from debt import shared_names
-    from plans import is_documentation, is_plan_capture, plan_folders
-
-    folders = plan_folders(root)
-    if all(
-        is_documentation(Path(name))
-        or is_plan_capture(name, folders)
-        or is_workflow(name)
-        for name in shared_names(root, base, names)
-    ):
-        return shared_only(shared, names)
-    print("No package reads this change; running the shared checks.")
-    return shared
-
-
 def affected_groups(
     root: Path,
     groups: list[Group],
@@ -579,7 +565,7 @@ def affected_groups(
         print("Checking every package: " + selected)
         return groups
     if not selected:
-        return [shared_for(root, groups[-1], names, base)]
+        return shared_for(root, groups, names, base)
     if not dependents:
         print("Pre-push leaves dependents of changed packages to CI.")
         selected = cycle_members(packages, by_path, selected)
@@ -594,24 +580,27 @@ def affected_groups(
 def selected_services(
     root: Path, packages: list[Group], selected: set[str]
 ) -> list[Group]:
-    """Keep ancestor dependency checks and the lockfiles a Dart analyzer reads."""
+    """Keep ancestor checks, declared ancestor generators, and nested Dart lockfiles."""
     affected = []
     dart = {
         (root / g["path"]).resolve() for g in packages if g.get("language") == "dart"
     }
-    chosen = {(root / path).resolve() for path in selected}
+    chosen = [(path, (root / path).resolve()) for path in selected]
+    links = reachable([g for g in packages if "depends_on" in g])
     for group in packages:
-        here = (root / group["path"]).resolve()
-        holds = any(path.is_relative_to(here) for path in chosen)
-        nested = here in dart and any(here.is_relative_to(p) for p in chosen & dart)
-        roles = (
-            {"lockfiles", "vulnerabilities", "freshness"} if holds else {"lockfiles"}
+        here, gpath = (root / group["path"]).resolve(), group["path"]
+        anc = [p for p, rp in chosen if rp.is_relative_to(here)]
+        nested = here in dart and any(
+            here.is_relative_to(rp) for _, rp in chosen if rp in dart
         )
-        services = [gate for gate in group["checks"] if gate.get("role") in roles]
-        if group["path"] in selected:
+        roles = {"lockfiles", "vulnerabilities", "freshness"} if anc else {"lockfiles"}
+        if any(gpath in links.get(p, ()) for p in anc):
+            roles.add("generated")
+        svcs = [gate for gate in group["checks"] if gate.get("role") in roles]
+        if gpath in selected:
             affected.append(group)
-        elif (holds or nested) and services:
-            affected.append({**group, "checks": services})
+        elif (anc or nested) and svcs:
+            affected.append({**group, "checks": svcs})
     return affected
 
 
@@ -930,11 +919,12 @@ def load_groups(
     dependents: bool = True,
     starting: bool = False,
     workflow_checked: bool = False,
+    all_groups: bool = False,
 ) -> list[Group]:
     from plans import validate_documents
 
     validate_documents(root)
-    config = parse_config((root / "hard-eng.gates.json").read_text())
+    config = parse_config(kept_text(root / "hard-eng.gates.json"))
     if config.get("scan_git_history", True) is not True:
         raise ValueError(
             "HE-NO-SWITCH-OFF: The Git-history secret scan must stay on: remove scan_git_history "
@@ -949,11 +939,15 @@ def load_groups(
         from ci_jobs import load_checked_policy
 
         load_checked_policy(root, config, workflow_checked)
-    raw = listed_names(root)
+    elif (records := KEPT.get("records")) is not None:
+        records[("policy", str(root))] = None
+    raw = project_names(root, listed_names(root))
     listed, names = regular_files(root, raw)
     LISTED[root] = frozenset(raw), generated_sources(root, names)
     try:
-        return checked_groups(root, config, listed, base, dependents, starting, names)
+        return checked_groups(
+            root, config, listed, base, dependents, starting, names, all_groups
+        )
     finally:
         del LISTED[root]
 
@@ -970,6 +964,7 @@ def checked_groups(
     dependents: bool,
     starting: bool,
     names: list[str],
+    all_groups: bool = False,
 ) -> list[Group]:
     validate_file_sizes(root, config.get("file_size_exceptions", {}), (listed, names))
     groups = config_groups(config)
@@ -986,13 +981,17 @@ def checked_groups(
     for gate in config["shared"]:
         if gate.get("role") == "secrets-history":
             gate["command"] = new_commits_command(gate["command"], root, base)
-    selected = affected_groups(
-        root, groups, base, prove_update=True, dependents=dependents
-    )
-    if base is None or not any(
-        gate.get("role") == "freshness"
-        for group in selected
-        for gate in group["checks"]
+    selected = groups
+    if not all_groups:
+        selected = affected_groups(
+            root, groups, base, prove_update=True, dependents=dependents
+        )
+    if (
+        all_groups
+        or base is None
+        or not any(
+            g.get("role") == "freshness" for grp in selected for g in grp["checks"]
+        )
     ):
         return selected
     from update_gates import without_freshness_for_update

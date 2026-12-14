@@ -7,9 +7,11 @@ import json
 import math
 import re
 import socket
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+from env_config_names import ENV_DIR, PRODUCTION
 from secret_text import (
     SCHEME_RE,
     KeyPath,
@@ -18,7 +20,6 @@ from secret_text import (
     parse_url_safe,
 )
 
-ENV_DIR = "environments"
 SECRET_VALUE = "stores a secret value at"
 SECRET_KEY = "stores secret key"
 TRACKED_LOCAL_ENV = "must stay untracked and gitignored; never commit local env files"
@@ -215,7 +216,7 @@ def find_leaf(
 
 def deployed_url(root: Path, *options: set[str]) -> str | None:
     """The first matching http(s) URL in the deployed environment's file, then in staging's."""
-    for name in ("production", "staging"):
+    for name in (PRODUCTION, "staging"):
         try:
             data = json.loads((root / ENV_DIR / f"{name}.json").read_text())
         except (OSError, ValueError):
@@ -372,3 +373,77 @@ def is_isolating_key(key_path: KeyPath) -> bool:
     if len(words) >= 2 and "".join(words[-2:]) in ISOLATING_KEY_COMPOUNDS:
         return True
     return words[-1:] == ["domain"]
+
+
+def _batch_base_blobs(
+    root: Path, base: str, paths: list[str]
+) -> tuple[set[str], dict[str, str]]:
+    import subprocess
+
+    payload = "".join(f"{base}:{path}\n" for path in paths).encode()
+    done = subprocess.run(
+        ["git", "-c", "core.fsmonitor=", "cat-file", "--batch"],
+        cwd=root,
+        input=payload,
+        capture_output=True,
+        check=True,
+    )
+    out = done.stdout
+    pos = 0
+    present: set[str] = set()
+    decoded: dict[str, str] = {}
+    for path in paths:
+        end = out.index(b"\n", pos)
+        header = out[pos:end].decode("utf-8", errors="replace")
+        pos = end + 1
+        if header.endswith(" missing"):
+            continue
+        parts = header.rsplit(" ", 2)
+        size = int(parts[2])
+        raw = out[pos : pos + size]
+        pos += size + 1
+        if parts[1] == "blob":
+            present.add(path)
+            try:
+                decoded[path] = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+    return present, decoded
+
+
+def load_base_envs(
+    root: Path,
+    base: str,
+    paths: list[str],
+    valid_stem: Callable[[str], object],
+) -> tuple[set[str], dict[str, FlatEnv]]:
+    """Read and parse valid `environments/<name>.json` blobs from `base` in one git cat-file call."""
+    present, decoded = _batch_base_blobs(root, base, paths)
+    parsed: dict[str, FlatEnv] = {}
+    for path, text in sorted(decoded.items()):
+        stem = PurePosixPath(path).stem
+        if valid_stem(stem):
+            data, _ = load_env_json(path, text)
+            if data is not None:
+                parsed[stem] = flatten_json(data)
+    return present, parsed
+
+
+SCHEMA_SUFFIX = ".schema.json"
+
+
+def is_schema_file(name: str) -> bool:
+    base = PurePosixPath(name).name.lower()
+    return base == "schema.json" or base.endswith(SCHEMA_SUFFIX)
+
+
+def env_json_files(names: list[str]) -> list[str]:
+    """Direct `environments/*.json` files (excluding schemas)."""
+    return sorted(
+        name
+        for name in names
+        if name.startswith(f"{ENV_DIR}/")
+        and name.count("/") == 1
+        and name.endswith(".json")
+        and not is_schema_file(name)
+    )
