@@ -17,8 +17,9 @@ from update_runner import (
     UPDATE_BRANCH,
     UPDATE_COMMAND,
     UPDATE_REF,
-    branch_current,
+    UPDATE_SUBJECT,
     candidate_worktree,
+    current_commits,
     fetch_base,
     installed_revision,
     landed,
@@ -76,7 +77,7 @@ def open_pull(root: Path) -> dict[str, JsonValue] | None:
             "--state",
             "open",
             "--json",
-            "url,title,statusCheckRollup,headRefOid,isCrossRepository,mergeStateStatus",
+            "url,title,statusCheckRollup,headRefOid,isCrossRepository,mergeStateStatus,baseRefName",
         )
     )
     if not isinstance(rows, list):
@@ -105,13 +106,18 @@ def judged_runs(entries: list[dict[str, JsonValue]]) -> list[dict[str, JsonValue
     ]
 
 
-def check_state(pull: dict[str, JsonValue], required: list[str] | None = None) -> str:
+def rollup_entries(pull: dict[str, JsonValue]) -> list[dict[str, JsonValue]]:
     rollup = pull.get("statusCheckRollup")
-    entries: list[dict[str, JsonValue]] = []
-    for item in rollup if isinstance(rollup, list) else []:
-        if isinstance(item, dict):
-            entries.append(item)
-    entries = judged_runs(entries)
+    entries = (
+        [item for item in rollup if isinstance(item, dict)]
+        if isinstance(rollup, list)
+        else []
+    )
+    return judged_runs(entries)
+
+
+def check_state(pull: dict[str, JsonValue], required: list[str] | None = None) -> str:
+    entries = rollup_entries(pull)
     if any((e.get("conclusion") or e.get("state")) in FAILED for e in entries):
         return "failing"
     named = entries
@@ -148,8 +154,8 @@ def branch_worktree(root: Path) -> Path | None:
     return None
 
 
-def unfinished_update(root: Path, tip: str) -> bool:
-    """Uncommitted edits in the update branch's worktree, or fixes beyond the update commit, are someone's work."""
+def unfinished_update(root: Path, tip: str, own_only: bool = False) -> bool:
+    """Uncommitted edits in the update branch's worktree, or fixes beyond the update commit, are someone's work; with `own_only`, only a commit that the update did not write and no other branch holds is."""
     worktree = branch_worktree(root)
     if (
         worktree is not None
@@ -159,7 +165,27 @@ def unfinished_update(root: Path, tip: str) -> bool:
         )
     ):
         return True
-    span = f"{tip}...refs/heads/{UPDATE_BRANCH}"
+    branch = f"refs/heads/{UPDATE_BRANCH}"
+    span = f"{tip}...{branch}"
+    if own_only:
+        listing = git_lines(
+            root,
+            "log",
+            "--right-only",
+            "--cherry-pick",
+            "--format=%x01%h%x1f%s",
+            "--name-only",
+            span,
+            "--not",
+            f"--exclude={UPDATE_BRANCH}",
+            "--branches",
+            f"--exclude=origin/{UPDATE_BRANCH}",
+            "--remotes",
+        )
+        commits = generated_commits(listing or [])
+        if all(generated(subject, files) for _, subject, files in commits):
+            return False
+        return not landed(root, tip, branch)
     ahead = subprocess.run(
         ["git", "rev-list", "--count", "--right-only", "--cherry-pick", span],
         cwd=root,
@@ -169,7 +195,7 @@ def unfinished_update(root: Path, tip: str) -> bool:
     )
     if ahead.returncode != 0 or int(ahead.stdout) <= 1:
         return False
-    return not landed(root, tip, f"refs/heads/{UPDATE_BRANCH}")
+    return not landed(root, tip, branch)
 
 
 def merged_update(root: Path, tip: str) -> bool:
@@ -186,66 +212,42 @@ def merged_update(root: Path, tip: str) -> bool:
     return ahead == ["0"] or landed(root, tip, branch)
 
 
-LOAD_CHECK = """
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import debt
-from gate_config import load_groups
-try:
-    load_groups(Path(sys.argv[2]))
-    debt.load(Path(sys.argv[2]))
-except (OSError, ValueError, TypeError, KeyError) as error:
-    sys.exit(str(error))
-"""
+def tip_refusal(root: Path, base: str) -> tuple[str | None, str | None, bool]:
+    """The new release's load refusal on the update branch tip, its debt file text (empty when absent), and whether the candidate flags stale env debt."""
+    from debt_update import load_tip
 
-
-def load_refusal(tree: Path) -> str | None:
-    from tool_setup import yaml_python
-
-    result = subprocess.run(
-        yaml_python("-I", "-c", LOAD_CHECK, str(tree / ".hooks"), str(tree)),
-        cwd=tree,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
-    if result.returncode:
-        shown = result.stderr.strip()
-        if shown.startswith("Traceback"):
-            shown = shown.splitlines()[-1]
-        return shown or f"exit {result.returncode}"
-    return None
-
-
-def tip_refusal(root: Path) -> tuple[str | None, bool]:
-    """The new release's load refusal on the update branch tip, and whether that tip holds the waiting mark, from one fixed-size read."""
-    with candidate_worktree(root, f"refs/heads/{UPDATE_BRANCH}") as tip:
-        mark, head = tip / DEBT_FILE, b""
-        if mark.is_file():
-            with mark.open("rb") as handle:
-                head = handle.read(len(WAITING_HEAD))
-        return load_refusal(tip), head == WAITING_HEAD.encode()
+    branch = f"refs/heads/{UPDATE_BRANCH}"
+    with candidate_worktree(root, branch) as tip:
+        mark = tip / DEBT_FILE
+        text = (
+            mark.read_text(encoding="utf-8", errors="replace") if mark.is_file() else ""
+        )
+        stale_args = (
+            (root, branch, base) if text and not text.startswith(WAITING_HEAD) else None
+        )
+        refusal, stale = load_tip(tip, stale_args)
+        return refusal, text, stale
 
 
 def fix_steps(root: Path) -> str:
     base = update_base(root)
     if git_lines(root, "cat-file", "-e", f"origin/{base}:{DEBT_FILE}") is None:
         return (
-            f"{base} holds no {DEBT_FILE} yet, so the first record refuses a fix beside the "
-            f"update: fix the checks on {base}. {BASE_FIRST} Then run `{UPDATE_COMMAND}` again."
+            f"{base} holds no {DEBT_FILE} yet, so the first record refuses most fixes beside "
+            f"the update (only `environments/*.json` fixes for HE-ENV-CONFIG and their plan may "
+            f"be committed on {UPDATE_BRANCH}): fix other checks on {base}. {BASE_FIRST} Then run `{UPDATE_COMMAND}` again."
         )
-    existing = branch_worktree(root)
-    if existing is not None:
-        where = f"in {existing}"
-    else:
-        path = root.parent / f"{root.name}-hard-eng-update"
-        where = f"in its own worktree (`git worktree add {path} {UPDATE_BRANCH}`)"
+    where = (
+        f"in {existing}"
+        if (existing := branch_worktree(root)) is not None
+        else f"in its own worktree (`git worktree add {root.parent / f'{root.name}-hard-eng-update'} {UPDATE_BRANCH}`)"
+    )
     return (
-        f"Fix its checks on branch {UPDATE_BRANCH} {where}, commit there, then run "
-        f"`{UPDATE_COMMAND}` from that worktree to push the fix. Once it merges, the next update "
-        "detaches that worktree when it is clean, so the branch can move."
+        f"Fix its checks on branch {UPDATE_BRANCH} {where}, commit there, then run `{UPDATE_COMMAND}` "
+        f"from that worktree to push the fix. Clean non-schema `environments/*.json` fixes for HE-ENV-CONFIG "
+        f"and their plan keep existing {DEBT_FILE} schedules uncounted; fix other checks on {base} first "
+        f"(or they count against {DEBT_FILE}). Once it merges, the next update detaches that worktree "
+        "when it is clean, so the branch can move."
     )
 
 
@@ -364,6 +366,35 @@ def refusal(commits: list[tuple[str, str]]) -> str:
     )
 
 
+def revision_follows(revision: str, reference: str) -> bool:
+    """Whether upstream's history puts revision after reference."""
+    import tempfile
+
+    from update import REPOSITORY
+
+    with tempfile.TemporaryDirectory(prefix="hard-eng-update-") as temporary:
+        subprocess.run(
+            [
+                "git",
+                "clone",
+                "--quiet",
+                "--bare",
+                "--filter=blob:none",
+                REPOSITORY,
+                temporary,
+            ],
+            check=True,
+            timeout=120,
+        )
+        ordered = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", reference, revision],
+            cwd=temporary,
+            check=False,
+            timeout=30,
+        )
+    return revision != reference and ordered.returncode == 0
+
+
 def generated(subject: str, files: list[str]) -> bool:
     """A commit that the update writes: the one that moves the release marker, or the repair."""
     return SOURCE_FILE in files or subject == REPAIR_SUBJECT
@@ -385,6 +416,23 @@ def branch_commits(
         f"{tip}...{branch}",
     )
     return generated_commits(listing or [])
+
+
+def project_setup_edit(root: Path, base: str, names: set[str]) -> bool:
+    """Whether a commit since base that no update wrote changes a file that setup writes and the release does not install, so the change mixes project work with the update; no scan runs when a file setup never writes already makes it mixed, which the update proof finds by path."""
+    from local_edits import setup_may_write
+    from update import maybe_installed
+
+    rest = {name for name in names if not maybe_installed(name)}
+    if not rest or not all(map(setup_may_write, rest)):
+        return False
+    listing = ["log", "--format=%x01%H%x1f%s", "--name-only", f"{base}..HEAD"]
+    return any(
+        not subject.startswith(UPDATE_SUBJECT)
+        and subject != REPAIR_SUBJECT
+        and bool(rest & set(files))
+        for _, subject, files in generated_commits(git_lines(root, *listing) or [])
+    )
 
 
 def newest_generated(commits: list[tuple[str, str, list[str]]]) -> int:
@@ -553,8 +601,6 @@ def update_lease(root: Path, base: str, remote: str) -> str | None:
     if strays:
         print(refusal(strays))
         return None
-    from update import revision_follows
-
     theirs = revision_at(root, remote)
     ours = revision_at(root, f"refs/heads/{UPDATE_BRANCH}")
     if theirs and ours and revision_follows(theirs, ours):
@@ -591,44 +637,39 @@ def scan_update(root: Path, branch: str, timeout: float) -> bool:
     return True
 
 
-def record_waiting(root: Path) -> bool:
-    """Scan with the new release when the update branch holds the waiting mark, and fold the record into the commit that wrote the mark; False leaves the branch as it was."""
+def record_waiting(root: Path, text: str | None = None, *, stale: bool = False) -> bool:
+    """Scan with the new release when the update branch holds the waiting mark or stale env debt, and commit the record; False leaves the branch as it was."""
     branch = f"refs/heads/{UPDATE_BRANCH}"
-    shown = git_lines(root, "show", f"{branch}:{DEBT_FILE}")
-    if shown is None or not "\n".join(shown).startswith(WAITING_HEAD):
+    if text is None:
+        text = "\n".join(git_lines(root, "show", f"{branch}:{DEBT_FILE}") or [])
+    waiting = text.startswith(WAITING_HEAD)
+    if not text or not (waiting or stale):
         return True
-    tip = (git_lines(root, "rev-parse", branch) or [""])[0]
-    generated = SOURCE_FILE in (
-        git_lines(root, "diff-tree", "--no-commit-id", "--name-only", "-r", tip) or []
-    )
-    folding = ["--amend", "--no-edit"] if generated else ["-m", RECORD_SUBJECT]
-    worktree = branch_worktree(root)
-    if worktree is not None and not worktree.is_dir():
-        worktree = None
+    worktree = found if (found := branch_worktree(root)) and found.is_dir() else None
     if worktree is not None and git_lines(worktree, "status", "--porcelain") != []:
         print(
             f"{worktree} holds uncommitted changes on {UPDATE_BRANCH}, so the old findings were not "
-            f"recorded and {UPDATE_BRANCH} was not pushed. Commit or remove them, then run "
-            f"`{UPDATE_COMMAND}` again."
+            f"recorded and {UPDATE_BRANCH} was not pushed. Commit or remove them, then run `{UPDATE_COMMAND}` again."
         )
         return False
-    with (
-        nullcontext(worktree)
-        if worktree is not None
-        else candidate_worktree(root, branch)
-    ) as tree:
+    tip = (git_lines(root, "rev-parse", branch) or [""])[0]
+    files = (
+        git_lines(root, "diff-tree", "--no-commit-id", "--name-only", "-r", tip) or []
+    )
+    folding = (
+        ["--amend", "--no-edit"] if SOURCE_FILE in files else ["-m", RECORD_SUBJECT]
+    )
+    ctx = nullcontext(worktree) if worktree else candidate_worktree(root, branch)
+    with ctx as tree:
         if not scan_update(tree, UPDATE_BRANCH, UPDATE_SCAN_SECONDS):
             return False
+        if not git_lines(tree, "status", "--porcelain", "--", DEBT_FILE):
+            return not waiting
         subprocess.run(["git", "add", "-A", "--", DEBT_FILE], cwd=tree, check=True)
-        done = subprocess.run(
-            ["git", "commit", "--quiet", *folding, "--only", "--", DEBT_FILE],
-            cwd=tree,
-            check=False,
-        )
-        if done.returncode:
+        cmd = ["git", "commit", "--quiet", *folding, "--only", "--", DEBT_FILE]
+        if code := subprocess.run(cmd, cwd=tree, check=False).returncode:
             print(
-                f"The commit of the recorded {DEBT_FILE} failed (exit {done.returncode}); "
-                f"{UPDATE_BRANCH} was not pushed."
+                f"The commit of the recorded {DEBT_FILE} failed (exit {code}); {UPDATE_BRANCH} was not pushed."
             )
             return False
         folded = (git_lines(tree, "rev-parse", "HEAD") or [""])[0]
@@ -644,14 +685,16 @@ def record_waiting(root: Path) -> bool:
 
 
 def push_lease(root: Path, base: str, check_tip: bool) -> tuple[str | None, bool]:
-    refusal, marked = tip_refusal(root) if check_tip else (None, True)
+    refusal, debt_text, stale = (
+        tip_refusal(root, base) if check_tip else (None, None, False)
+    )
     if refusal is not None:
         print(
             f"The new release cannot load the checks of this project on {UPDATE_BRANCH}: "
             f"{refusal}. {fix_steps(root)}"
         )
         return None, False
-    if marked and not record_waiting(root):
+    if debt_text != "" and not record_waiting(root, debt_text, stale=stale):
         return None, False
     return replaceable_remote(root, base)
 
@@ -731,7 +774,7 @@ def pushed_from(
     options: list[str] | None = None,
 ) -> tuple[bool, bool]:
     """Push the update branch with the given git options, showing each line as it comes; say whether it passed and whether the pre-push check named a signal stop."""
-    from ship_actions import STOP_MARK
+    from push_text import STOP_MARK
 
     push = subprocess.Popen(
         ["git", *(options or []), "push", expected, "origin", UPDATE_BRANCH],
@@ -773,38 +816,36 @@ def publish(root: Path, merge: bool = True) -> int:
     wait_for_running_update(root)
     base = update_base(root)
     tip = fetch_base(root, base)
-    current = revision_at(root, tip)
-    revision = revision_at(root, f"refs/heads/{UPDATE_BRANCH}")
+    current, revision = revision_at(root, tip), revision_at(root, UPDATE_REF)
+    listed: list[tuple[str, str, list[str]]] | None = None
     if (
         revision is None
         or (revision == current and merged_update(root, tip))
         or (
             revision != current
             and not unfinished_update(root, tip)
-            and not branch_current(root, tip)
+            and (listed := current_commits(root, tip)) is None
         )
     ):
         outcome = locked_update(root)
         print(outcome)
         if outcome.startswith("Hard Eng update failed"):
             return 1
-        revision = revision_at(root, f"refs/heads/{UPDATE_BRANCH}")
+        revision = revision_at(root, UPDATE_REF)
         if revision is not None and not (
-            unfinished_update(root, tip) or branch_current(root, tip)
+            unfinished_update(root, tip)
+            or (listed := current_commits(root, tip)) is not None
         ):
             revision = None
-    branch = f"refs/heads/{UPDATE_BRANCH}"
-    listed = branch_commits(root, tip, branch, "--cherry-mark")
+    if listed is None:
+        listed = branch_commits(root, tip, UPDATE_REF, "--cherry-mark")
     subjects = [subject for line, subject, _ in listed if not line.startswith("=")]
     # A merged repair is neither built on the current base nor still open.
     repair = (
         revision == current
         and REPAIR_SUBJECT in subjects
-        and not landed(root, tip, branch)
-        and (
-            git_lines(root, "merge-base", "--is-ancestor", tip, branch) is not None
-            or _has_open_update(root, base)
-        )
+        and not landed(root, tip, UPDATE_REF)
+        and (holds(root, tip, UPDATE_REF) or _has_open_update(root, base))
     )
     if revision is None or (revision == current and not repair):
         print(
@@ -819,14 +860,14 @@ def publish(root: Path, merge: bool = True) -> int:
         return 1
     if not (
         fetched
-        and [lease] == git_lines(root, "rev-parse", branch)
+        and [lease] == git_lines(root, "rev-parse", UPDATE_REF)
         and pushes_to_fetch_url(root)
     ):
-        expected = f"--force-with-lease=refs/heads/{UPDATE_BRANCH}:{lease}"
+        expected = f"--force-with-lease={UPDATE_REF}:{lease}"
         pushed_ok, stopped = push_lines(root, expected)
         if not pushed_ok:
             return failed_push(root, stopped)
-    title = REPAIR_TITLE if repair else f"Update Hard Eng to {revision[:12]}"
+    title = REPAIR_TITLE if repair else f"{UPDATE_SUBJECT}{revision[:12]}"
     return _publish_pull_request(root, base, title, merge)
 
 

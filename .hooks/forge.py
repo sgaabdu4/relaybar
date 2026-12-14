@@ -11,10 +11,14 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from time import sleep
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from urllib.parse import quote, urlparse
 
 from gate_config import JsonValue
+from project_files import is_gitlab_ci
+
+if TYPE_CHECKING:
+    from shipping import ShippingError
 
 SEGMENT = re.compile(r"^[A-Za-z0-9_.-]+$")
 SCP_REMOTE = re.compile(r"^[^@\s/:]+@([^:\s/]+):(.+)$")
@@ -33,12 +37,14 @@ READ_TRIES = 5
 READ_WAIT_SECONDS = 300.0
 READ_BACKOFF_SECONDS = 10.0
 _GIVEN_UP: list[str] = []
+NO_TOKEN = "No token found"
+_SIGNED_OUT: dict[tuple[str, str | None], str] = {}
 
 
 def valid_project_path(raw: str) -> str | None:
     """Validate an owner/repo or group/subgroup/project path without .git."""
     cleaned = raw.strip("/").removesuffix(".git")
-    parts = cleaned.split("/") if cleaned else []
+    parts: list[str] = cleaned.split("/") if cleaned else []
     if len(parts) < 2:
         return None
     if any(
@@ -95,16 +101,8 @@ def is_gitlab_host(host: str) -> bool:
     return lower == "gitlab.com" or lower.startswith("gitlab.") or ".gitlab." in lower
 
 
-def is_gitlab_ci() -> bool:
-    return os.environ.get("GITLAB_CI") == "true"
-
-
 def is_gitlab_only() -> bool:
     return is_gitlab_ci() and os.environ.get("GITHUB_ACTIONS") != "true"
-
-
-def is_ci_env() -> bool:
-    return os.environ.get("GITHUB_ACTIONS") == "true" or is_gitlab_ci()
 
 
 def remote_origin_url(root: Path) -> str:
@@ -215,6 +213,24 @@ def gitlab_origin(remote_url: str) -> tuple[str, str]:
     return parsed[1], parsed[2].lower()
 
 
+def pr_address(root: Path, pr: str) -> str:
+    """The URL of a PR or MR given by URL or by its number on origin."""
+    if not pr.isdecimal():
+        return pr
+    from shipping import git, origin_repository
+
+    remote = git(root, "remote", "get-url", "origin").strip()
+    host = (parse_remote_url(remote) or ("", "", ""))[1]
+    forge = configured_forge(root)
+    if forge is None and (is_github_host(host) or is_gitlab_host(host)):
+        forge = "gitlab" if is_gitlab_host(host) else "github"
+    if (forge or detect_forge(root)) == "gitlab":
+        host, project = gitlab_origin(remote)
+        return f"https://{host}/{project}/-/merge_requests/{pr}"
+
+    return f"https://github.com/{origin_repository(remote)}/pull/{pr}"
+
+
 def project_api_path(project: str) -> str:
     return quote(project, safe="")
 
@@ -230,12 +246,51 @@ def glab_repo_arg(host: str, project: str) -> str:
     return project if ":" in host else f"{host}/{project}"
 
 
+def glab_host_args(hostname: str | None) -> list[str]:
+    return ["--hostname", hostname] if hostname and ":" not in hostname else []
+
+
+def signed_out(root: Path, hostname: str | None) -> str:
+    """After a failed glab call: a hint when glab has no token for the host, from one `glab auth status` per project and host."""
+    key = (str(root), hostname)
+    if key not in _SIGNED_OUT:
+        try:
+            status = subprocess.run(
+                ["glab", "auth", "status", *glab_host_args(hostname)],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=glab_host_env(hostname),
+                check=False,
+            ).stderr
+        except (OSError, subprocess.SubprocessError):
+            status = ""
+        _SIGNED_OUT[key] = (
+            f". glab is signed out of {hostname or 'this GitLab host'}: set GITLAB_TOKEN to an access token for it"
+            if NO_TOKEN in status
+            else ""
+        )
+    return _SIGNED_OUT[key]
+
+
+def glab_failure(root: Path, hostname: str | None, message: str) -> ShippingError:
+    """A failed glab call; a rate limit gets the sign-in hint only once its reads give up, so a read that waits and then passes runs no status check."""
+    from shipping import ShippingError
+
+    hint = "" if RATE_LIMITED.search(message) else signed_out(root, hostname)
+    return ShippingError(message + hint)
+
+
 def glab(
     root: Path, *args: str, hostname: str | None = None, timeout: float = 30.0
 ) -> str:
-    from shipping import _run
+    from shipping import ShippingError, _run
 
-    return _run(root, "glab", args, timeout, env=glab_host_env(hostname))
+    try:
+        return _run(root, "glab", args, timeout, env=glab_host_env(hostname))
+    except ShippingError as error:
+        raise glab_failure(root, hostname, str(error)) from error
 
 
 def rate_limit_wait(message: str, tries: int) -> float | None:
@@ -248,7 +303,7 @@ def rate_limit_wait(message: str, tries: int) -> float | None:
     return READ_BACKOFF_SECONDS * 2 ** (tries - 1)
 
 
-def glab_read[T](read: Callable[[], T]) -> T:
+def glab_read[T](read: Callable[[], T], root: Path, hostname: str | None) -> T:
     """Run one GitLab read; a rate limit waits and reads again, at most READ_TRIES tries and READ_WAIT_SECONDS of waiting. Once one read gives up, every later refusal of the process fails with its error."""
     from shipping import ShippingError
 
@@ -266,6 +321,7 @@ def glab_read[T](read: Callable[[], T]) -> T:
             if tries >= READ_TRIES or waited + wait > READ_WAIT_SECONDS:
                 _GIVEN_UP.append(
                     f"{error}; waited {waited:g} seconds over {tries} tries"
+                    + signed_out(root, hostname)
                 )
                 raise ShippingError(_GIVEN_UP[0]) from error
             sleep(wait)
@@ -280,15 +336,14 @@ def glab_api(
     paginate: bool = False,
     extra: tuple[str, ...] = (),
 ) -> str:
-    host_args = ["--hostname", hostname] if hostname and ":" not in hostname else []
     args = [
         "api",
-        *host_args,
+        *glab_host_args(hostname),
         *(["--paginate"] if paginate else []),
         *extra,
         endpoint,
     ]
-    return glab_read(lambda: glab(root, *args, hostname=hostname))
+    return glab_read(lambda: glab(root, *args, hostname=hostname), root, hostname)
 
 
 def parse_paginated_json(text: str, description: str) -> list[dict[str, JsonValue]]:
@@ -331,9 +386,9 @@ def _ci_api_candidates() -> tuple[str, list[dict[str, str]]] | None:
     return (base, headers_list) if headers_list else None
 
 
-def _ci_api_request(
+def _ci_api_bytes_request(
     url: str, headers: dict[str, str], description: str
-) -> tuple[str, str]:
+) -> tuple[bytes, str]:
     import http.client
 
     import https_open
@@ -342,7 +397,7 @@ def _ci_api_request(
     req = urllib.request.Request(url, headers=headers)
     try:
         with https_open.open_https(req, timeout=30) as resp:
-            body = resp.read().decode("utf-8")
+            body = resp.read()
             next_page = (resp.headers.get("X-Next-Page") or "").strip()
             return body, next_page
     except (OSError, ValueError, http.client.HTTPException) as error:
@@ -351,19 +406,38 @@ def _ci_api_request(
         ) from error
 
 
-def _ci_api_request_with_fallback(
+def _ci_api_bytes_with_fallback(
     url: str, candidates: list[dict[str, str]], description: str
-) -> tuple[str, str]:
+) -> tuple[bytes, str]:
     from shipping import ShippingError
 
     last_error: ShippingError | None = None
     for headers in candidates:
         try:
-            return _ci_api_request(url, headers, description)
+            return _ci_api_bytes_request(url, headers, description)
         except ShippingError as error:
             last_error = error
     assert last_error is not None
     raise last_error
+
+
+def _ci_api_request_with_fallback(
+    url: str, candidates: list[dict[str, str]], description: str
+) -> tuple[str, str]:
+    body, next_page = _ci_api_bytes_with_fallback(url, candidates, description)
+    return body.decode("utf-8"), next_page
+
+
+def gitlab_ci_api_bytes(endpoint: str, description: str) -> bytes | None:
+    """Fetch binary bytes directly via CI_API_V4_URL + GITLAB_TOKEN/CI_JOB_TOKEN when configured."""
+    cfg = _ci_api_candidates()
+    if cfg is None:
+        return None
+    base, candidates = cfg
+    body, _ = _ci_api_bytes_with_fallback(
+        f"{base}/{endpoint.lstrip('/')}", candidates, description
+    )
+    return body
 
 
 def gitlab_ci_api_json(endpoint: str, description: str) -> JsonValue | None:
@@ -449,14 +523,43 @@ def glab_api_items(
 
 
 def release_branch(root: Path) -> str:
-    """The remote's default branch as this clone last saw it, else as the GitHub Actions event payload records it, since a CI checkout has no origin/HEAD; no network call."""
-    from plans import origin_default
-
-    if name := origin_default(root):
+    """The remote's default branch as this clone's origin/HEAD file records it, else as CI records it, since a CI checkout has no origin/HEAD, else as git reads it from a reftable clone, which keeps no such file; no network call."""
+    if name := seen_default(root):
         return name
     try:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         name = event["repository"]["default_branch"]
     except (KeyError, OSError, TypeError, ValueError):
-        return ""
+        if gitlab := os.environ.get("CI_DEFAULT_BRANCH", "") if is_gitlab_ci() else "":
+            return gitlab
+        if not reftable(root):
+            return ""
+        from plans import origin_default
+
+        return origin_default(root)
     return name if isinstance(name, str) else ""
+
+
+def reftable(root: Path) -> bool:
+    try:
+        return (common_folder(root) / "reftable").is_dir()
+    except (OSError, IndexError):
+        return False
+
+
+def common_folder(root: Path) -> Path:
+    from project_files import git_folder
+
+    folder = git_folder(root)
+    common = folder / "commondir"
+    return folder / common.read_text().strip() if common.is_file() else folder
+
+
+def seen_default(root: Path) -> str:
+    """The branch that the clone's `refs/remotes/origin/HEAD` file names, read with no process start; empty when the file is missing."""
+    mark = "ref: refs/remotes/origin/"
+    try:
+        head = (common_folder(root) / "refs/remotes/origin/HEAD").read_text().strip()
+    except (OSError, IndexError):
+        return ""
+    return head.removeprefix(mark) if head.startswith(mark) else ""

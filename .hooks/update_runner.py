@@ -11,9 +11,12 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
 from gate_config import BASE_FIRST, SOURCE_FILE
+
+if TYPE_CHECKING:
+    from argparse import Namespace
 
 RESULT_FILE = ".hard-eng/update-result.txt"
 LOG_FILE = ".hard-eng/update.log"
@@ -28,6 +31,7 @@ UPDATE_BRANCH = "hard-eng/update"
 UPDATE_REF = f"refs/heads/{UPDATE_BRANCH}"
 UPDATE_COMMAND = "python3 .hooks/hard-eng.py update-pr"
 REPAIR_SUBJECT = "Install Hard Eng"
+UPDATE_SUBJECT = "Update Hard Eng to "
 NOT_PUBLISHED = "Hard Eng updates start after the Hard Eng install is on the base branch of a remote."
 CI_STEP = "CI setup pending: add a `shipping` block with the project's checks and a measured ci_seconds budget to hard-eng.gates.json and merge it to the base branch, then rerun setup"
 HEX_REVISION = re.compile(r"[0-9a-f]{40}")
@@ -163,12 +167,12 @@ def freshness_note(root: Path) -> str:
         result = last_result(root)
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
         return f"Hard Eng freshness unknown: {error}."
-    if NOT_PUBLISHED in result:
+    first, _, rest = result.partition("\n")
+    if NOT_PUBLISHED in first:
         return NOT_PUBLISHED
     if result == "none recorded yet":
         return "Hard Eng freshness unknown: no update result yet."
-    if "failed" in result:
-        first, _, rest = result.partition("\n")
+    if "failed" in first:
         more = f" (the rest is in {RESULT_FILE})" if rest else ""
         return f"Scaffold may be stale. Last Hard Eng update: {first}{more}"
     return ""
@@ -337,7 +341,7 @@ def commit_update(
     write_changes(root, changes)
     keep_copy_mode(root, names)
     subprocess.run(["git", "add", "--force", "--", *names], cwd=root, check=True)
-    git_commit(root, names, changes, f"Update Hard Eng to {revision}")
+    git_commit(root, names, changes, f"{UPDATE_SUBJECT}{revision}")
 
 
 def uv_run(source: Path) -> list[str]:
@@ -363,7 +367,9 @@ def exclusive(handle: TextIO) -> bool:
     return True
 
 
-def locked_update(root: Path, repair: bool = False) -> str:
+def locked_update(
+    root: Path, repair: bool = False, *, take_update: bool = False
+) -> str:
     if (blocker := update_blocker(root)) is not None:
         return blocker
     with lock_file(root).open("a") as handle:
@@ -376,7 +382,7 @@ def locked_update(root: Path, repair: bool = False) -> str:
 
         remove_stale_candidates(root)
         try:
-            outcome = prepare_update(root, repair)
+            outcome = prepare_update(root, repair, take_update=take_update)
         except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
             if repair:
                 record_result(root, failed_update(error))
@@ -462,11 +468,12 @@ def lookup_failure(
 
 
 def update_base(root: Path) -> str:
-    from debt_change import default_branch_base
+    from debt_change import default_branch, recorded_default
 
-    if base := default_branch_base(root):
+    seen, base = default_branch(root)
+    if base:
         return base
-    if (
+    if not seen and (
         subprocess.run(
             ["git", "remote", "get-url", "origin"],
             cwd=root,
@@ -488,7 +495,8 @@ def update_base(root: Path) -> str:
         raise lookup_failure(found)
     for line in found.stdout.splitlines():
         if line.startswith("ref: refs/heads/"):
-            return line.partition("\t")[0].removeprefix("ref: refs/heads/")
+            default = line.partition("\t")[0].removeprefix("ref: refs/heads/")
+            return default if seen else recorded_default(root, default)
     return "main"
 
 
@@ -609,12 +617,28 @@ def repair_checkout(root: Path, previous: str) -> str:
         changes[GATES_FILE] = (
             None if waits == (root / GATES_FILE).read_text() else waits
         )
+    from ci_mise_cache import is_caller_permission_migration
+
+    def _checkout_writable(name: str, content: str) -> bool:
+        target = root / name
+        if name == GATES_FILE or (not target.exists() and not target.is_symlink()):
+            return True
+        return (
+            update.is_sibling_workflow(name)
+            and target.is_file()
+            and not target.is_symlink()
+            and update.contained(root, target)
+            and is_caller_permission_migration(
+                target.read_text(errors="replace"), content
+            )
+        )
+
     written = {
         name: content
         for name, content in sorted(changes.items())
         if content is not None
         and not update.maybe_installed(name)
-        and (name == GATES_FILE or not (root / name).exists())
+        and _checkout_writable(name, content)
     }
     for name, content in written.items():
         update.replace_file(root / name, content.encode())
@@ -639,7 +663,9 @@ def failure_kind(error: Exception) -> type[Exception]:
     return ValueError
 
 
-def prepare_update(root: Path, repair: bool = False) -> str:
+def prepare_update(
+    root: Path, repair: bool = False, *, take_update: bool = False
+) -> str:
     """Build the update as one commit on its own branch from the remote base; it first undoes what earlier reruns left in the main hooks folder."""
     from stale_updates import settle_worktree_hook
 
@@ -653,12 +679,13 @@ def prepare_update(root: Path, repair: bool = False) -> str:
         base = update_base(root)
         if not published(root, base):
             return f"{NOT_PUBLISHED} {note}".strip()
-        built = build_update(root, base, repair)
+        built = build_update(root, base, repair, take_update=take_update)
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
         if not note:
             raise
         raise failure_kind(error)(f"{str(error).rstrip('.')}. {note}") from error
-    return f"{built} {note}".strip()
+    head, sep, tail = built.partition("\n")
+    return f"{head} {note}".strip() + sep + tail
 
 
 def free_step(root: Path, worktree: Path) -> str:
@@ -749,7 +776,9 @@ def detached_merged_update(root: Path, worktree: Path, tip: str) -> bool:
     return done.returncode == 0
 
 
-def build_update(root: Path, base: str, repair: bool) -> str:
+def build_update(
+    root: Path, base: str, repair: bool, *, take_update: bool = False
+) -> str:
     from hook_chain import use_own_hooks
     from update import update
     from update_pr import branch_worktree, unfinished_update
@@ -758,13 +787,14 @@ def build_update(root: Path, base: str, repair: bool) -> str:
     if update_blocker(root) is None and revision_at(root, tip) is None:
         return NOT_PUBLISHED
     expected = update_branch_tip(root)
-    if unfinished_update(root, tip):
-        return (
-            f"Hard Eng update branch {UPDATE_BRANCH} holds unfinished work; finish it with "
-            f"`{UPDATE_COMMAND}` before a newer update is prepared."
-        )
+    if unfinished_update(root, tip, own_only=True):
+        from update_notices import UNFINISHED
+
+        return UNFINISHED
     if branch_current(root, tip):
-        return ready_message(revision_at(root, f"refs/heads/{UPDATE_BRANCH}") or "")
+        ready = ready_message(revision_at(root, f"refs/heads/{UPDATE_BRANCH}") or "")
+        first, sep, tail = last_result(root).partition("\n")
+        return ready + sep + tail if sep and ready in first else ready
     if (worktree := branch_worktree(root)) is not None and not detached_merged_update(
         root, worktree, tip
     ):
@@ -778,88 +808,59 @@ def build_update(root: Path, base: str, repair: bool) -> str:
         for name in LOCAL_INPUTS:
             if (candidate / name).is_symlink():
                 (candidate / name).unlink()
-        outcome = update(candidate, repair, remember=None if repair else root)
+        outcome = update(
+            candidate,
+            repair,
+            remember=None if (repair or take_update) else root,
+            take_update=take_update,
+        )
         revision = installed_revision(candidate)
         landed = built_commit(candidate, tip)
     if landed is None or not isinstance(revision, str):
         return outcome
-    refuse_untracked_overlap(root, tip, landed, revision, repair)
+    from local_edits import refuse_untracked_overlap
+
+    refuse_untracked_overlap(root, tip, landed, revision, repair or take_update)
     # Work committed or checked out on the branch during the build stays.
     if branch_worktree(root) or not set_update_branch(root, landed, expected):
         return (
             f"{UPDATE_BRANCH} changed while the update was prepared, so it was kept; "
             f"rerun `python3 .hooks/hard-eng.py update` once that work is finished."
         )
-    return ready_message(revision)
+    _, sep, detail = outcome.partition("\n")
+    return ready_message(revision) + sep + detail
 
 
-def refuse_untracked_overlap(
-    root: Path, tip: str, landed: str, revision: str, repair: bool
-) -> None:
-    """The candidate never held this checkout's ignored or untracked files, so a pull could replace them."""
-    from update import local_state
-
-    changed = subprocess.check_output(
-        ["git", "diff", "--name-only", "--no-renames", "-z", tip, landed],
-        cwd=root,
-        text=True,
-    )
-    names = list(filter(None, changed.split("\0")))
-    if not names:
-        return
-    parents = {
-        str(parent)
-        for name in names
-        for parent in Path(name).parents
-        if parent != Path(".")
-        and ((root / parent).is_symlink() or (root / parent).is_file())
-    }
-    found = [
-        line[3:].strip('"')
-        for line in local_state(root, [*names, *sorted(parents)])
-        if line.startswith(("?? ", "!! "))
-    ]
-    if found:
-        from hook_chain import SETUP_COMMAND
-
-        error = ValueError(
-            "The update would replace local files that Git does not track: "
-            + ", ".join(found)
-            + f"; move or rename them, then rerun setup to retry: {SETUP_COMMAND}"
-        )
-        if not repair:
-            remember_failure(root, update_attempt(tip, revision), error)
-        raise error
-
-
-def branch_current(root: Path, tip: str) -> bool:
-    """The update branch sits on the base tip and holds the newest verified release."""
+def current_commits(root: Path, tip: str) -> list[tuple[str, str, list[str]]] | None:
+    """The update branch's commits when it sits on `tip` with only update commits and holds the newest verified release, else None."""
     from update import latest_verified
+    from update_pr import branch_commits, generated, holds
 
-    current = revision_at(root, tip)
-    waiting = revision_at(root, f"refs/heads/{UPDATE_BRANCH}")
-    branch = f"refs/heads/{UPDATE_BRANCH}"
-    based = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", tip, branch],
-        cwd=root,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    return bool(
+    with source_reader(root) as read:
+        current, waiting = read(tip), read(UPDATE_REF)
+    ready = (
         current
-        and waiting
         and HEX_REVISION.fullmatch(current)
-        and based.returncode == 0
+        and holds(root, tip, UPDATE_REF)
         and waiting == (latest_verified(current) or current)
         and (waiting != current or update_branch_tip(root) != tip)
     )
+    commits = branch_commits(root, tip, UPDATE_REF) if ready else None
+    if commits is not None and all(generated(s, f) for _, s, f in commits):
+        return commits
+    return None
 
 
-def apply_update(root: Path) -> int:
+def branch_current(root: Path, tip: str) -> bool:
+    """The update branch sits on the base tip with only update commits, and holds the newest verified release."""
+    return current_commits(root, tip) is not None
+
+
+def apply_update(root: Path, *, take_update: bool = False) -> int:
     """Prepare the update branch and record the outcome; the supervising process holds the lock."""
     signal.signal(signal.SIGTERM, interrupt_update)
     try:
-        outcome = prepare_update(root)
+        outcome = prepare_update(root, take_update=take_update)
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
         outcome = failed_update(error)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -900,7 +901,7 @@ def stop_group(update: "subprocess.Popen[bytes]") -> None:
             time.sleep(0.1)
 
 
-def run_update(root: Path) -> int:
+def run_update(root: Path, *, take_update: bool = False) -> int:
     """Hold the repository's update lock while one update runs in its own process group."""
     from stale_updates import remove_stale_candidates
 
@@ -914,7 +915,7 @@ def run_update(root: Path) -> int:
         try:
             remove_stale_candidates(root)
             update = subprocess.Popen(
-                update_command("--apply"),
+                update_command("--apply", *(["--take-update"] if take_update else [])),
                 cwd=root,
                 process_group=0,
                 pass_fds=(handle.fileno(),),
@@ -943,7 +944,7 @@ def run_update(root: Path) -> int:
         tidy(root)
     result = last_result(root)
     print(result)
-    return 1 if "Hard Eng update failed" in result else 0
+    return 1 if "Hard Eng update failed" in result.partition("\n")[0] else 0
 
 
 def start_update(root: Path) -> str:
@@ -985,9 +986,13 @@ def start_tidy(root: Path) -> None:
         )
 
 
-def update_main(root: Path, publishing: bool, apply: bool, merge: bool = True) -> int:
-    if publishing:
+def update_main(root: Path, args: "Namespace") -> int:
+    if args.command == "update-pr":
         from update_pr import publish
 
-        return publish(root, merge)
-    return apply_update(root) if apply else run_update(root)
+        return publish(root, args.merge)
+    return (
+        apply_update(root, take_update=args.take_update)
+        if args.apply
+        else run_update(root, take_update=args.take_update)
+    )

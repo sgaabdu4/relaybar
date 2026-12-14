@@ -1,15 +1,17 @@
 """Old findings recorded at install or update, which each later PR shrinks by a tenth of the total."""
 
 import json
+import os
 import re
 import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 from gate_config import DEBT_FILE, SOURCE_FILE, WAITING_ASK, Gate, Group
-from project_files import GIT_LISTING, read_project_file
+from project_files import GIT_LISTING, git_file, read_project_file
 from scan_findings import SEMGREP_FELL_BACK, SEMGREP_NO_SUMMARY
 
 WORD_CHARACTER = re.compile(r"\w")
@@ -34,7 +36,9 @@ NEVER_FINDINGS = re.compile(
     r"next-frame-call-(?:javascript|dart)(?![\w-])|(?<![\w-])avoid_frame_deferral(?![\w-])"
 )
 # Rule headers about secrets and switched-off checks; the empty header is a setup step.
-NEVER_RULES = frozenset({"HE-NO-SWITCH-OFF", "CI secret upload", ""})
+NEVER_RULES = frozenset(
+    {"HE-NO-SWITCH-OFF", "CI secret upload", "CI production deploy", ""}
+)
 PRS = 10
 ADOPT = "`python3 .hooks/hard-eng.py adopt`"
 DIGITS = "0123456789"
@@ -368,9 +372,9 @@ def conflicted(root: Path) -> bool:
 
 
 def load_record(root: Path) -> Record | None:
-    path = root / DEBT_FILE
-    if not path.is_file():
+    if not os.path.isfile(f"{root}/{DEBT_FILE}"):
         return None
+    path = root / DEBT_FILE
     try:
         return parse(read_project_file(path, root))
     except ValueError:
@@ -438,10 +442,32 @@ def no_change(root: Path, base: str) -> bool:
 
 def update_change(root: Path, base: str) -> bool:
     """The change moves the installed Hard Eng revision, so it may record what the new release finds."""
-    from update import recorded_revisions
+    from release_history import recorded_revisions
 
     found = recorded_revisions(root, base)
     return found is not None and found[0] != found[1]
+
+
+def judge_keeps_gate(root: Path, key: str) -> bool:
+    """The update judge of this change keeps the base's lines of the gate `key`, as its update does not run it."""
+    from debt_change import judged_update
+    from debt_update import update_run
+    from gate_config import load_groups
+    from plans import default_branch_point
+    from project_files import KEPT
+
+    named = cast(
+        "tuple[Path, str] | None", KEPT.get("references", {}).get(("freshness base",))
+    )
+    base = named[1] if named and named[0] == root and named[1] else None
+    if not (base := base or default_branch_point(root)):
+        return False
+    try:
+        if not judged_update(root, base):
+            return False
+        return key not in gate_keys(update_run(root, load_groups(root), base))
+    except ValueError:
+        return False
 
 
 def print_new(
@@ -530,11 +556,12 @@ def judge(root: Path, group: Group, gate: Gate, failed: bool, output: str) -> bo
         print_new(new, old, spelling)
         return True
     if fixed := old - by_form(current, ruff):
-        print(
-            f"FAIL {gate['name']} @ {group['path']}: {fixed.total()} recorded lines are fixed; run "
-            f"`python3 .hooks/hard-eng.py adopt` to drop them from {DEBT_FILE}"
-        )
-        return True
+        from debt_change import fixed_line_problem
+
+        if not judge_keeps_gate(root, key) and fixed_line_problem(
+            root, group, gate, fixed
+        ):
+            return True
     print(
         f"DEBT {gate['name']} @ {group['path']}: the failure above holds only the "
         f"{debt.total()} lines recorded in {DEBT_FILE}; no new finding"
@@ -553,11 +580,16 @@ def worktree(root: Path) -> bytes:
     )
 
 
-def settled_run(root: Path, run: Callable[[], object], update: bool = False) -> None:
-    """Run the gates; when they fixed files, record what the fixed code still fails with. A counted PR whose record holds no gate line runs none, since it can add none."""
+def settled_run(
+    root: Path,
+    run: Callable[[], object],
+    update: bool = False,
+    judged: str | None = None,
+) -> None:
+    """Run the gates; when they fixed files, record what the fixed code still fails with. A counted PR whose record holds no gate line runs none, since it can add none. `judged`: the base CI judges an update against."""
     from debt_change import Waiting, recording_base, refuse_new_debt
 
-    base = refuse_new_debt(root, None)
+    base = refuse_new_debt(root, judged)
     try:
         before, updating, merged = recording_base(root, base, update)
     except Waiting:
@@ -632,7 +664,7 @@ def record(
         return int(not isinstance(refused, Waiting))
     head = before if merged or conflicted(root) else load_record(root)
     limit = None if head is None or updating else head
-    new, refused, left_out = derived(
+    new, refused, left_out, _, _ = derived(
         root,
         base,
         (groups, groups if ran is None else ran),
@@ -640,9 +672,12 @@ def record(
         head,
         limit,
     )
-    if refused and head is None:
+    from gate_times import STOPPED_AT_LIMIT
+
+    first: list[str] = refused if head is None else []
+    if blocked := first + sorted((STOPPED_AT_LIMIT & failed) - set(first)):
         print(
-            f"These checks must pass before adoption; fix them first: {', '.join(refused)}"
+            f"These checks must pass before adoption; fix them first: {', '.join(blocked)}"
         )
         return 1
     if beside_other_work(root, base, before, updating, new):
@@ -666,8 +701,8 @@ def derived(
     head: Record | None,
     limit: Record | None,
     scan_rules: bool = True,
-) -> tuple[Record, list[str], Counter[str]]:
-    """The lines `adopt` records on this tree; an update keeps the head's lines of each gate it did not run or cannot record."""
+) -> tuple[Record, list[str], Counter[str], Counter[str], list[str]]:
+    """The lines `adopt` records on this tree plus unrecordable rule counts and setup notes; an update keeps the head's lines of each gate it did not run or cannot record."""
     from debt_rules import known_rule_lines
 
     groups, ran = run
@@ -675,12 +710,16 @@ def derived(
         root, groups, *found, None if limit is None else limit.gates
     )
     if refused and head is None:
-        return Record(gates, {}), refused, left_out
+        return Record(gates, {}), refused, left_out, Counter(), []
     if head is not None and limit is None:
         for key in [*refused, *(gate_keys(groups) - gate_keys(ran))]:
             gates.update({key: head.gates[key]} if key in head.gates else {})
-    rules = known_rule_lines(root, base, limit, left_out) if scan_rules else {}
-    return Record(gates, rules), refused, left_out
+    rules, rule_counts, notes = (
+        known_rule_lines(root, base, limit, left_out)
+        if scan_rules
+        else ({}, Counter(), [])
+    )
+    return Record(gates, rules), refused, left_out, rule_counts, notes
 
 
 def gate_keys(groups: list[Group]) -> set[str]:
@@ -701,16 +740,21 @@ def recorded_schedules(
 ) -> list[tuple[int, int]]:
     """The schedules `adopt` writes: an update or the PR that records a waiting mark keeps each and starts one for its lines; another PR counts itself."""
     if before is not None and base is not None and (updating or before.pending):
-        if not updating or no_change(root, base) or sole_update(root, base):
+        if not updating or no_change(root, base):
+            return added_schedule(new, before)
+        from debt_change import _clean_env_fix, first_record_kind
+
+        kind = first_record_kind(root, base)
+        if kind == "sole" or (kind == "env" and _clean_env_fix(root, base, new)):
             return added_schedule(new, before)
         added = sum(growth(new, before).values())
         return counted_schedules(head or new, before, True, added)[0]
-    from debt_change import dependency_bump
+    from debt_change import keeps_schedules
 
     if (
         before is not None
         and base is not None
-        and (no_change(root, base) or dependency_bump(root, base))
+        and (no_change(root, base) or keeps_schedules(root, base))
     ):
         return before.schedules
     if before is not None:
@@ -750,7 +794,7 @@ def written(root: Path, new: Record, left_out: Counter[str]) -> int:
 
 
 def updated_debt(root: Path, changes: dict[str, str]) -> None:
-    """A Hard Eng update marks the record as waiting for `adopt` and keeps its lines and schedules; the scan of old findings runs in `adopt`, which has no time limit."""
+    """A Hard Eng update marks the record as waiting for `adopt` and keeps its lines and schedules; the scan of old findings runs in `adopt`."""
     try:
         old = json.loads((root / SOURCE_FILE).read_text()).get("revision")
         new = json.loads(changes[SOURCE_FILE]).get("revision")
@@ -763,30 +807,6 @@ def updated_debt(root: Path, changes: dict[str, str]) -> None:
     before = load_record(root) or Record({}, {}, [])
     mark = Record(before.gates, before.rules, before.schedules, marked_branch(root))
     changes[DEBT_FILE] = mark.text()
-
-
-def git_file(root: Path, base: str, name: str) -> str | None:
-    from plans import _git_output
-
-    try:
-        return _git_output(root, "show", f"{base}:{name}")
-    except subprocess.CalledProcessError:
-        return None
-
-
-def sole_update(root: Path, base: str) -> bool:
-    """The committed change holds only what the verified update wrote, besides the debt file, so it counts no PR; a file a gate rewrote in the tree is no part of it."""
-    from debt_change import update_alone
-    from plans import _git_output
-
-    diff = _git_output(root, "diff", "--name-only", "--no-renames", base, "HEAD", "--")
-    names = set(diff.splitlines()) - {DEBT_FILE}
-    return not names or update_alone(root, base, names)
-
-
-def judged_update(root: Path, base: str) -> bool:
-    """The change holds only a Hard Eng update, so CI derives its debt record again."""
-    return update_change(root, base) and sole_update(root, base)
 
 
 def counted_schedules(
@@ -846,20 +866,42 @@ class RuleFindings(ValueError):
 def checked_rules(
     root: Path, base: str | None, screens: bool, quick: bool, stage: str | None
 ) -> tuple[set[str], list[str]]:
-    """#1074: in the full check, rule findings and debt problems wait until the gates have run; only an unreadable gate or debt file, a bad base and a waiting mark stop first. The quick check stops at once."""
+    """#1074: in the full check, rule findings and debt problems wait until the gates have run; only an unreadable gate or debt file, a bad base and a waiting mark stop first. The quick check stops at once. The debt rule judges a follow-up update push from its branch point; the changed-line rules keep `base`."""
     from comments import validate_rules
 
     if quick:
-        require_shrink(root, base, full=False)
+        require_shrink(root, debt_point(root, base), full=False)
         return validate_rules(root, base, screens, full=False, stage=stage), []
-    refused = shrink_problems(root, base, True)
+    current = load_record(root)
+    pending = current is not None and current.pending
+    refused = _debt_refusals(root, base, current) if pending else []
     if WAITING_ASK in refused:
         raise ValueError("\n".join(refused))
+    rule_errors: list[str] = []
     try:
         changed = validate_rules(root, base, screens, full=True, stage=stage)
     except RuleFindings as found:
-        return found.changed, [*refused, str(found)]
-    return changed, refused
+        changed, rule_errors = found.changed, [str(found)]
+    if not pending:
+        refused = _debt_refusals(root, base, current)
+    return changed, [*refused, *rule_errors]
+
+
+def _debt_refusals(root: Path, base: str | None, current: Record | None) -> list[str]:
+    try:
+        point = debt_point(root, base)
+    except ValueError as error:
+        return [str(error)]
+    return shrink_problems(root, point, True, current=current, loaded=True)
+
+
+def debt_point(root: Path, base: str | None) -> str | None:
+    """The base the debt rule judges from: a follow-up push on a sole or companion-env update branch counts from its branch point."""
+    if not (base and os.path.isfile(f"{root}/{DEBT_FILE}")):
+        return base
+    from debt_change import update_base_point
+
+    return update_base_point(root, base)
 
 
 def refused_at_end(refused: list[str]) -> bool:
@@ -871,27 +913,6 @@ def refused_at_end(refused: list[str]) -> bool:
 def require_shrink(root: Path, base: str | None, full: bool = True) -> None:
     if problems := shrink_problems(root, base, full):
         raise ValueError("\n".join(problems))
-
-
-def new_file_problems(root: Path, base: str | None, current: Record) -> list[str]:
-    """A new file holds one schedule of all its lines, or a waiting mark, only beside the update alone, or in the first install, which may bring project files such as its performance suite; a release PR that carries the update and counted PRs only keeps its share."""
-    if base is None:
-        return []
-    if current.pending or current.schedules == [(current.lines(), 0)]:
-        from debt_change import UPDATE_ALONE
-
-        if git_file(root, base, SOURCE_FILE) is None or sole_update(root, base):
-            return []
-        return [UPDATE_ALONE]
-    if not sole_update(root, base):
-        if (count := current.lines()) <= (allowed := current.allowed()):
-            return []
-        return [
-            f"HE-DEBT-SHRINK-ONLY: this PR must bring {DEBT_FILE} to at most {allowed} lines; it holds {count}. Fix {count - allowed} more recorded findings, then run {ADOPT}"
-        ]
-    return [
-        f"HE-DEBT-SHRINK-ONLY: a new {DEBT_FILE} starts with one schedule of its {current.lines()} lines and prs 0; run {ADOPT}"
-    ]
 
 
 def waiting_problems(
@@ -916,60 +937,43 @@ def waiting_problems(
     ]
 
 
-def update_problems(
-    root: Path, base: str, current: Record, before: Record, full: bool
+def _shrink_at_base(
+    root: Path, base: str | None, current: Record, full: bool
 ) -> list[str]:
-    """A change that carries a Hard Eng update keeps each schedule and starts one for its lines; with other work in it, the full check counts it once, as `adopt` does."""
-    added = sum(growth(current, before).values())
-    if not sole_update(root, base):
-        from debt_change import unchanged_growth
+    from debt_change import received_base, record_problems
 
-        if left := unchanged_growth(root, base, current, before):
-            return [
-                f"HE-DEBT-SHRINK-ONLY: {DEBT_FILE} grew for {', '.join(left)}, which this Hard Eng update did not change; repair the new findings instead"
-            ]
-        return schedule_problems(current, before, True, added, base) if full else []
-    if current.schedules == added_schedule(current, before):
-        return []
-    return [
-        f"HE-DEBT-SHRINK-ONLY: a Hard Eng update keeps each schedule and starts one for the {added} lines it adds to {DEBT_FILE}; run {ADOPT}"
-    ]
+    before, updating = received_base(root, base)
+    if base is not None and not updating:
+        found = waiting_problems(root, base, current, before)
+        if found is not None:
+            return found
+    return record_problems(root, base, current, before, updating, full)
 
 
-def shrink_problems(root: Path, base: str | None, full: bool) -> list[str]:
+def shrink_problems(
+    root: Path,
+    base: str | None,
+    full: bool,
+    *,
+    current: Record | None = None,
+    loaded: bool = False,
+) -> list[str]:
     """HE-DEBT-SHRINK-ONLY: only an install or update adds lines; the full check also holds each PR to the schedules."""
-    from debt_change import dependency_bump, kept_mark, received_base, refuse_new_debt
+    from debt_change import dropped_foreign_mark, kept_mark, refuse_new_debt
 
-    current = load_record(root)
+    if not loaded:
+        current = load_record(root)
     if current is None:
-        return []
+        return dropped_foreign_mark(root, base, None, full)
     try:
         base = refuse_new_debt(root, base)
     except ValueError as error:
         return [str(error)]
     if base is not None and (kept := kept_mark(root, base, current)) is not None:
         return kept
-    before, updating = received_base(root, base)
-    if base is not None and not updating:
-        found = waiting_problems(root, base, current, before)
-        if found is not None:
-            return found
-    if before is None or base is None:
-        return new_file_problems(root, base, current)
-    grown = growth(current, before)
-    if not grown and (
-        not (full and schedule_problems(current, before, base=base))
-        or no_change(root, base)
-        or (current.schedules == before.schedules and dependency_bump(root, base))
-    ):
-        return []
-    if updating:
-        return update_problems(root, base, current, before, full)
-    if grown:
-        return [
-            f"HE-DEBT-SHRINK-ONLY: {DEBT_FILE} grew for {', '.join(sorted(grown))}; repair the new findings instead"
-        ]
-    return schedule_problems(current, before, base=base)
+    if dropped := dropped_foreign_mark(root, base, current, full):
+        return dropped
+    return _shrink_at_base(root, base, current, full)
 
 
 def bounded(text: str, *, tail: bool = False) -> str:

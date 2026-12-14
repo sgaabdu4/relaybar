@@ -20,6 +20,7 @@ PLAN_ROUTE_TOKEN = re.compile(
 )
 from ui_proof import (
     Change,
+    NewFindings,
     _stem,
     browser_record_files,
     capture_set_problem,
@@ -27,7 +28,6 @@ from ui_proof import (
     matches,
     measured_digest_problem,
     merge_base,
-    surface_routes,
     unchanged_problem,
     visible_files,
 )
@@ -168,7 +168,9 @@ def _dirty_ui_paths(root: Path, patterns: list[str], visible: list[str]) -> list
     visible_set = set(visible)
     extra = [item for item in candidates if item not in visible_set]
     extra_visible = (
-        set(visible_files(_local_changes(root, "HEAD", extra))) if extra else set()
+        set(visible_files(_local_changes(root, "HEAD", extra), root))
+        if extra
+        else set()
     )
     return [item for item in candidates if item in visible_set or item in extra_visible]
 
@@ -194,6 +196,7 @@ def _local_browser_proof(
     dirty_tree: bool,
     min_mtime_ns: int,
     name: str,
+    new_findings: NewFindings,
 ) -> tuple[dict[str, set[str]], str | None]:
     from ui_drift import current_records
 
@@ -221,6 +224,7 @@ def _local_browser_proof(
             routes,
             allow_dirty=dirty_tree,
             min_mtime_ns=min_mtime_ns,
+            new_findings=new_findings,
         )
         if problem is None:
             clean[stem] = hashes
@@ -237,6 +241,7 @@ def _opened_sets_problem(
     dirty_tree: bool,
     min_mtime_ns: int,
     opened: set[str],
+    new_findings: NewFindings,
 ) -> str | None:
     return measured_digest_problem(
         root,
@@ -246,6 +251,7 @@ def _opened_sets_problem(
         allow_dirty=dirty_tree,
         min_mtime_ns=min_mtime_ns,
         evidence=evidence,
+        new_findings=new_findings,
     )
 
 
@@ -372,6 +378,8 @@ def _active_plan_texts(
 
 
 def _unchanged_routes(plan_text: str, reference: str) -> list[str]:
+    from ui_plan_owner import surface_routes
+
     if routes := surface_routes(plan_text):
         return routes
     tail = reference.rpartition(" — ")[2].strip()
@@ -422,7 +430,7 @@ def local_visible_context(
         point = default_branch_point(root) or "HEAD"
     from gate_config import generated_sources
 
-    visible = visible_files(_local_changes(root, point, candidates))
+    visible = visible_files(_local_changes(root, point, candidates), root)
     visible = [name for name in visible if name not in generated_sources(root, visible)]
     return (
         (head, base_branch, patterns, changed, visible, candidates) if visible else None

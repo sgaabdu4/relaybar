@@ -76,6 +76,11 @@ def add_deliver_commands(add_parser: Callable[..., ArgumentParser]) -> None:
     updating.add_argument(
         "--apply", action="store_true", help="Run inside the supervising update process"
     )
+    updating.add_argument(
+        "--take-update",
+        action="store_true",
+        help="Take the update's lines on overlapping merged-skill conflicts",
+    )
     add_parser(
         "update-pr",
         help="Push the prepared Hard Eng update branch, open its PR and merge it once its checks pass; --no-merge prints the merge command instead",
@@ -130,7 +135,8 @@ def add_deliver_commands(add_parser: Callable[..., ArgumentParser]) -> None:
         "ship", help="Verify PR delivery or perform guarded shipping actions"
     )
     shipping.add_argument(
-        "--plan", help="Task plan; optional only when `check` reports Size: small"
+        "--plan",
+        help="Task plan; optional only when `check` reports Size: small or that only dependency versions or pins changed",
     )
     asked = shipping.add_mutually_exclusive_group(required=True)
     asked.add_argument("--pr")
@@ -226,13 +232,13 @@ def deliver(root: Path, args: Namespace, adopt: Callable[[bool], int]) -> int:
         step = (args.local, args.task or "", args.answer or "")
         return host_review(root, args.base, args.host, step)
     import ship_status
-
-    if args.status:
-        return ship_status.status(root)
-    from ship_actions import run
     from tool_setup import ensure_python_runtime
 
     ensure_python_runtime()
+    if args.status:
+        return ship_status.status(root)
+    from ship_actions import run
+
     started = time.monotonic()
     code = run(root, args.plan, args.pr, args.stage, args.worktree, args.merge_method)
     if code == 0 and args.stage in ("ready", "merge"):

@@ -20,11 +20,12 @@ from plans import (
     SMALL_SIZE,
     _git_output,
     _is_test,
-    _validate_shipping,
+    _validate_complete_shipping,
     acceptance_tests,
     default_branch_point,
     is_documentation,
     is_plan_path,
+    lazy_age,
     plan_files,
     plan_sections,
     plan_status,
@@ -32,11 +33,14 @@ from plans import (
     validate_plan,
 )
 from project_files import (
+    DEPENDENCY_MANIFEST_FILES,
     GIT_LISTING,
     KEPT,
     MCP_FILES,
     PIN_TABLE,
     SKILL_SUBMODULES,
+    VERSION_READ_FILES,
+    git_folder,
     keep,
     keeping,
     parallel_map,
@@ -45,16 +49,8 @@ from project_files import (
 NO_CHANGE = "no change"
 MAX_SMALL_LINES = 20
 MAX_SMALL_FILES = 3
-PROTECTED_NAMES = {
-    "pyproject.toml",
-    "uv.lock",
-    "poetry.lock",
-    "package.json",
-    "pnpm-lock.yaml",
-    "package-lock.json",
-    "yarn.lock",
-    "pubspec.yaml",
-    "pubspec.lock",
+PROTECTED_NAMES = VERSION_READ_FILES | {
+    "go.mod",
     "hard-eng.gates.json",
     "AGENTS.md",
     "AGENTS.override.md",
@@ -92,12 +88,11 @@ def _is_protected(path: PurePosixPath) -> bool:
 
 
 def _file_reason(name: str, added: str, removed: str) -> str | None:
-    path = PurePosixPath(name)
     if added == "-":
         return f"it changes the binary file {name}"
-    if _is_protected(path):
-        return f"it changes {name}, which always needs a plan"
-    return None
+    if _is_protected(path := PurePosixPath(name)):
+        read = _is_dependency_file(path) and path.name in VERSION_READ_FILES
+        return f"it changes {name}, which {'needs a plan unless only dependency versions change' if read else 'always needs a plan'}"
 
 
 def _branch_change(root: Path, point: str) -> tuple[list[str], list[str], list[str]]:
@@ -332,41 +327,6 @@ def update_needs_no_plan(
     return True
 
 
-DEPENDENCY_MANIFEST_FILES = frozenset(
-    {
-        "package.json",
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "bun.lock",
-        "bun.lockb",
-        "pyproject.toml",
-        "uv.lock",
-        "poetry.lock",
-        "Pipfile",
-        "Pipfile.lock",
-        "setup.cfg",
-        "pubspec.yaml",
-        "pubspec.lock",
-        "deno.json",
-        "deno.jsonc",
-        "deno.lock",
-        "Cargo.toml",
-        "Cargo.lock",
-        "go.mod",
-        "go.sum",
-        "Package.swift",
-        "Package.resolved",
-        "Podfile",
-        "Podfile.lock",
-        "Gemfile",
-        "Gemfile.lock",
-        "composer.json",
-        "composer.lock",
-    }
-)
-
-
 def _is_dependency_file(path: PurePosixPath) -> bool:
     if PROTECTED_DIRECTORIES.intersection(path.parts[:-1]):
         return False
@@ -390,20 +350,37 @@ def _bump_candidate(name: str) -> bool:
     )
 
 
-def bump_only(root: Path, base: str, changed: set[str]) -> bool:
-    """The change moves only dependency versions or pins, judged by path first, then by content."""
-    if not changed or not all(_bump_candidate(name) for name in changed):
+def _bump_note(name: str) -> bool:
+    """Root Markdown that the size rule counts as documentation, such as a README; a plan or a rule file keeps its own check."""
+    path = Path(name)
+    return (
+        path.parent == Path(".")
+        and is_documentation(path)
+        and not is_plan_path(path)
+        and path.name not in PROTECTED_NAMES
+    )
+
+
+def bump_with_notes(root: Path, base: str, changed: set[str]) -> bool:
+    """The change moves only dependency versions or pins, beside root notes and the debt file: judged by path first, stopping at the first other path, then by content."""
+    bumped = set()
+    for name in changed:
+        if _bump_candidate(name):
+            bumped.add(name)
+        elif name != DEBT_FILE and not _bump_note(name):
+            return False
+    if not bumped:
         return False
     from dependency_versions import versions_only
 
-    return versions_only(root, base, changed)
+    return versions_only(root, base, bumped)
 
 
 def dependency_bump_needs_no_plan(
-    root: Path, base: str | None, changed: set[str], explicit_stage: bool
+    root: Path, base: str | None, changed: set[str]
 ) -> bool:
-    """A change of only dependency versions or pins needs no plan, whoever made it; every CI gate still runs on it."""
-    if explicit_stage or base is None or not bump_only(root, base, changed):
+    """A change of only dependency versions or pins, alone or beside root documentation, needs no plan, whoever made it and at any stage; every CI gate still runs on it."""
+    if base is None or not bump_with_notes(root, base, changed):
         return False
     print("Plan: only dependency versions or pins changed; no plan needed.")
     return True
@@ -460,11 +437,8 @@ def _verdict(
 
 def merge_point(root: Path) -> str | None:
     """While a merge is in progress: the merge base of the release reference with both merge parents."""
-    folder = root / ".git"
     try:
-        if folder.is_file():
-            folder = root / folder.read_text().split("gitdir:", 1)[1].strip()
-        merging = (folder / "MERGE_HEAD").is_file()
+        merging = (git_folder(root) / "MERGE_HEAD").is_file()
     except (OSError, IndexError):
         return None
     for reference in release_references(root) if merging else ():
@@ -732,9 +706,10 @@ def held_text(root: Path, reference: str, name: str) -> str | None:
 def fails_todays_rules(root: Path, path: Path) -> bool:
     if plan_status(path.read_text()) != "Complete":
         return False
+    age = lazy_age(path)
     try:
-        validate_plan(path)
-        _validate_shipping(root, path, "Complete")
+        validate_plan(path, age=age)
+        _validate_complete_shipping(root, path, age)
     except ValueError:
         return True
     return False
@@ -899,6 +874,22 @@ def judged_stage(
         return reached
 
 
+def deferred_stage(
+    root: Path, base: str | None, stage: str | None, quick: bool, verify: bool
+) -> tuple[str | None, list[str]]:
+    """#1028: the stage that the plans reach; a plan refusal waits until the gates have run, so their faults show in the same run, and the run still fails."""
+    if not verify:
+        return stage, []
+    from plans import ScopeError
+
+    try:
+        return judged_stage(root, base, stage, quick=quick), []
+    except ScopeError:
+        raise
+    except ValueError as error:
+        return stage, [str(error)]
+
+
 def _history(root: Path, point: str | None) -> list[Callable[[], object]]:
     from plan_hotfix import hotfix_problem
     from plan_order import order_problem
@@ -941,9 +932,10 @@ def plan_tests(root: Path, base: str | None) -> set[str]:
             sections = plan_sections(content, allow_placeholders=True)
             references, requirements = acceptance_tests(sections)
             names.update(name for _, name in references)
-            tests = requirement_tests(root) if requirements else {}
-            for requirement in requirements:
-                names.update(name for _, _, name in tests.get(requirement, []))
+            if requirements:
+                tests = requirement_tests(root)
+                for requirement in requirements:
+                    names.update(name for _, _, name in tests.get(requirement, []))
     return names
 
 
@@ -959,8 +951,8 @@ def plan_skips(root: Path, base: str | None, groups: list[Group], since: float) 
 MAX_PR_COMMITS = 100
 WARN_PR_COMMITS = 80
 JOIN_COMMITS = (
-    "Or join neighbour commits on the same base commit: `git diff <old head> <new head>` "
-    "must then print nothing; push with `--force-with-lease` and never pull the old "
+    "Or run `python3 .hooks/hard-eng.py fold`, which joins commits and keeps the tree; "
+    "push with `--force-with-lease` and never pull the old "
     "commits back in."
 )
 
@@ -976,22 +968,24 @@ def commits_problem(count: int) -> str | None:
     )
 
 
-def commit_note(root: Path, base: str | None = None) -> str:
-    """Warn, never refuse, when the branch nears or passes the HE-PR-COMMITS cap; empty when it does not. A clone with no local base refs counts from the base that the caller resolved."""
-    point = default_branch_point(root) or base
-    if point is None:
-        return ""
-    try:
-        count = int(_git_output(root, "rev-list", "--count", f"{point}..HEAD"))
-    except (subprocess.CalledProcessError, OSError, ValueError):
-        return ""
-    if count < WARN_PR_COMMITS:
+def branch_commits(root: Path, base: str | None = None) -> int | None:
+    """The commits of the branch over its base, as a PR counts them; a clone with no local base refs counts from the base that the caller resolved."""
+    if (point := default_branch_point(root) or base) is None:
+        return None
+    from ship_record import branch_history
+
+    lines = branch_history(root, point)
+    return None if lines is None else len(lines)
+
+
+def count_note(count: int | None) -> str:
+    if count is None or count < WARN_PR_COMMITS:
         return ""
     way = (
         "Move the oldest finished commits to a PR of their own and merge it first. "
         + JOIN_COMMITS
         if count > MAX_PR_COMMITS
-        else "Ship this work soon, then continue on a new branch."
+        else "Ship this work soon, or run `python3 .hooks/hard-eng.py fold`, then continue on a new branch."
     )
     return (
         f"Hard Eng warning: this branch has {count} commits; ship refuses a PR "

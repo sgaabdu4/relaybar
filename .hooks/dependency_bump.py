@@ -20,11 +20,12 @@ STEP_SECONDS = 1800
 
 def repair_commands(message: str) -> list[str] | None:
     """The repair commands of a freshness failure, or None when one step needs a person."""
-    from freshness import BUMP_HINT
+    from freshness import BUMP_HINT, HOLD_HINT
 
     if not message.startswith(OUTDATED):
         return None
-    steps = message.removesuffix(BUMP_HINT).split(". ", 1)[1] if ". " in message else ""
+    message = message.removesuffix(BUMP_HINT).removesuffix(HOLD_HINT)
+    steps = message.split(". ", 1)[1] if ". " in message else ""
     found = AUTOMATIC.fullmatch(steps.strip())
     return QUOTED.findall(found[1]) if found else None
 
@@ -147,7 +148,7 @@ def bump(root: Path, steps: Path) -> int:
 
 def main(argv: list[str]) -> int:
     root = Path(__file__).resolve().parents[1]
-    if argv[:1] == ["bump"] and len(argv) == 2:
+    if argv[:1] == ["bump"] and len(argv) == 2 and not argv[1].startswith("-"):
         return bump(root, Path(argv[1]))
     print("usage: dependency_bump.py bump STEPS", file=sys.stderr)
     return 2

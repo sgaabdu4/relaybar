@@ -425,9 +425,14 @@ def first_ui_file(root: Path, texts: dict[str, str]) -> str | None:
     ]
     if not names:
         return None
-    from ui_exempt import exemption
+    from ui_exempt import exemption, image_parts, pdf_scripts
 
-    names = [name for name in names if not exemption(name, texts[name])]
+    pdf_names, image_names = pdf_scripts(texts), image_parts(texts)
+    names = [
+        name
+        for name in names
+        if not exemption(name, texts[name], pdf_names, image_names)
+    ]
     skipped = generated_sources(root, names)
     return next((name for name in names if name not in skipped), None)
 
@@ -488,17 +493,52 @@ def workflow_secret_upload_hits(texts: dict[str, str], skipped: set[str]) -> lis
     ]
 
 
-def workflow_e2e_cleanup_hits(root: Path, texts: dict[str, str]) -> list[str]:
-    if not any(
-        name.startswith(".github/workflows/")
-        and name.endswith((".yml", ".yaml"))
-        and any(word in text.lower() for word in ("playwright", "cypress", "e2e"))
-        for name, text in texts.items()
-    ):
-        return []
-    from e2e_cleanup import e2e_cleanup_hits
+def _has_e2e_files(texts: dict[str, str]) -> bool:
+    for name, text in texts.items():
+        if name.startswith(UNOWNED):
+            continue
+        low = name.lower()
+        if (
+            low.startswith(".github/workflows/")
+            and low.endswith((".yml", ".yaml"))
+            and any(word in text.lower() for word in ("playwright", "cypress", "e2e"))
+        ):
+            return True
+        if low.endswith("package.json") and any(
+            word in text.lower() for word in ("playwright", "cypress", "e2e")
+        ):
+            return True
+        parts = PurePosixPath(low).parts
+        if any(part in {"e2e", "playwright", "cypress"} for part in parts[:-1]):
+            return True
+        base = parts[-1] if parts else ""
+        if base.startswith(("playwright", "cypress")) or (
+            "e2e" in base
+            and not base.startswith("test_")
+            and not base.endswith("_test.py")
+        ):
+            return True
+        if "@playwright/test" in text and not low.endswith(".py"):
+            return True
+        if low.endswith(".py") and (
+            "import playwright" in text or "from playwright" in text
+        ):
+            return True
+    return False
 
-    return e2e_cleanup_hits(root, texts)
+
+def e2e_project_kinds(root: Path, texts: dict[str, str]) -> list[tuple[str, list[str]]]:
+    if not _has_e2e_files(texts):
+        return []
+    from e2e_cleanup import E2E_CLEANUP_HEADER, e2e_cleanup_hits
+    from e2e_ports import E2E_PORT_HEADER, e2e_port_hits
+
+    kinds: list[tuple[str, list[str]]] = []
+    if cleanup_hits := e2e_cleanup_hits(root, texts):
+        kinds.append((E2E_CLEANUP_HEADER, cleanup_hits))
+    if port_hits := e2e_port_hits(texts):
+        kinds.append((E2E_PORT_HEADER, port_hits))
+    return kinds
 
 
 def workflow_kinds(
@@ -514,15 +554,22 @@ def workflow_kinds(
         from ci_secret_upload import SECRET_UPLOAD_HEADER
 
         kinds.append((SECRET_UPLOAD_HEADER, upload_hits))
-    if cleanup_hits := workflow_e2e_cleanup_hits(root, texts):
-        from e2e_cleanup import E2E_CLEANUP_HEADER
+    kinds += e2e_project_kinds(root, texts)
+    if deploys := {
+        name: text
+        for name, text in texts.items()
+        if (is_workflow(name) or name == ".gitlab-ci.yml")
+        and "production" in text.lower()
+    }:
+        from release_deploys import RELEASE_HEADER, release_hits
 
-        kinds.append((E2E_CLEANUP_HEADER, cleanup_hits))
+        gates = texts.get("hard-eng.gates.json", "")
+        kinds.append((RELEASE_HEADER, release_hits(root, deploys, gates)))
     return kinds
 
 
 def whole_scan(changed: set[str] | None) -> bool:
-    from forge import is_ci_env
+    from project_files import is_ci_env
 
     return changed is None or is_ci_env() or bool(os.environ.get("CI"))
 
@@ -531,7 +578,7 @@ def whole_kinds(
     root: Path, changed: set[str] | None = None
 ) -> list[tuple[str, list[str]]]:
     """Each rule's header and hits; the setup step to list UI files comes last under an empty header."""
-    from doc_checks import DOC_HEADER, doc_hits
+    from doc_checks import DOC_HEADER, SKILL_HEADER, doc_hits, skill_hits
     from env_config import ENV_CONFIG_HEADER, env_config_findings
     from formal_gates import FORMAL_HEADER, formal_prover_gate_hits
     from python_dead_code import DEAD_CODE_HEADER, dead_code_hits
@@ -568,6 +615,7 @@ def whole_kinds(
         (MARKDOWN_HEADER, unnamed_markdown(texts)),
         (RULE_FILES_HEADER, rule_file_hits(root, names)),
         (DOC_HEADER, doc_hits(root, names, texts, changed)),
+        (SKILL_HEADER, skill_hits(root, names, texts)),
         (RLS_AUTH_HEADER, rls_hits),
         (SQL_INVARIANT_HEADER, sql_hits),
         (DEAD_CODE_HEADER, dead_code_hits(root, texts)),
@@ -602,6 +650,10 @@ def whole_kinds(
         from changed_scans import scan_kinds
 
         kinds += scan_kinds(root, own, texts)
+    from e2e_writes import E2E_WRITE_HEADER, e2e_write_hits
+
+    journeys = [name for name in scanned if not name.startswith(UNOWNED)]
+    kinds.append((E2E_WRITE_HEADER, e2e_write_hits(texts, journeys)))
     from real_clock import real_clock_kinds
 
     kinds.extend(real_clock_kinds(texts, sources))

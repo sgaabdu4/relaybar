@@ -6,16 +6,23 @@ from pathlib import Path
 
 import plans
 from plan_runs import PERSON_QUOTE, skip_cases
+from source_scan import split_outside
 
 SECTION = "Sources + coverage"
 STATUSES = ("In scope", "Later", "Proposal", "Open")
 DECIDERS = ("user", "client")
+OWNER_FORMS = (
+    "For a choice by the task owner or coordinator, write a `Proposal` row that "
+    "ends `; yes — user|client, <place of the standing authority>`, or `Later — "
+    'coordinator — Authority: "<quote>" (<place>)` when AGENTS.md, '
+    "AGENTS.override.md or docs/adr/*.md holds the quote"
+)
 FORMS = (
     "`- <item>: In scope — <exact words from the Acceptance + steps line that "
     "names and proves it>`, `- <item>: Later — user|client, <place of the "
     "decision>`, `- <item>: Proposal — <your own rule, limit or exclusion>; yes — "
     "user|client, <place of the answer>` or `- <item>: Open — <question for the "
-    "client or the user>`"
+    f"client or the user>`. {OWNER_FORMS}"
 )
 ROWS = (
     "one row for each person or role, team, screen, rule and requested outcome "
@@ -24,7 +31,6 @@ ROWS = (
 ASK = "The plan is not Ready before the answer"
 PAUSE = "in Blockers, and set the plan to Draft with `Handoff: Clarification`"
 NO_READER = ("pending", "n/a", "none")
-ENTRY_END = re.compile(r';(?=(?:[^"]*"[^"]*")*[^"]*$)')
 AUTHORITY = ' — Authority: "([^"\n]{3,})" \\(([^()\n]+)\\)'
 BY_COORDINATOR, LATER = "excluded by the coordinator", ": Later — coordinator"
 COORDINATOR_FORMS = {
@@ -59,9 +65,13 @@ def asked(blockers: str, text: str) -> bool:
     return bool(words) and words in blockers
 
 
-def row_error(row: str, acceptance: list[str], blockers: str) -> str | None:
+def row_status(row: str) -> tuple[int, str]:
     marks = [(row.find(f": {status} — "), status) for status in STATUSES]
-    at, status = min((mark for mark in marks if mark[0] > 0), default=(0, ""))
+    return min((mark for mark in marks if mark[0] > 0), default=(0, ""))
+
+
+def row_error(row: str, acceptance: list[str], blockers: str) -> str | None:
+    at, status = row_status(row)
     rest = row[at + len(status) + 5 :].strip()
     name = f"row '{row[:60]}'"
     if not status:
@@ -80,7 +90,7 @@ def row_error(row: str, acceptance: list[str], blockers: str) -> str | None:
             "when the work is for the user, then a comma and the place of the "
             "decision. A name can follow the word in brackets: `client (head "
             "teacher), call minute 18`. Your own exclusion is a "
-            "`Proposal` row, never a decision of the client"
+            f"`Proposal` row, never a decision of the client. {OWNER_FORMS}"
         )
     elif status == "Open" and not asked(blockers, rest):
         return (
@@ -100,6 +110,54 @@ def row_error(row: str, acceptance: list[str], blockers: str) -> str | None:
                 "user|client, <place of the answer>`"
             )
     return None
+
+
+def records_yes(sections: dict[str, str], name: str) -> bool:
+    """A `Proposal` row that names `name` and holds a person's yes."""
+    for line in sections.get(SECTION, "").splitlines():
+        row = line.strip()
+        at, status = row_status(row)
+        if row.startswith(("- ", "* ", "+ ")) and status == "Proposal":
+            proposal, mark, answer = row[at + len(status) + 5 :].rpartition("; yes — ")
+            if (
+                mark
+                and proposal.strip()
+                and decided(answer)
+                and name in row[:at] + proposal
+            ):
+                return True
+    return False
+
+
+EDIT_REFUSAL = (
+    "HE-UI-SOURCE: this change edits DESIGN.md, the source of the fonts, colours and sizes of the screens. "
+    "Use a value that DESIGN.md already holds. "
+    "Or ask the person, then record their yes in a row of Sources + coverage in a plan of this branch: "
+    "`- <item>: Proposal — <the change to DESIGN.md>; yes — user, <place of the answer>`"
+)
+
+
+def edit_refusals(root: Path, changed: set[str]) -> list[str]:
+    """The refusal of a change to DESIGN.md in a project whose token rules read it (one that lists `ui_paths`), unless a plan changed in the same branch records the person's yes; a push judges the range since the last push, so the plans are read over the whole branch."""
+    from gate_config import changed_files
+    from shipping import ShippingError, load_policy
+
+    try:
+        policy = load_policy(root, required=False)
+    except ShippingError:
+        return []
+    if policy is None or not policy["ui_paths"]:
+        return []
+    point = plans.default_branch_point(root)
+    for name in sorted(changed | ((point and changed_files(root, point)) or set())):
+        path = root / name
+        if plans.is_plan_path(Path(name)) and path.is_file():
+            sections, _ = plans._parse_sections(
+                path.read_text(errors="replace"), allow_placeholders=True
+            )
+            if records_yes(sections, "DESIGN.md"):
+                return []
+    return [EDIT_REFUSAL]
 
 
 def standing_words(plan: Path) -> str:
@@ -181,51 +239,47 @@ def form_errors(sections: dict[str, str], plan: Path | None = None) -> list[str]
     ]
     if missing_lines:
         return missing_lines
-    entries = [entry.strip() for entry in ENTRY_END.split(sources[0]) if entry.strip()]
+    entries = [entry.strip() for entry in split_outside(sources[0]) if entry.strip()]
     unread = [entry for entry in entries if not read_state(entry)]
+    problems: list[str] = []
     if unread:
-        return [
-            (
-                f"source '{unread[0][:60]}' is not read in full; read the parts that you have not read, and change "
-                "the entry to `<the source>, read in full`. If you cannot read a part, name that part in "
-                f"this entry and {PAUSE}. After the user excludes it in this session, add "
-                "`excluded by the user, \"<the person's own sentence that excludes "
-                'it>"` to this entry'
-            )
-        ]
+        problems.append(
+            f"source '{unread[0][:60]}' is not read in full; read the parts that you have not read, and change "
+            "the entry to `<the source>, read in full`. If you cannot read a part, name that part in "
+            f"this entry and {PAUSE}. After the user excludes it in this session, add "
+            "`excluded by the user, \"<the person's own sentence that excludes "
+            'it>"` to this entry'
+        )
     unquoted = [
         entry
         for entry in entries
         if "excluded by the user" in entry and not PERSON_QUOTE.search(entry)
     ]
     if unquoted:
-        return [
-            (
-                f"the source entry `{unquoted[0]}` says that the user excluded a "
-                f"part, but it quotes none of the person's words:{skip_cases('source')}"
-            )
-        ]
-    if coordinator := coordinator_errors(entries, rows, plan):
-        return coordinator
+        problems.append(
+            f"the source entry `{unquoted[0]}` says that the user excluded a "
+            f"part, but it quotes none of the person's words:{skip_cases('source')}"
+        )
+    problems += coordinator_errors(entries, rows, plan)
     reviewer = found["Reviewer"][0].lower()
     if reviewer.startswith(NO_READER if len(entries) > 1 else "pending"):
-        return [
-            (
-                "the second reader has not run; a second reader is required for "
-                "more than one source and for one large source. Start a "
-                "reader, give it only the sources and the plan, repair what it "
-                "finds and write its result on the 'Reviewer:' line. No reader "
-                f"can start: set `Reviewer: Pending` and write that {PAUSE}"
-            )
-        ]
+        problems.append(
+            "the second reader has not run; a second reader is required for "
+            "more than one source and for one large source. Start a "
+            "reader, give it only the sources and the plan, repair what it "
+            "finds and write its result on the 'Reviewer:' line. No reader "
+            f"can start: set `Reviewer: Pending` and write that {PAUSE}"
+        )
     if not rows:
-        return [f"needs {ROWS}"]
+        return [*problems, f"needs {ROWS}"]
     decisions = "\n" + sections.get("Decisions + authorization", "")
     block = decisions.partition("\nBlockers:")[2].partition("\nHandoff:")[0]
     label = block.partition("\n")[0].strip()
     blockers = "" if not label or plans.no_blockers(label) else block.lower()
     acceptance = sections.get("Acceptance + steps", "").splitlines()
-    return [error for row in rows if (error := row_error(row, acceptance, blockers))]
+    return problems + [
+        error for row in rows if (error := row_error(row, acceptance, blockers))
+    ]
 
 
 def read_state(entry: str) -> bool:

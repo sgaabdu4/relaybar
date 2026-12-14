@@ -6,6 +6,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -17,11 +18,7 @@ from project_files import GIT_LISTING, PROBLEMS_HEADER, keeping, problem_note
 
 HOOK_IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,200}")
 CLAUDE_WRAPPERS = frozenset({"CLAUDE.md", "CLAUDE.local.md"})
-FAILED_COMMAND_LINE = re.compile(
-    r"FAIL (\S+?)(?: \(exit \d+;|: [^\n]*; elapsed)(?:[^\n]*? @ (\S+))?"
-)
 
-# The HE Build handoff line, not a quoted or negated mention of it.
 UNCHANGED_PASS = "Hard Eng: unchanged since last passing check; not rerun."
 SHIP_CLAIM = re.compile(r"^[*_ ]*Ready for ship[*_]*\s*[—–-]", re.MULTILINE)
 
@@ -224,7 +221,8 @@ PR_TOOL_HOOK: JsonObject = {
     "matcher": "mcp__.*pull_request_(create|update)",
     "hooks": [{"type": "command", "command": POLL_COMMAND, "timeout": 5}],
 }
-CLAUDE_TOOL_HOOKS = [POLL_HOOK, PR_TOOL_HOOK, PREVIEW_HOOK]
+QUESTION_HOOK: JsonObject = {**POLL_HOOK, "matcher": "AskUserQuestion"}
+CLAUDE_TOOL_HOOKS = [POLL_HOOK, PR_TOOL_HOOK, PREVIEW_HOOK, QUESTION_HOOK]
 # Its own script: hard-eng.py loads gate_runner, which loads every gate module.
 FAILURE_COMMAND = TOOL_COMMAND.format("failures")
 FAILURE_HOOK: JsonObject = {
@@ -419,6 +417,17 @@ def session_state(root: Path, payload: JsonObject) -> Path | None:
     return root / ".hard-eng/sessions" / (identifier + ".json")
 
 
+def live_siblings(state: Path) -> list[str]:
+    """Refresh this session's state time, then list the other states written in the last 30 minutes; no file opened."""
+    with suppress(OSError), os.scandir(state.parent) as entries:
+        os.utime(state)
+        late, found = time.time() - 1800, [e for e in entries if e.name[-5:] == ".json"]
+        return [
+            e.path for e in found if e.path != str(state) and e.stat().st_mtime > late
+        ]
+    return []
+
+
 def untracked(root: Path) -> list[str]:
     return subprocess.check_output(
         [*GIT_LISTING, "ls-files", "-z", "--others", "--exclude-standard"],
@@ -513,7 +522,8 @@ def record_session(root: Path, payload: JsonObject) -> bool:
         state.parent.mkdir(parents=True, exist_ok=True)
         others = None if tree[1] else background(lambda: untracked(root), failures)
         dirty = dirty_files(root, tree[0], others) if others else {}
-        state.write_text(json.dumps({"base": tree[0], "dirty": dirty}))
+        saved = {"base": tree[0], "dirty": dirty, "started": time.time()}
+        state.write_text(json.dumps(saved))
     except failures:
         return False
     return True
@@ -538,6 +548,10 @@ def session_context(root: Path, payload: JsonObject) -> str:
 
     if note := restore_note(root):
         messages.append(note)
+    if (state := session_state(root, payload)) and live_siblings(state):
+        from shared_checkout import START_WARNING
+
+        messages.append(START_WARNING)
     messages.append(gates())
     if scan is not None:
         try:
@@ -621,36 +635,6 @@ def passed_notice(
     return {"systemMessage": notice} if notice else completion_notice(agent, output)
 
 
-def failure_summary(log: str) -> str:
-    """Failed gate names, then the first failing gate's output from its start."""
-    from debt import bounded, keep_debt_lines
-
-    failures = FAILED_COMMAND_LINE.findall(log)
-    failures = [f for f in failures if f"\nDEBT {f[0]} @ {f[1]}:" not in log]
-    if not failures:
-        return bounded(log, tail=True)
-    named = {p for _, p in failures} - {".", ""}
-    labels = [f"{n} @ {p}" if named else n for n, p in failures]
-    heading = "Failed gates: " + ", ".join(dict.fromkeys(labels)) + "\n"
-    name, package = failures[0]
-    name = re.escape(name)
-    owner = re.escape(f"{package}/" if package else "") or r"(?:\S*/)?"
-    start = re.search(rf"OUTPUT {owner}{name}[^\n]*\n", log)
-    if start is None:
-        return heading + bounded(log, tail=True)
-    body = log[start.end() :]
-    where = f" @ {re.escape(package)}" if package else r"(?: @ \S+)?"
-    finished = name + r"(?: \(exit|:)[^\n]*" + where + r"(?!\S)"
-    end = re.search(rf"(?m)^(?:CHECK|OUTPUT) \S*/\S+|(?:PASS|FAIL) {finished}", body)
-    cut = end.start() if end else len(body)
-    beyond = rf"(?m)^(?:FAIL {name}{where}: (?:findings beyond|\d+ recorded lines are fixed).*\n(?:  .*\n)*|Hard Eng: {name} stopped at its limit;.*\n)"
-    return (
-        heading
-        + bounded(keep_debt_lines(body[:cut], log))
-        + "".join(re.findall(beyond, body[cut:])[:1])
-    )
-
-
 def show_decisions(root: Path, names: list[str], state: Path | None) -> str:
     """Accepted ADRs matching these files and not yet shown this session; records them as shown."""
     from plans import matched_decisions
@@ -716,7 +700,11 @@ def run_check(root: Path, base: str, building: bool) -> tuple[int, str]:
         text = log.read().decode("utf-8", errors="replace")
         if PROBLEMS_HEADER in text:
             text = text.replace(problem_note(root), "")
-        return returncode, text if returncode == 0 else failure_summary(text)
+        if returncode == 0:
+            return returncode, text
+        from failed_gates import failure_summary
+
+        return returncode, failure_summary(text)
 
 
 def last_check(state: Path | None) -> JsonObject:
@@ -871,6 +859,12 @@ def checked_session(
         base, head = session_scope(root, base, recorded)
         current = dirty_files(root, base, others)
         names = [name for name, digest in current.items() if before.get(name) != digest]
+        if recorded and state and (siblings := live_siblings(state)):
+            from shared_checkout import later_notice
+
+            new = set(others()) - set(before)
+            if note := later_notice(state, siblings, names, new):
+                return with_freshness(root, {"systemMessage": note})
         seen.append((base, names))
         notice, unfinished = planning_feedback(root, set(names))
         if unfinished:

@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
@@ -168,23 +168,54 @@ OUTPUT_FOLDERS = {
 }
 
 
+def _local_status(root: Path, checkout: Path) -> tuple[set[str], set[str]]:
+    from ship_actions import local_files, within_root
+
+    placed: set[str] = set()
+    copied_files: set[str] = set()
+    resolved: Path | None = None
+    for name, copied in local_files(root):
+        path, source = checkout / name, root / name
+        if copied:
+            if name.endswith("/"):
+                if not path.is_symlink() and path.is_dir():
+                    placed.add(f"!! {name}")
+            else:
+                copied_files.add(name)
+                if (
+                    not path.is_symlink()
+                    and path.is_file()
+                    and source.is_file()
+                    and within_root(source, (resolved := resolved or root.resolve()))
+                    and path.read_bytes() == source.read_bytes()
+                ):
+                    placed.add(f"!! {name}")
+        elif path.resolve() == source.resolve():
+            placed.add(f"!! {name}")
+    return placed, copied_files
+
+
 def placed_by_hard_eng(root: Path, checkout: Path) -> set[str]:
     """Status lines for what link_local_files put in this worktree."""
-    from ship_actions import local_files
-
-    return {
-        f"!! {name}"
-        for name, copied in local_files(root)
-        if copied or (checkout / name).resolve() == (root / name).resolve()
-    }
+    return _local_status(root, checkout)[0]
 
 
-def changed_copies(root: Path, checkout: Path, folder: str) -> list[str]:
+def changed_copies(
+    root: Path,
+    checkout: Path,
+    folder: str,
+    copied_files: set[str] | frozenset[str] = frozenset(),
+    own: set[str] | frozenset[str] = frozenset(),
+) -> list[str]:
     """Paths in a copied folder that the main checkout does not hold with the same content."""
     changed = []
     for path in sorted((checkout / folder).rglob("*")):
         name = path.relative_to(checkout)
-        if not same_copy(path, root / name):
+        rel = name.as_posix()
+        if rel in copied_files:
+            if f"!! {rel}" not in own:
+                changed.append(str(name))
+        elif not same_copy(path, root / name):
             changed.append(str(name))
     return changed
 
@@ -268,14 +299,19 @@ def other_proof_files(target: Path) -> list[str]:
 
 
 def loose_ignored(
-    main: Path, target: Path, name: str, reports: list[PurePosixPath]
+    main: Path,
+    target: Path,
+    name: str,
+    reports: list[PurePosixPath],
+    copied_files: set[str] | frozenset[str] = frozenset(),
+    own: set[str] | frozenset[str] = frozenset(),
 ) -> bool:
     """An ignored path that is no work: a regenerable folder, or a copy of the main checkout's path."""
     if regenerable(target, name, reports):
         return True
     path = target / name.rstrip("/")
     if path.is_dir() and not path.is_symlink():
-        return not changed_copies(main, target, name.rstrip("/"))
+        return not changed_copies(main, target, name.rstrip("/"), copied_files, own)
     return same_copy(path, main / name.rstrip("/"))
 
 
@@ -284,7 +320,7 @@ def checkout_work(target: Path) -> list[str]:
     from ship_actions import worktrees
 
     main = Path(worktrees(target)[0]["worktree"])
-    own = placed_by_hard_eng(main, target)
+    own, copied_files = _local_status(main, target)
     status = status_lines(
         git(
             target,
@@ -305,7 +341,9 @@ def checkout_work(target: Path) -> list[str]:
         if line not in own | STACK_STATE | {PROOF_FOLDER}
         and not line.startswith(folders)
         and not (
-            line.startswith(IGNORED) and loose_ignored(main, target, line[3:], reports)
+            line.startswith(IGNORED)
+            and line[3:].rstrip("/") not in copied_files
+            and loose_ignored(main, target, line[3:], reports, copied_files, own)
         )
     ]
     if PROOF_FOLDER in status:
@@ -442,6 +480,7 @@ class Action(NamedTuple):
 class Plan(NamedTuple):
     actions: list[Action]
     kept: list[str]
+    worktrees: tuple[Path, ...]
 
 
 def run_command(command: list[str], cwd: Path) -> Ran:
@@ -687,15 +726,16 @@ def plan_tidy(
     """Read-only: which merged worktrees and old backend images go, and what stays with its reason; `used` holds the images the removed task worktree pinned, `pull_merged` tells whether the forge merged a pull request with that head, and the sweep that runs with no ship step plans no images."""
     from ship_actions import worktrees
 
-    records = worktrees(coordinator)
-    main = Path(records[0]["worktree"])
+    listed = worktrees(coordinator)
+    recorded = tuple(Path(record["worktree"]) for record in listed)
+    main = recorded[0]
     here = Path.cwd().resolve()
-    others = records[1:]
+    others = listed[1:]
     actions: list[Action] = []
     kept: list[str] = []
-    stays = [Path(record["worktree"]) for record in records]
+    stays = list(recorded)
     pinned = set(used)
-    busy = busy_folders(run) if others else []
+    busy: list[Path] | None = busy_folders(run) if others else []
     plain = not others or run(
         ["git", "config", "--get", "extensions.refstorage"], coordinator
     ).out.strip() in {"", "files"}
@@ -729,7 +769,7 @@ def plan_tidy(
             why = f"it could not be checked: {error}"
         stack: list[list[str]] = []
         if not why:
-            rest = [Path(other["worktree"]) for other in records if other is not record]
+            rest = [Path(other["worktree"]) for other in listed if other is not record]
             try:
                 stack = stack_commands(path, rest, run)
             except ValueError as error:
@@ -750,13 +790,13 @@ def plan_tidy(
         )
     scratch.close()
     if not images:
-        return Plan(actions, kept)
+        return Plan(actions, kept, recorded)
     try:
         image_actions, limits = image_plan(main, stays, pinned, base, run)
     except ValueError as error:
         image_actions: list[Action] = []
         limits = [f"images: not checked, because {error}"]
-    return Plan(actions + image_actions, kept + limits)
+    return Plan(actions + image_actions, kept + limits, recorded)
 
 
 def pins(root: Path) -> set[str]:
@@ -877,15 +917,45 @@ def apply_plan(plan: Plan, cwd: Path, run: Runner = run_command) -> list[str]:
     ]
 
 
+def _removed_worktrees(lines: list[str]) -> list[Path]:
+    prefix = "Cleanup removed merged worktree "
+    return [
+        Path(line.removeprefix(prefix)) for line in lines if line.startswith(prefix)
+    ]
+
+
+def _staying_worktrees(recorded: Iterable[Path], removed: Iterable[Path]) -> list[Path]:
+    dead = {path.resolve() for path in removed}
+    return [path for path in recorded if path.resolve() not in dead]
+
+
+def stale_namespace_lines(
+    keep: Iterable[Path],
+    removed: Iterable[Path],
+    commands: list[str] | None = None,
+) -> list[str]:
+    """Remove stale Hard Eng browser namespaces while keeping every staying checkout and live session."""
+    from browser_engine import remove_stale_namespaces
+
+    gone = remove_stale_namespaces(keep, dead_checkouts=removed, commands=commands)
+    return [f"Cleanup removed stale browser namespace {path}" for path in gone]
+
+
 def tidy_worktrees(
     coordinator: Path, base: str, pull_merged: PullMerged | None = None
 ) -> int:
     """Remove the merged worktrees and print each removal and each kept item; returns how many went."""
     plan = plan_tidy(coordinator, base, pull_merged=pull_merged, images=False)
     lines = apply_plan(plan, coordinator)
-    for line in lines:
+    gone = _removed_worktrees(lines)
+    ns_lines = (
+        stale_namespace_lines(_staying_worktrees(plan.worktrees, gone), gone)
+        if gone
+        else []
+    )
+    for line in [*lines, *ns_lines]:
         print(line, file=sys.stderr, flush=True)
-    return sum(line.startswith("Cleanup removed merged worktree ") for line in lines)
+    return len(gone)
 
 
 def tidy(
@@ -893,15 +963,19 @@ def tidy(
     base: str,
     used: set[str] | None = None,
     run: Runner | None = None,
+    removed: Iterable[Path] = (),
 ) -> None:
     run = run or run_command
     plan = plan_tidy(coordinator, base, run, used=frozenset(used or ()))
-    for line in [*apply_plan(plan, coordinator, run), *old_browser_lines()]:
+    lines = apply_plan(plan, coordinator, run)
+    gone = [*_removed_worktrees(lines), *removed]
+    browser_lines = old_browser_lines(_staying_worktrees(plan.worktrees, gone), gone)
+    for line in [*lines, *browser_lines]:
         print(line, flush=True)
 
 
-def old_browser_lines() -> list[str]:
-    """Remove the browser copies that the pinned shell replaced; with no list of running processes, keep them all."""
+def old_browser_lines(keep: Iterable[Path], removed: Iterable[Path]) -> list[str]:
+    """Remove the browser copies that the pinned shell replaced and stale Hard Eng namespaces; with no list of running processes, keep them all."""
     from browser_engine import agent_browser, remove_old_browsers, running_commands
     from tool_setup import shared_tool_folder
 
@@ -912,4 +986,5 @@ def old_browser_lines() -> list[str]:
         ]
     tool = agent_browser() or ""
     gone = remove_old_browsers(tool, shared_tool_folder(), commands)
-    return [f"Cleanup removed old browser copy {path}" for path in gone]
+    ns_lines = stale_namespace_lines(keep, removed, commands)
+    return [*(f"Cleanup removed old browser copy {path}" for path in gone), *ns_lines]

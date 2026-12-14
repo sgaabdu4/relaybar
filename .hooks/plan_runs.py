@@ -55,7 +55,11 @@ def skip_cases(kind: str) -> str:
         f'{thing} as `{start}"<the person\'s words>"`. For a short answer such as '
         f'`yes`, write `{start}asked "<your question>", the user said "yes"`. Copy '
         "the person's words and your question exactly as they were written."
-        "\n  - The person decided it in another place, such as an earlier chat, "
+        "\n  - The person decided it in another session on this machine, such as "
+        "the coordinator's, and you have their exact words: write it as above and "
+        "add `(session <that session's ID>)`."
+        "\n  - The person decided it in another place, such as a chat you have no "
+        "ID or exact words for, "
         f"or you cannot tell: do not change {thing} before the person answers. Ask "
         "the person to confirm the skip. Use one question for all the skips and "
         f"exclusions of the plan that need this. After a yes, write {thing} as "
@@ -82,7 +86,8 @@ REAL_HELP = (
     "no outside service>`. With no approved test account, keep Required, set the "
     "plan to Draft and ask the user for one. If the user decides to skip the run, write "
     "`Real service: N/A — user, this session: <reason>, \"<the person's "
-    'own sentence from this session that decides the skip>"`'
+    'own sentence from this session that decides the skip>"`, or with that sentence '
+    "from the session where the person decided, and `(session <its ID>)`"
 )
 FORMS = {
     E2E: (
@@ -146,7 +151,7 @@ def _skipped_test_project(text: str, plan: Path) -> tuple[str, str] | None:
     from plan_controls import plan_root
 
     root = plan_root(plan)
-    named = staging_names(root) if root is not None else {}
+    named: dict[str, str] = staging_names(root) if root is not None else {}
     words = "".join(c if c.isalnum() or c in "_-" else " " for c in text).split()
     for word in words:
         if (file := named.get(word.lower())) is not None:
@@ -296,7 +301,7 @@ def ux_proof_errors(
         )
     ):
         errors.append(
-            "UX Before needs the actual baseline image; only a new app or design-system mock may explain its absence"
+            "UX Before needs exactly one Markdown image, one picture of the actual baseline; only a new app or design-system mock may explain its absence"
         )
     proposed_raw = _try_field(content, "Proposed", errors)
     proposed = UX_IMAGE.fullmatch(proposed_raw) if proposed_raw is not None else None
@@ -310,8 +315,113 @@ def ux_proof_errors(
         plans._collect(errors, lambda n=name: plans.evidence_field(content, n))
     if not legacy:
         plans._collect(errors, lambda: plans.judged_plan_controls(content, plan, age))
-        plans._collect(errors, lambda: plans.judged_rules(content, age))
+        plans._collect(errors, lambda: judged_rules(content, age))
     return errors
+
+
+ALWAYS_USABILITY_RULES = {
+    "Hierarchy",
+    "Alignment",
+    "Spacing",
+    "Design system",
+    "Craft",
+    "Accessibility",
+    "Widths",
+}
+
+
+def _ux_verdict_errors(
+    given: dict[str, list[tuple[str, str]]],
+    rules: dict[str, list[str]],
+    age: Callable[[], bool] | None,
+) -> list[str]:
+    rule_errors: list[str] = []
+    na_rules: list[str] = []
+    for label, ((verdict, text),) in given.items():
+        if verdict == "Fail":
+            rule_errors.append(
+                f"UX Rules: {label} is Fail; fix the design, inspect it again and judge it again before it is shown"
+            )
+        elif verdict == "Pass" and (absent := uncounted(text, rules[label])):
+            example = ", ".join(f"3 {unit}" for unit in rules[label])
+            rule_errors.append(
+                f"UX Rules: {label} needs a number before the word {', '.join(absent)}; write the line like `- {label}: Pass — {example}`"
+            )
+        elif verdict == "N/A" and label in ALWAYS_USABILITY_RULES:
+            na_rules.append(label)
+    if na_rules and (age is None or age()):
+        rule_errors += [
+            f"UX Rules: {label} applies to every screen change; judge Pass or Fail, or set `Status: Draft` with `Handoff: Clarification` and a Blocker"
+            for label in na_rules
+        ]
+    return rule_errors
+
+
+def ux_rules(content: str, age: Callable[[], bool] | None) -> None:
+    """Each Usability rule gets one Pass, Fail or N/A line; a Fail or an N/A on a rule that every screen change shows cannot pass."""
+    if plans.NOT_APPLICABLE_WITH_REASON.fullmatch(content.strip()):
+        return
+    labels = f"\n{content}".count("\nRules:")
+    if labels != 1:
+        raise ValueError(
+            f"UX Rules is missing; judge the inspected image against each Usability rule of {plans.UX_REFERENCE} and add one line per rule; the field is a line that starts with `Rules:`"
+            if not labels
+            else f"plan needs one 'Rules:' field, found {labels}"
+        )
+    rules = dict(plans.usability_rules())
+    given: dict[str, list[tuple[str, str]]] = {}
+    bad = []
+    for line in plans.rule_lines(content):
+        label, verdict, text, problem = plans.split_rule_line(line)
+        if problem:
+            bad.append(f"{label or line[:40]} {problem}")
+        given.setdefault(label, []).append((verdict, text))
+    wrong = [
+        f"{reason}: {', '.join(names)}"
+        for reason, names in (
+            ("not a rule", [label for label in given if label not in rules]),
+            ("no line", [label for label in rules if label not in given]),
+            ("two lines", [label for label, lines in given.items() if len(lines) > 1]),
+            ("bad line", bad),
+        )
+        if names
+    ]
+    if wrong:
+        raise ValueError(
+            "UX Rules needs one `- <rule>: Pass|Fail|N/A — text` line for each Usability rule; "
+            + "; ".join(wrong)
+            + f"; add a line for each rule of {plans.UX_REFERENCE}"
+            + (
+                "; the rule lines stand in one block below `Rules:` with no empty line between them"
+                if any(w.startswith("no line") for w in wrong)
+                else ""
+            )
+        )
+    if rule_errors := _ux_verdict_errors(given, rules, age):
+        raise ValueError("; ".join(rule_errors))
+
+
+def uncounted(text: str, units: list[str]) -> list[str]:
+    """The unit words that have no number directly before them in the Pass text."""
+    words = [word.strip(",.;:()") for word in text.lower().split()]
+    return [
+        unit
+        for unit in units
+        if not any(
+            word in {unit, unit.removesuffix("s")} and words[n - 1].isdigit()
+            for n, word in enumerate(words)
+            if n
+        )
+    ]
+
+
+def judged_rules(content: str, age: Callable[[], bool] | None) -> None:
+    """A Complete plan untouched since the last Hard Eng update may predate the Rules field."""
+    try:
+        ux_rules(content, age)
+    except ValueError:
+        if "\nRules:" in f"\n{content}" or age is None or age():
+            raise
 
 
 ANSWER_STARTS = ("Review declined:", "Decision:")
@@ -384,6 +494,7 @@ def active_plan_errors(
     status: str,
     *,
     changed: bool,
+    age: Callable[[], bool] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     if decisions := sections.get("Decisions + authorization", "").strip():
@@ -393,13 +504,7 @@ def active_plan_errors(
         except ValueError as error:
             errors.append(str(error))
     legacy = status == "Complete" and not changed
-    asked: list[bool] = []
-
-    def age() -> bool:
-        asked[:] = asked or [plans.touched_since_update(path)]
-        return asked[0]
-
-    soft = age if status == "Complete" else None
+    soft = (age or plans.lazy_age(path)) if status == "Complete" else None
     errors.extend(
         plans.readiness_errors(sections, status, legacy=legacy, age=soft, plan=path)
     )
@@ -422,6 +527,15 @@ def active_plan_errors(
     return errors
 
 
+def ready_gaps(path: Path, status: str, stage: str) -> str:
+    if (status, stage) != ("Draft", "Ready"):
+        return ""
+    content = path.read_text()
+    sections, errors = plans._parse_sections(content)
+    errors += active_plan_errors(path, content, sections, "Ready", changed=True)
+    return f". As Ready it also needs: {'; '.join(errors)}" if errors else ""
+
+
 def cited_run_errors(path: Path, verification: str) -> list[str]:
     """A Passed E2E line that cites a CI run needs that run to have passed on this commit."""
     try:
@@ -430,8 +544,8 @@ def cited_run_errors(path: Path, verification: str) -> list[str]:
         return []
     if kind != "Passed" or "/actions/runs/" not in text:
         return []
-    from forge import is_ci_env
     from plan_ci_run import ci_run_errors
+    from project_files import is_ci_env
     from shipping import ShippingError, git
 
     if is_ci_env():

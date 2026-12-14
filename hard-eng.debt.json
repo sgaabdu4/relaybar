@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "schedules": [
+    {
+      "total": 24,
+      "prs": 0
+    }
+  ],
+  "gates": {},
+  "rules": {
+    "E2E-PORTS": {
+      "scripts/pool-eNe-installs.sh:N hard-codes localhost port N; read the port or base URL from an env var or a free-port helper": 3,
+      "scripts/pool-eNe-lib.sh:N hard-codes localhost port N; read the port or base URL from an env var or a free-port helper": 1,
+      "scripts/pool-eNe-moves.sh:N hard-codes localhost port N; read the port or base URL from an env var or a free-port helper": 6,
+      "scripts/pool-eNe-moves.sh:N kills servers by process name; stop only the PID or process group started by this run": 1,
+      "scripts/pool-eNe.sh:N hard-codes localhost port N; read the port or base URL from an env var or a free-port helper": 6,
+      "scripts/pool-eNe.sh:N kills servers by process name; stop only the PID or process group started by this run": 2
+    },
+    "HE-ENV-CONFIG": {
+      ".gitignore:N does not ignore .env.local and .env.*.local (root and nested); add `.env.local` and `.env.*.local` to .gitignore": 1,
+      "Sources/RelaybarCore/PoolCommand.swift:N reads environment variables outside a config owner; move reads into the package config owner (or declare it in shipping.config_owners)": 1,
+      "Sources/RelaybarCore/PoolPaths.swift:N reads environment variables outside a config owner; move reads into the package config owner (or declare it in shipping.config_owners)": 1,
+      "environments/local.json:N is missing; create non-secret config for the local environment": 1,
+      "environments/production.json:N is missing; create non-secret config for the production environment, or list this project's environments in shipping.environments": 1
+    }
+  }
+}

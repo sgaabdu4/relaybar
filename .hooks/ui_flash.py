@@ -11,7 +11,11 @@ const drawn = (el) => {
   const s = getComputedStyle(el), b = el.getBoundingClientRect();
   return b.width > 1 && b.height > 1 && s.visibility !== "hidden" && s.display !== "none" && +s.opacity > 0;
 };
-const seesMedia = (root) => [...root.querySelectorAll(MEDIA)].some((el) => el.checkVisibility(VISIBLE) && drawn(el));
+const shownMedia = (root) => [root, ...[root, ...root.querySelectorAll("*")].flatMap((el) => (el.shadowRoot ? [el.shadowRoot] : []))]
+  .flatMap((part) => [...part.querySelectorAll(MEDIA)]).filter((el) => el.checkVisibility(VISIBLE) && drawn(el));
+const area = (el) => { const b = el.getBoundingClientRect(); return b.width * b.height; };
+let canvasOn = false;
+const canvasApp = (media) => media.length > 0 && media.every((el) => el.localName === "canvas") && Math.max(...media.map(area)) >= 0.5 * innerWidth * innerHeight;
 const barText = (el) => (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 200);
 const barsOf = (node, outer) => {
   if (outer || node.nodeType !== 1) return [];
@@ -20,7 +24,7 @@ const barsOf = (node, outer) => {
 };
 const removed = [], added = [];
 const seen = new Set(), settled = new Map();
-let hadMain = false, blankRun = null, busyRun = null, visit = null, lastPath = null, pending = false, tick = 0;
+let hadMain = false, blankRun = null, busyRun = null, dropRun = null, visit = null, lastPath = null, pending = false, tick = 0;
 const watch = (records) => {
   const now = performance.now();
   for (const m of records) {
@@ -48,21 +52,30 @@ const sample = () => {
   if (main) hadMain = true;
   const root = main || (hadMain ? null : document.body);
   const text = root && root.checkVisibility(VISIBLE) ? root.innerText : "";
-  const blank = !root || !(/\S/.test(text) || seesMedia(root));
+  const media = root && !/\S/.test(text) ? shownMedia(root) : [];
+  const app = canvasApp(media);
+  if (app !== canvasOn) { canvasOn = app; frames.push({ kind: "canvas", t: now, on: app }); }
+  const blank = !root || !(/\S/.test(text) || media.length);
   if (blank) {
     if (!blankRun) { blankRun = { kind: "blank", t: now, frames: 0 }; frames.push(blankRun); }
     blankRun.frames++;
   } else blankRun = null;
   const path = location.pathname;
-  if (path !== lastPath) { visit = { revisit: seen.has(path), t: now }; seen.add(path); lastPath = path; busyRun = null; }
+  if (path !== lastPath) { visit = { revisit: seen.has(path), t: now }; seen.add(path); lastPath = path; busyRun = null; dropRun = null; }
   const size = text.length, before = settled.get(path) || 0;
   const busy = Boolean(root) && [...(root.matches(BUSY) ? [root] : []), ...root.querySelectorAll(BUSY)].some(drawn);
+  const run = (kind) => ({ kind, t: now, path, revisit: visit.revisit, visitT: visit.t, before, size });
   if (busy && size < TEXT_SHARE * before) {
-    if (!busyRun) { busyRun = { kind: "loading", t: now, path, revisit: visit.revisit, visitT: visit.t, before, size }; frames.push(busyRun); }
+    dropRun = null;
+    if (!busyRun) { busyRun = run("loading"); frames.push(busyRun); }
     busyRun.size = Math.min(busyRun.size, size);
   } else {
     busyRun = null;
-    if (!blank) settled.set(path, size);
+    if (!blank) {
+      if (dropRun && size >= TEXT_SHARE * dropRun.before) { dropRun.back = now; dropRun = null; }
+      else if (size < TEXT_SHARE * before) { dropRun = run("drop"); frames.push(dropRun); }
+      settled.set(path, size);
+    }
   }
   if (blank || busy || removed.length) schedule();
 };
@@ -77,7 +90,8 @@ for (const entry of window.__heFrames) {
   if (entry.kind === "blank" && entry.t > firstAction && entry.frames >= LIMITS.blank_frames) found.push({ rule: "blank-main", at: "main", frames: entry.frames });
   if (entry.kind === "remount" && entry.since > firstAction) found.push({ rule: "frame-remount", at: entry.id ? `${entry.tag}#${hide(entry.id)}` : entry.tag });
   const keptPath = (e) => taken.some((c) => c.t > e.visitT && c.t < e.t);
-  if (entry.kind === "loading" && entry.t > firstAction && (entry.revisit ? entry.visitT > firstAction : keptPath(entry))) found.push({ rule: "page-loading", at: entry.path.split("/").map((part) => (looksPrivate(part) ? "[hidden]" : part)).join("/") });
+  const placeholder = entry.kind === "drop" && entry.back && !taken.some((c) => c.t > entry.t && c.t < entry.back);
+  if ((entry.kind === "loading" || placeholder) && entry.t > firstAction && (entry.revisit ? entry.visitT > firstAction : keptPath(entry))) found.push({ rule: "page-loading", at: entry.path.split("/").map((part) => (looksPrivate(part) ? "[hidden]" : part)).join("/") });
 }
 """
 PRESS_STYLE_JS = r"""const PRESS_PROPS = /^(transform|scale|translate|rotate|opacity|filter|box-shadow|color|border-color|border-(top|right|bottom|left)-color|background.*)$/;
