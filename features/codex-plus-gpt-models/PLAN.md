@@ -1,0 +1,59 @@
+# Codex+ lists only GPT models
+
+Status: Ready
+
+## Outcome + scope
+
+On the Mac, `codex+` (terminal and T3 Code's Codex+ entry) lists only the helper's OpenAI models instead of every Claude, Gemini and Antigravity model the helper serves. Non-goals: blocking a non-GPT model name typed by hand (Codex still sends unlisted names; CLIProxyAPI 8.1.20 has no per-client model limit), the Linux client's `codex+` and `~/.codex/config.toml` (no JSON tool there, and a missing catalog file stops Codex), any helper config change.
+Journeys: N/A — no screen or step changes; T3 Code's Codex+ model menu shows fewer entries (77 → 11 visible on the owner's helper).
+
+## Sources + coverage
+
+Sources: N/A — the owner's chat request is the only source.
+Deliverables: None
+
+## Repository context
+
+Owners: `Sources/RelaybarCore/PoolConfig.swift` (`codexPlus` launcher text), `Sources/RelaybarCore/PoolPaths.swift` (file locations), `Sources/RelaybarCore/PoolSetup.swift` (`finishLocal`, `ensureAgyPlus`), `Sources/Relaybar/PoolController.swift:64` (start-up refresh), `Sources/RelaybarCore/PoolTeardown.swift:157` (Stop removes terminal commands). Evidence: helper `GET /v1/models` returns 74 models (21 openai, 20 anthropic, 33 antigravity) to every client; CLIProxyAPI v8.1.20 `internal/api/server_routes.go` `unifiedModelsHandler` and `internal/client/codex/models` build one mixed Codex catalog with no provider filter; Codex `model_catalog_json` replaces the remote catalog (`codex-rs/core/src/config/mod.rs`), fails on a missing or empty file, and falls back for unlisted slugs (`codex-rs/core/src/session/turn_context.rs`).
+Same cause: First fix of this cause. Other places the mixed list reaches: Claude+ (T3 Code uses its bundled Claude catalog — not affected), `agy+` (Antigravity CLI — not checked), Linux client Codex (excluded above).
+Single source: Catalog path → `PoolPaths.codexModels` only; launcher text → `PoolConfig.codexPlus` only; launcher refresh for existing installs → one `PoolSetup` function that replaces `ensureAgyPlus` (searched `Sources` for `ensureAgyPlus`, `codexPlus(`: one caller each on the Mac path).
+
+## Decisions + authorization
+
+Blockers: None
+Handoff: Approval
+Authority: Owner chat 2026-12-14: "yes" to building the suggested Codex+ GPT-only model list fix. Delivery up to a PR; merge needs the owner's word.
+
+## Acceptance + steps
+
+- [ ] Mac `codex+` passes `-c model_catalog_json="<Application Support>/Relaybar/codex-models.json"` only when that file is non-empty; without it, Codex starts as before → `Tests/RelaybarCoreTests/PoolConfigTests.swift::codexPlusUsesTheGPTListOnlyWhenPresent`
+- [ ] Refresh runs in the background, detached from the caller's pipes, when the file is missing, older than 6 hours or older than the `codex` binary; it keeps only `owned_by: openai` entries of `/v1/models?client_version=<codex version>`, never writes a list with zero models and keeps the last good file when the helper fails → `Tests/RelaybarCoreTests/PoolConfigTests.swift::codexPlusRefreshKeepsOnlyGPTModels`
+- [ ] Existing combined setups get the new `codex+` at app start; a launcher without the Relaybar mark is left alone → `Tests/RelaybarCoreTests/PoolSetupTests.swift::refreshLaunchersRewritesOnlyRelaybarLaunchers`
+- [ ] Stop removes the GPT-only list with the terminal commands (REQ-POOL-RECOVERY: nothing left behind) → `Tests/RelaybarCoreTests/PoolSetupTests.swift` Stop test extended to check the file is gone
+- [ ] Linux client `codex+` text is unchanged → `Tests/RelaybarCoreTests/PoolConfigTests.swift::launchersSetTheProviderOnlyAtStart` still passes
+
+## Baseline + execution
+
+Result: Passed
+Evidence: `python3 .hooks/hard-eng.py check --plan-stage Draft --base origin/main` on `0f2bb02` exited 0 (secrets-history and secrets-files passed; no package changed, so no other gate applied).
+Execution: One builder (this session): failing tests first, then `PoolConfig`/`PoolPaths`/`PoolSetup`/`PoolTeardown`, then the real launcher against the owner's helper and T3 Code's `model/list` path, then gates and `challenge` review.
+
+## Risks + recovery
+
+A bad catalog file stops Codex+ entirely, and Codex+ is also T3 Code's text-generation model → the launcher only passes the file when non-empty, and the filter writes atomically and refuses zero models. A hung helper would delay launches → refresh runs in the background with `curl --max-time`, and the file's time is touched first so a failing helper is retried at most every 6 hours. A new GPT model appears up to 6 hours late. Reviewed against REQ-POOL-RECOVERY: Stop removes the file; no move, sign-in or state-file change. Recovery: revert the commits.
+
+## ux_reference
+
+N/A — no Relaybar screen changes; only the launcher script and its data file change.
+
+## Verification
+
+Result: Pending
+Evidence: Pending
+E2E: Required — real `codex+ app-server` `model/list` on the owner's Mac through the helper tunnel lists only GPT models after one refresh.
+Real service: Required — CLIProxyAPI helper: the launcher's two `GET /v1/models` calls run once against the owner's helper over the tunnel.
+AI calls: N/A — no AI calls are added; the launcher only reads model lists.
+Retro: Pending
+
+Delivery target: PR
+Delivery: Pending — required remote proof.
