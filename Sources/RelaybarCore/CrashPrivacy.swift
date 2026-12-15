@@ -15,7 +15,11 @@ public struct CrashPrivacy: Sendable {
             of: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, with: "[email]", options: .regularExpression)
         if !home.isEmpty { result = result.replacingOccurrences(of: home, with: "~") }
         result = result.replacingOccurrences(of: #"/(Users|home)/[^/\s"']+"#, with: "~", options: .regularExpression)
-        for name in names { result = result.replacingOccurrences(of: name, with: "[name]", options: .caseInsensitive) }
+        for name in names {
+            result = result.replacingOccurrences(
+                of: #"(?<![\p{L}\p{N}_])"# + NSRegularExpression.escapedPattern(for: name) + #"(?![\p{L}\p{N}_])"#,
+                with: "[name]", options: [.regularExpression, .caseInsensitive])
+        }
         return result
     }
 }
