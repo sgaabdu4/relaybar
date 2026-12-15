@@ -47,6 +47,7 @@ Evidence: Rendered the real dropdown (`App.menuNeedsUpdate`) off-screen with the
 Surface: Existing — macOS menu bar dropdown; no browser serves it; owner `Sources/Relaybar/App.swift`
 Before: ![Before](../codex-plus-gpt-models/ui-after.png)
 Proposed: ![Proposed](../../.hard-eng/mock/crash-menu.png)
+After: ![After](ui-after.png)
 Mock approval: Human-loop — "Approved (on by default)" (chat 2026-12-15, after the owner saw the proposed menu and README text)
 Controls: Send crash reports switch, a checkmark item like `Open at login` — reuses `Sources/Relaybar/App.swift`
 Capture: Offscreen AppKit render of the real dropdown with a stand-in `CrashReports` (address present, switch on) and a fixture home with no accounts.
