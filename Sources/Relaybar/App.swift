@@ -26,6 +26,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        CrashReports.start(hosts: pool.hosts)
         DesktopApp.logos = [
             DesktopApp.Kind.claude.tool: claudeLogo, DesktopApp.Kind.codex.tool: codexLogo,
             DesktopApp.Kind.antigravity.tool: antigravityLogo,
@@ -146,6 +147,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let login = action("Open at login", #selector(toggleLogin), nil)
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
+        if CrashReports.dsn != nil {
+            let crash = action("Send crash reports", #selector(toggleCrashReports), nil)
+            crash.state = CrashReports.enabled ? .on : .off
+            crash.toolTip = "Only the app version, macOS version and where Relaybar crashed. Never emails, names or paths."
+            menu.addItem(crash)
+        }
         let update = NSMenuItem(
             title: "Check for updates…", action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
         update.target = updater
@@ -547,6 +554,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .notFound: .notFound
         @unknown default: .notFound
         }
+    }
+
+    @objc private func toggleCrashReports() {
+        CrashReports.set(!CrashReports.enabled, hosts: pool.hosts)
     }
 
     @objc private func toggleLogin() {

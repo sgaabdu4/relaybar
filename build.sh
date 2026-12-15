@@ -18,6 +18,11 @@ products="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
 cp "$products/Relaybar" "$app/Contents/MacOS/Relaybar"
 mkdir -p "$app/Contents/Frameworks"
 ditto .build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework "$app/Contents/Frameworks/Sparkle.framework"
+environment="${RELAYBAR_ENVIRONMENT:-local}"
+dsn="$(/usr/bin/plutil -extract sentry.dsn raw -o - "environments/$environment.json" 2> /dev/null || true)"
+if [ -n "$dsn" ]; then
+  /usr/libexec/PlistBuddy -c "Add :SentryDSN string $dsn" -c "Add :SentryEnvironment string $environment" "$app/Contents/Info.plist"
+fi
 if [ -n "${RELAYBAR_VERSION:-}" ]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $RELAYBAR_VERSION" "$app/Contents/Info.plist"
 fi

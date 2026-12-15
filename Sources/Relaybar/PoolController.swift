@@ -51,6 +51,8 @@ final class PoolController: NSObject {
 
     var hostName: String { state?.ssh ?? "this Mac" }
 
+    var hosts: [String] { [state?.ssh].compactMap { $0 } + (state?.linuxClients.map(\.host) ?? []) }
+
     func start() {
         guard state != nil else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
