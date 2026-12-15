@@ -176,6 +176,9 @@
     "pre_push_seconds": 600,
     "delivery": [],
     "ui_library": ["Sources/Relaybar/AccountCard.swift"],
-    "pre_push_checks": "ci"
+    "pre_push_checks": "ci",
+  "config_owners": [
+    "Sources/RelaybarCore/PoolPaths.swift"
+  ]
   }
 }
