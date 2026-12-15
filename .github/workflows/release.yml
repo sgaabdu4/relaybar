@@ -146,7 +146,7 @@ jobs:
         env:
           RELAYBAR_BUILD: ${{ github.run_number }}
         # The run number is the build number Sparkle compares.
-        run: RELAYBAR_VERSION="$VERSION" ./build.sh
+        run: RELAYBAR_VERSION="$VERSION" RELAYBAR_ENVIRONMENT=production ./build.sh
       - name: Sign with the Developer ID certificate
         env:
           CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
