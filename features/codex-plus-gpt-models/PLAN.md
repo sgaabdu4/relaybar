@@ -44,7 +44,34 @@ A bad catalog file stops Codex+ entirely, and Codex+ is also T3 Code's text-gene
 
 ## ux_reference
 
-N/A — no Relaybar screen changes; only the launcher script and its data file change.
+Result: Passed
+Evidence: Built a render harness from the real `Sources/Relaybar` files (all but `main.swift`) and `RelaybarCore`, made `PoolController` with a fixture `pool.json` (helper on a sample computer), and drew `topItems()`, `entryItems()` and the `All accounts` submenu at 2x in dark mode. Before (base `0f2bb02`) and After (this branch) have the same SHA-256 `028be7a176bd`: the change only adds a background launcher refresh in `PoolController.start()`.
+Surface: Existing — macOS menu bar dropdown `All accounts` submenu; no browser serves it; owner `Sources/Relaybar/PoolController.swift`
+Before: ![Before](ui-before.png)
+Proposed: ![Proposed](../../.hard-eng/mock/combined-menu.png)
+Mock approval: Human-loop — "Approved" (chat 2026-12-15, after the owner saw the Before and After menu pictures)
+Controls: None — no control is added or changed; the menu items are the same
+Capture: Offscreen AppKit render of the real `PoolController` menu items with a fixture home; Before and After PNGs are 600x388 and byte-identical.
+Review: Inspected the `All accounts` submenu in the helper-reading state on both commits: same rows, order, subtitles and spacing.
+Rules:
+
+- Mistake-proof: N/A — no screen change; the fix runs in the background with no choice to make.
+- Least effort: Pass — 0 clicks: existing setups get the new `codex+` at app start with no user step.
+- Observe: Pass — `codex+` reads the model list from the helper itself; the user records nothing.
+- Undo: N/A — no destructive action is added; Stop already removes the list with the terminal commands.
+- No clutter: Pass — 8 kept, 0 removed; no row is added to the menu.
+- Hierarchy: N/A — no screen change.
+- Alignment: N/A — no screen change; rows keep the native menu edge.
+- Spacing: N/A — no screen change.
+- Design system: N/A — no colour, size or component is added.
+- Craft: N/A — no screen change.
+- Messages: N/A — no new text.
+- States: N/A — no new state on screen; the launcher keeps the full list until the GPT-only list exists.
+- Time: N/A — no times shown.
+- Audit: N/A — single-user local menu bar app with no staff or admin roles.
+- Accessibility: N/A — no control added.
+- Widths: N/A — fixed-width native macOS menu.
+- Performance: Pass — the refresh runs in the background at most every 6 hours or after a Codex update, with `curl --max-time 20`; launches never wait for it.
 
 ## Verification
 
