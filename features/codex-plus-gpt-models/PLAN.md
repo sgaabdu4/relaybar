@@ -29,7 +29,7 @@ Authority: Owner chat 2026-12-14: "yes" to building the suggested Codex+ GPT-onl
 - [x] Mac `codex+` passes `-c model_catalog_json="<Application Support>/Relaybar/codex-models.json"` only when that file is non-empty; without it, Codex starts as before → `Tests/RelaybarCoreTests/PoolConfigTests.swift::codexPlusUsesTheGPTListOnlyWhenPresent`
 - [x] Refresh runs in the background, detached from the caller's pipes, when the file is missing, older than 6 hours or older than the `codex` binary; it keeps only `owned_by: openai` entries of `/v1/models?client_version=<codex version>`, never writes a list with zero models and keeps the last good file when the helper fails → `Tests/RelaybarCoreTests/PoolConfigTests.swift::codexPlusRefreshKeepsOnlyGPTModels`
 - [x] Existing combined setups get the new `codex+` at app start, and a missing `agy+` is made as before; a `codex+` without the Relaybar mark and a deleted `claude+` are left alone → `Tests/RelaybarCoreTests/PoolSetupTests.swift::refreshLaunchersUpdatesOnlyRelaybarsCodexPlus`
-- [x] Stop removes the GPT-only list with the terminal commands (REQ-POOL-RECOVERY: nothing left behind) → `Tests/RelaybarCoreTests/PoolSetupTests.swift::stopsWhatItCombined`
+- [x] Stop removes the GPT-only list with the terminal commands, so nothing is left behind → `Tests/RelaybarCoreTests/PoolSetupTests.swift::stopsWhatItCombined`
 - [x] Linux client `codex+` text is unchanged → `Tests/RelaybarCoreTests/PoolConfigTests.swift::launchersSetTheProviderOnlyAtStart`
 
 ## Baseline + execution
