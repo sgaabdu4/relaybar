@@ -7,3 +7,5 @@ coverage/
 .coverage
 .coverage.*
 .build/
+.env.local
+.env.*.local
