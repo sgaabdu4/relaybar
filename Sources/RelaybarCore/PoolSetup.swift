@@ -286,12 +286,10 @@ public struct PoolSetup: Sendable {
     public func refreshLaunchers() throws {
         guard let state = PoolState.load(env.paths), state.steps.contains(.terminalCommands) else { return }
         let paths = env.paths
-        let codex = PoolConfig.codexPlus(models: paths.codexModels.path)
-        if PoolFile.isOwned(paths.codexPlus), PoolFile.contents(paths.codexPlus) != codex {
-            try PoolFile.writeOwned(codex, to: paths.codexPlus, executable: true)
-        }
-        if !FileManager.default.fileExists(atPath: paths.agyPlus.path) {
-            try PoolFile.writeOwned(PoolConfig.agyPlus(), to: paths.agyPlus, executable: true)
+        for (url, text) in Self.launchers(paths) {
+            let stale = url == paths.codexPlus && PoolFile.isOwned(url) && PoolFile.contents(url) != text
+            let missing = url == paths.agyPlus && !FileManager.default.fileExists(atPath: url.path)
+            if stale || missing { try PoolFile.writeOwned(text, to: url, executable: true) }
         }
     }
 

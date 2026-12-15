@@ -128,9 +128,9 @@ struct PoolConfigTests {
         #expect(agyDefault.contains("key=$(/usr/bin/security find-generic-password -s \"Relaybar access key\" -w)"))
     }
 
-    private func runCodexPlus(all: String, codex: String, list: String? = nil, listAge: TimeInterval = 0) throws -> (
-        output: [String], list: URL, curl: [String]
-    ) {
+    private func runCodexPlus(
+        all: String, codex: String, list: String? = nil, listAge: TimeInterval = 0, codexAge: TimeInterval = 0, curlDelay: Int = 0
+    ) throws -> (output: [String], list: URL, curl: [String], seconds: TimeInterval) {
         let home = try Fixture()
         let listURL = home.root.appendingPathComponent("Library/Application Support/Relaybar/codex-models.json")
         try home.write("Library/Application Support/Relaybar/pool.json", "{}")
@@ -142,7 +142,7 @@ struct PoolConfigTests {
             "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'codex-cli 9.8.7'; exit 0; }\nfor a in \"$@\"; do echo \"ARG=$a\"; done\n")
         try home.write(
             "bin/curl",
-            "#!/bin/sh\ncat >> \"$HOME/curl.log\"\nfor a in \"$@\"; do echo \"$a\" >> \"$HOME/curl.log\"; done\nout=\nurl=\n"
+            "#!/bin/sh\nsleep \(curlDelay)\ncat >> \"$HOME/curl.log\"\nfor a in \"$@\"; do echo \"$a\" >> \"$HOME/curl.log\"; done\nout=\nurl=\n"
                 + "while [ $# -gt 0 ]; do case \"$1\" in -o) out=$2; shift;; http*) url=$1;; esac; shift; done\n"
                 + "case \"$url\" in *client_version=*) cp \"$HOME/fixtures/codex.json\" \"$out\";; *) cp \"$HOME/fixtures/all.json\" \"$out\";; esac\n"
         )
@@ -151,6 +151,11 @@ struct PoolConfigTests {
         for name in ["codex", "codex+", "curl"] {
             try FileManager.default.setAttributes(
                 [.posixPermissions: 0o755], ofItemAtPath: home.root.appendingPathComponent("bin/\(name)").path)
+        }
+        if codexAge > 0 {
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSinceNow: -codexAge)], ofItemAtPath: home.root.appendingPathComponent("bin/codex").path
+            )
         }
         if let list {
             try home.write("Library/Application Support/Relaybar/codex-models.json", list)
@@ -166,9 +171,11 @@ struct PoolConfigTests {
         ]
         let pipe = Pipe()
         process.standardOutput = pipe
+        let started = Date()
         try process.run()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        let seconds = Date().timeIntervalSince(started)
         #expect(process.terminationStatus == 0)
         let tmp = home.root.appendingPathComponent("tmp")
         for _ in 0..<(list != nil && listAge == 0 ? 10 : 200) {
@@ -182,7 +189,7 @@ struct PoolConfigTests {
         let curl = (try? String(contentsOf: home.root.appendingPathComponent("curl.log"), encoding: .utf8)) ?? ""
         return (
             String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init), listURL,
-            curl.split(separator: "\n").map(String.init)
+            curl.split(separator: "\n").map(String.init), seconds
         )
     }
 
@@ -192,7 +199,8 @@ struct PoolConfigTests {
         #"{"models":[{"slug":"gpt-6-sol","visibility":"list","note":"ünï {[\"quoted\"]}"},{"slug":"claude-opus-5-5","visibility":"list"},{"slug":"gemini-4-neon","visibility":"list"},{"slug":"gpt-6-luna","visibility":"hide"}]}"#
 
     @Test func codexPlusUsesTheGPTListOnlyWhenPresent() throws {
-        let first = try runCodexPlus(all: Self.allModels, codex: Self.codexCatalog)
+        let first = try runCodexPlus(all: Self.allModels, codex: Self.codexCatalog, curlDelay: 2)
+        #expect(first.seconds < 1.5)
         #expect(first.output.count == 17 && first.output.last == "ARG=app-server")
         #expect(!first.output.contains { $0.contains("model_catalog_json") })
         let ready = try runCodexPlus(all: Self.allModels, codex: Self.codexCatalog, list: Self.codexCatalog)
@@ -215,13 +223,15 @@ struct PoolConfigTests {
         #expect(!FileManager.default.fileExists(atPath: none.list.path))
 
         let kept = try runCodexPlus(
-            all: "not json", codex: Self.codexCatalog, list: #"{"models":[{"slug":"gpt-old"}]}"#, listAge: 7 * 3600)
+            all: "not json", codex: Self.codexCatalog, list: #"{"models":[{"slug":"gpt-old"}]}"#, listAge: 7 * 3600,
+            codexAge: 8 * 3600)
         #expect(try String(contentsOf: kept.list, encoding: .utf8) == #"{"models":[{"slug":"gpt-old"}]}"#)
         #expect(kept.curl.contains("http://127.0.0.1:8317/v1/models"))
         #expect(kept.output.contains("ARG=model_catalog_json=\"\(kept.list.path)\""))
 
         let refreshed = try runCodexPlus(
-            all: Self.allModels, codex: Self.codexCatalog, list: #"{"models":[{"slug":"gpt-old"}]}"#, listAge: 7 * 3600)
+            all: Self.allModels, codex: Self.codexCatalog, list: #"{"models":[{"slug":"gpt-old"}]}"#, listAge: 7 * 3600,
+            codexAge: 8 * 3600)
         let slugs = try (JSONSerialization.jsonObject(with: Data(contentsOf: refreshed.list)) as? [String: Any])?["models"]
         #expect((slugs as? [[String: Any]])?.compactMap { $0["slug"] as? String } == ["gpt-6-sol", "gpt-6-luna"])
 
