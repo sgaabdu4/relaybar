@@ -26,7 +26,7 @@ Authority: Owner chat 2026-12-15: "okay add sentry but make sure secure etc and 
 
 ## Acceptance + steps
 
-- [x] `environments/production.json` holds the Relaybar Sentry address tagged `production`, and `environments/local.json` holds `null` tagged `local` → HE-ENV-CONFIG, N/A — a setting file has no unit test; `python3 .hooks/hard-eng.py env-config` shows no Sentry or environments finding
+- [x] `environments/production.json` holds the Relaybar Sentry address tagged `production`, and `environments/local.json` holds `null` tagged `local` → N/A — a setting file has no unit test; `python3 .hooks/hard-eng.py env-config` shows no Sentry or environments finding
 
 ## Baseline + execution
 
