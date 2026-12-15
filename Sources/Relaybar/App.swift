@@ -150,7 +150,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if CrashReports.dsn != nil {
             let crash = action("Send crash reports", #selector(toggleCrashReports), nil)
             crash.state = CrashReports.enabled ? .on : .off
-            crash.toolTip = "Only the app version, macOS version and where Relaybar crashed. Never emails, names or paths."
+            crash.toolTip = "Only the app version, macOS version, chip type and where Relaybar crashed. Never emails, names or paths."
             menu.addItem(crash)
         }
         let update = NSMenuItem(
