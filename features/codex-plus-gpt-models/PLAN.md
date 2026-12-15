@@ -45,13 +45,13 @@ A bad catalog file stops Codex+ entirely, and Codex+ is also T3 Code's text-gene
 ## ux_reference
 
 Result: Passed
-Evidence: Built a render harness from the real `Sources/Relaybar` files (all but `main.swift`) and `RelaybarCore`, made `PoolController` with a fixture `pool.json` (helper on a sample computer), and drew `topItems()`, `entryItems()` and the `All accounts` submenu at 2x in dark mode. Before (base `0f2bb02`) and After (this branch) have the same SHA-256 `028be7a176bd`: the change only adds a background launcher refresh in `PoolController.start()`.
+Evidence: Built a render harness from the real `Sources/Relaybar` files (all but `main.swift`) and `RelaybarCore`, made `PoolController` with a fixture `pool.json` (helper on a sample computer), and drew the full dropdown from `App.menuNeedsUpdate` with the `All accounts` submenu beside it, at 2x in dark mode. Before (base `0f2bb02`) and After (this branch) have the same SHA-256 `6e5a10a76812`: the change only adds a background launcher refresh in `PoolController.start()`.
 Surface: Existing — macOS menu bar dropdown `All accounts` submenu; no browser serves it; owner `Sources/Relaybar/PoolController.swift`
 Before: ![Before](ui-before.png)
 Proposed: ![Proposed](../../.hard-eng/mock/combined-menu.png)
 Mock approval: Human-loop — "Approved" (chat 2026-12-15, after the owner saw the Before and After menu pictures)
 Controls: None — no control is added or changed; the menu items are the same
-Capture: Offscreen AppKit render of the real `PoolController` menu items with a fixture home; Before and After PNGs are 600x388 and byte-identical.
+Capture: Offscreen AppKit render of the real dropdown (`App.menuNeedsUpdate`) and its `All accounts` submenu with a fixture home that has no accounts, so the dropdown starts with its separator; Before and After PNGs are byte-identical. The approved Proposed picture is the earlier flat render of the same items.
 Review: Inspected the `All accounts` submenu in the helper-reading state on both commits: same rows, order, subtitles and spacing.
 Rules:
 
@@ -59,7 +59,7 @@ Rules:
 - Least effort: Pass — 0 clicks: existing setups get the new `codex+` at app start with no user step.
 - Observe: Pass — `codex+` reads the model list from the helper itself; the user records nothing.
 - Undo: N/A — no destructive action is added; Stop already removes the list with the terminal commands.
-- No clutter: Pass — 8 kept, 0 removed; no row is added to the menu.
+- No clutter: Pass — 13 kept, 0 removed; no row is added to the dropdown or the submenu.
 - Hierarchy: N/A — no screen change.
 - Alignment: N/A — no screen change; rows keep the native menu edge.
 - Spacing: N/A — no screen change.
@@ -76,7 +76,7 @@ Rules:
 ## Verification
 
 Result: Passed
-Evidence: Focused `swift test --filter 'PoolConfigTests|PoolSetupTests'` passed 30 tests; removing the Codex-update trigger made `codexPlusRefreshKeepsOnlyGPTModels` fail (planted bug caught). Full `check --plan-stage Draft --base origin/main` passed tests (95% `RelaybarCore` coverage), build, efficiency, shellcheck, actionlint, zizmor, vulnerabilities and secrets; format failed once and was fixed with `swift format`. Limit: the Linux client is not covered (see Outcome + scope).
+Evidence: Focused `swift test --filter 'PoolConfigTests|PoolSetupTests'` passed 30 tests. Planted bugs each failed a named test: no Codex-update trigger and no 6-hour trigger (`codexPlusRefreshKeepsOnlyGPTModels`), no detached background run (`codexPlusUsesTheGPTListOnlyWhenPresent`). Full `check --plan-stage Draft --base origin/main` passed tests (95% `RelaybarCore` coverage), build, efficiency, shellcheck, actionlint, zizmor, vulnerabilities and secrets; format failed once and was fixed with `swift format`. Limit: the Linux client is not covered (see Outcome + scope).
 E2E: Passed — on the owner's Mac the generated `codex+` was installed; `codex+ app-server` `model/list` returned 65 visible models before the first refresh and the 11 GPT models after it; T3 Code's own Codex+ entry then returned no `claude-opus` model while Claude+ still did.
 Real service: Passed — CLIProxyAPI helper over the owner's tunnel: the launcher's two `GET /v1/models` calls wrote a 964 KB GPT-only list, and one real `codex+ exec -m gpt-6-luna` request answered "ready" with that list in use.
 AI calls: N/A — no AI calls are added; the launcher only reads model lists.
