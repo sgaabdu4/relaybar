@@ -1,6 +1,6 @@
 # Codex+ lists only GPT models
 
-Status: Ready
+Status: Complete
 
 ## Outcome + scope
 
@@ -16,7 +16,7 @@ Deliverables: None
 
 Owners: `Sources/RelaybarCore/PoolConfig.swift` (`codexPlus` launcher text), `Sources/RelaybarCore/PoolPaths.swift` (file locations), `Sources/RelaybarCore/PoolSetup.swift` (`finishLocal`, `ensureAgyPlus`), `Sources/Relaybar/PoolController.swift:64` (start-up refresh), `Sources/RelaybarCore/PoolTeardown.swift:157` (Stop removes terminal commands). Evidence: helper `GET /v1/models` returns 74 models (21 openai, 20 anthropic, 33 antigravity) to every client; CLIProxyAPI v8.1.20 `internal/api/server_routes.go` `unifiedModelsHandler` and `internal/client/codex/models` build one mixed Codex catalog with no provider filter; Codex `model_catalog_json` replaces the remote catalog (`codex-rs/core/src/config/mod.rs`), fails on a missing or empty file, and falls back for unlisted slugs (`codex-rs/core/src/session/turn_context.rs`).
 Same cause: First fix of this cause. Other places the mixed list reaches: Claude+ (T3 Code uses its bundled Claude catalog — not affected), `agy+` (Antigravity CLI — not checked), Linux client Codex (excluded above).
-Single source: Catalog path → `PoolPaths.codexModels` only; launcher text → `PoolConfig.codexPlus` only; launcher refresh for existing installs → one `PoolSetup` function that replaces `ensureAgyPlus` (searched `Sources` for `ensureAgyPlus`, `codexPlus(`: one caller each on the Mac path).
+Single source: Catalog path → `PoolPaths.codexModels` only; launcher text → `PoolSetup.launchers` (used by setup and by the start-up refresh); default Keychain key command for Codex → `PoolConfig.keychainKeyCommand` (used by the provider settings and the list refresh). Searched `Sources` for `ensureAgyPlus`, `codexPlus(` and `find-generic-password`: the `claude+` and `agy+` launchers keep their own shell form of the key command, unchanged by this branch.
 
 ## Decisions + authorization
 
@@ -80,7 +80,7 @@ Evidence: Focused `swift test --filter 'PoolConfigTests|PoolSetupTests'` passed 
 E2E: Passed — on the owner's Mac the generated `codex+` was installed; `codex+ app-server` `model/list` returned 65 visible models before the first refresh and the 11 GPT models after it; T3 Code's own Codex+ entry then returned no `claude-opus` model while Claude+ still did.
 Real service: Passed — CLIProxyAPI helper over the owner's tunnel: the launcher's two `GET /v1/models` calls wrote a 964 KB GPT-only list, and one real `codex+ exec -m gpt-6-luna` request answered "ready" with that list in use.
 AI calls: N/A — no AI calls are added; the launcher only reads model lists.
-Retro: Pending
+Retro: macOS `mktemp -d` ignored `TMPDIR`, so the first refresh test raced → prevented via `Tests/RelaybarCoreTests/PoolConfigTests.swift::codexPlusRefreshKeepsOnlyGPTModels`; the old "no Bearer in launchers" check clashed with the curl header format → sharpened to "no access key in launchers" in `Tests/RelaybarCoreTests/PoolSetupTests.swift::usesYourOwnFolders`; format failed first in the Draft check (Ran too late) → step: run `swift format lint --strict` with the focused tests before the full check; Mock first refused a one-line call rename in `PoolController.swift` → None — the rule worked as written; the plan now records the approved picture before the code; `look` flagged a flat submenu drawn by the render harness → None — harness fault, fixed by drawing the submenu beside the dropdown; review 1 found `refreshLaunchers` rewriting more than `codex+` and an untested Codex-update trigger → prevented via `Tests/RelaybarCoreTests/PoolSetupTests.swift::refreshLaunchersUpdatesOnlyRelaybarsCodexPlus` and `Tests/RelaybarCoreTests/PoolConfigTests.swift::codexPlusRefreshKeepsOnlyGPTModels`; review 2 found the 6-hour and background behaviour untested and the launcher text built twice → prevented via `Tests/RelaybarCoreTests/PoolConfigTests.swift::codexPlusRefreshKeepsOnlyGPTModels` and `Tests/RelaybarCoreTests/PoolConfigTests.swift::codexPlusUsesTheGPTListOnlyWhenPresent`, copy merged into `PoolSetup.launchers`; review 3 found the default key command written twice → merged into `PoolConfig.keychainKeyCommand`; the Hard Eng update PR failed HE-ENV-CONFIG (no Sentry DSN for the release job) → None — needs the owner's Sentry project, reported to the owner.
 
 Delivery target: PR
 Delivery: Pending — required remote proof.
