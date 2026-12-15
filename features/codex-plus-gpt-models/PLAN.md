@@ -60,17 +60,17 @@ Rules:
 - Observe: Pass — `codex+` reads the model list from the helper itself; the user records nothing.
 - Undo: N/A — no destructive action is added; Stop already removes the list with the terminal commands.
 - No clutter: Pass — 13 kept, 0 removed; no row is added to the dropdown or the submenu.
-- Hierarchy: N/A — no screen change.
-- Alignment: N/A — no screen change; rows keep the native menu edge.
-- Spacing: N/A — no screen change.
-- Design system: N/A — no colour, size or component is added.
-- Craft: N/A — no screen change.
+- Hierarchy: Pass — Before and After renders are byte-identical; the `All accounts` rows keep their order and weight.
+- Alignment: Pass — identical renders; rows keep the native menu edge.
+- Spacing: Pass — identical renders; native menu row spacing is unchanged.
+- Design system: Pass — only native `NSMenu` items; no colour, size or component is added.
+- Craft: Pass — identical renders at 2x in dark mode; no clipped or misplaced row.
 - Messages: N/A — no new text.
 - States: N/A — no new state on screen; the launcher keeps the full list until the GPT-only list exists.
 - Time: N/A — no times shown.
 - Audit: N/A — single-user local menu bar app with no staff or admin roles.
-- Accessibility: N/A — no control added.
-- Widths: N/A — fixed-width native macOS menu.
+- Accessibility: Pass — native menu items keep their system labels and keyboard use; no control is added.
+- Widths: Pass — the native macOS menu sizes itself; identical renders show no width change.
 - Performance: Pass — the refresh runs in the background at most every 6 hours or after a Codex update, with `curl --max-time 20`; launches never wait for it.
 
 ## Verification
