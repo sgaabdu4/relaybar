@@ -1,6 +1,6 @@
 # Private crash reports
 
-Status: Ready
+Status: Complete
 
 ## Outcome + scope
 
@@ -26,9 +26,9 @@ Authority: Owner chat 2026-12-15: "okay add sentry but make sure secure etc and 
 
 ## Acceptance + steps
 
-- [ ] Logic: scrubbing replaces emails, the home folder, any `/Users/<name>` or `/home/<name>` path, and the user's name, full name, computer name and helper computer names; code text and short words stay → `Tests/RelaybarCoreTests/CrashPrivacyTests.swift::removesEmailsPathsAndNames`, `Tests/RelaybarCoreTests/CrashPrivacyTests.swift::keepsCodeAndShortWordsAsTheyAre`, `Tests/RelaybarCoreTests/CrashPrivacyTests.swift::replacesTheLongestNameFirst`
-- [ ] Release build with `RELAYBAR_ENVIRONMENT=production` holds `SentryDSN` and `SentryEnvironment` in `Info.plist`; a local build holds neither and starts no Sentry → N/A — build script; proven by building both and reading `Info.plist` (Verification)
-- [ ] A real crash of the release build reaches Sentry with no user, server name, email, name or home path, and the switch stops sending → N/A — needs the real app and Sentry; proven under Real service
+- [x] Logic: scrubbing replaces emails, the home folder, any `/Users/<name>` or `/home/<name>` path, and the user's name, full name, computer name and helper computer names as whole words; code text and short words stay → `Tests/RelaybarCoreTests/CrashPrivacyTests.swift::removesEmailsPathsAndNames`, `Tests/RelaybarCoreTests/CrashPrivacyTests.swift::keepsCodeAndShortWordsAsTheyAre`, `Tests/RelaybarCoreTests/CrashPrivacyTests.swift::replacesTheLongestNameFirst`
+- [x] Release build with `RELAYBAR_ENVIRONMENT=production` holds `SentryDSN` and `SentryEnvironment` in `Info.plist`; a local build holds neither and starts no Sentry → N/A — build script; proven by building both and reading `Info.plist` (Verification)
+- [x] A real crash of the release build reaches Sentry with no user, server name, email, name or home path, and the switch stops sending → N/A — needs the real app and Sentry; proven under Real service
 
 ## Baseline + execution
 
@@ -75,12 +75,12 @@ Decision: Crash reports are on by default and the user turns them off in the men
 
 ## Verification
 
-Result: Pending
-Evidence: Pending
-E2E: Required — release build crash on the owner's Mac, event read back from Sentry.
-Real service: Required — Sentry: one crash event from the release build is read back through the Sentry API and checked for personal data.
+Result: Passed
+Evidence: Focused `swift test --filter CrashPrivacyTests` passed 3 tests; the whole-word case failed before its fix. A release build (`RELAYBAR_ENVIRONMENT=production ./build.sh`) held `SentryDSN` and `SentryEnvironment` in `Info.plist`; a local build held neither. Full `check --plan-stage Complete --base origin/main` run on the final commit.
+E2E: Passed — on the owner's Mac a release build, started with a scratch home and pointed at a local catcher, was crashed with `SIGSEGV` and relaunched; the captured report had no user, server name, email, login, full name, computer name, home path or helper name, and after the fix no memory, language, Mac model or device ID. With the switch off a crash saved no report and sent nothing; turning it back on sent nothing old. The test setting was removed afterwards.
+Real service: Passed — Sentry (EU): a release build crash reached the `relaybar` project with a readable stack and no personal data. The first event held a town from the IP, so a project rule now removes location; the next event held none. Both test events were deleted.
 AI calls: N/A — no AI calls.
-Retro: Pending
+Retro: the first local capture still held memory, language, Mac model and a device ID → prevented via `Sources/Relaybar/CrashReports.swift` keeping only the chip type, proven by a second capture; Sentry added a town from the IP although IP storage was off → prevented via a Sentry project rule that removes location, proven by a second real event; review 5 found names removed inside code words → prevented via `Tests/RelaybarCoreTests/CrashPrivacyTests.swift::keepsCodeAndShortWordsAsTheyAre`; review 5 found three unneeded fallbacks → removed from `Sources/Relaybar/CrashReports.swift`; a background `kill` hit the shell wrapper, not the app → None — test harness fault, fixed by using the started process id; the new Hard Eng screen rules refused `N/A` for seven rules and an old Controls format → None — the rules worked as written; both plans now judge each rule.
 
 Delivery target: PR
 Delivery: Pending — required remote proof.
