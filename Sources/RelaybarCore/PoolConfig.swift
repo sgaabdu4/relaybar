@@ -83,8 +83,10 @@ public enum PoolConfig {
         """
     }
 
+    static let keychainKeyCommand = ["/usr/bin/security", "find-generic-password", "-s", Pool.accessService, "-w"]
+
     static func codexProvider(keyCommand: [String]?) -> [(String, String)] {
-        let command = keyCommand ?? ["/usr/bin/security", "find-generic-password", "-s", Pool.accessService, "-w"]
+        let command = keyCommand ?? keychainKeyCommand
         let arguments = command.dropFirst().map { "\"\(escape($0))\"" }.joined(separator: ",")
         return [
             ("model_provider", "\"relaybar\""),
@@ -110,7 +112,7 @@ public enum PoolConfig {
         let program = binary.map { "\"\($0)\"" } ?? "codex"
         let overrides = codexProvider(keyCommand: keyCommand).map { "-c " + Shell.quote("\($0.0)=\($0.1)") }.joined(separator: " ")
         guard let models else { return "#!/bin/sh\n# \(PoolFile.marker).\nexec \(program) \(overrides) \"$@\"\n" }
-        let read = (keyCommand ?? ["/usr/bin/security", "find-generic-password", "-s", Pool.accessService, "-w"]).map(Shell.quote)
+        let read = (keyCommand ?? keychainKeyCommand).map(Shell.quote)
             .joined(separator: " ")
         let catalog = Shell.quote("model_catalog_json=\"\(escape(models))\"")
         return """
