@@ -1,0 +1,6 @@
+{
+  "sentry": {
+    "dsn": null,
+    "environment": "local"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "sentry": {
+    "dsn": "https://2ccc45a54ac9e80667942c23d3b82a1a@o4511532419973120.ingest.de.sentry.io/4512604215443536",
+    "environment": "production"
+  }
+}
