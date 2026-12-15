@@ -12,7 +12,8 @@ struct CrashPrivacyTests {
     }
 
     @Test func keepsCodeAndShortWordsAsTheyAre() {
-        let text = "Fatal error: Index out of range in PoolOrder.plan(kind:) at /private/var/folders/ab/T/x"
+        let text =
+            "Fatal error: Index out of range in PoolOrder.plan(kind:) from SampleBuffer.swift, unhomeboxed, at /private/var/folders/ab/T/x"
         #expect(privacy.scrub(text) == text)
     }
 
