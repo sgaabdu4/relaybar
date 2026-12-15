@@ -60,10 +60,10 @@ enum CrashReports {
             for frame in thread.stacktrace?.frames ?? [] { frame.package = frame.package.map(privacy.scrub) }
         }
         for image in event.debugMeta ?? [] { image.codeFile = image.codeFile.map(privacy.scrub) }
-        if var device = event.context?["device"] {
-            device["name"] = nil
-            event.context?["device"] = device
+        if let device = event.context?["device"] {
+            event.context?["device"] = device.filter { ["family", "arch"].contains($0.key) }
         }
+        event.context?["app"]?["device_app_hash"] = nil
         return event
     }
 }
