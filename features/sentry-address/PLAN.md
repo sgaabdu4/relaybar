@@ -50,3 +50,6 @@ E2E: N/A — setting files only; no journey runs them until the app step.
 Real service: N/A — no code calls Sentry in this step.
 AI calls: N/A — no AI calls.
 Retro: The first push refused the plan at Draft → None — the step plan is now Complete and scoped to the setting files.
+
+Delivery target: Merge
+Delivery: Pending — required remote proof.
