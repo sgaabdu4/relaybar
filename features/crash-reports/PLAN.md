@@ -68,7 +68,7 @@ Rules:
 - Time: N/A — no times shown.
 - Audit: N/A — single-user local menu bar app with no staff or admin roles.
 - Accessibility: Pass — a native menu item read by VoiceOver with its checked state.
-- Widths: N/A — fixed-width native macOS menu.
+- Widths: Pass — the native macOS menu sizes itself to the longest row; the new row is about as long as `Check for updates…`, so the menu does not grow.
 - Performance: Pass — Sentry starts once at launch with tracing, sessions and breadcrumbs off; checked by `scripts/efficiency.sh`.
 Decision: Crash reports are on by default and the user turns them off in the menu — owner chat 2026-12-15, "Approved (on by default)"
 
