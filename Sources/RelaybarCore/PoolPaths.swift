@@ -22,6 +22,10 @@ public enum Pool {
         return value
     }
 
+    public static func processEnvironment(adding extra: [String: String]) -> [String: String] {
+        ProcessInfo.processInfo.environment.merging(extra) { _, new in new }
+    }
+
     public static var scriptEnvironment: [String: String] {
         var environment = ["RELAYBAR_MAJOR": major]
         if let list = overriddenURL("RELAYBAR_BLOCKLIST_URL") { environment["RELAYBAR_BLOCKLIST_URL"] = list }

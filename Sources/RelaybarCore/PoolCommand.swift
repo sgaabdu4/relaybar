@@ -46,7 +46,7 @@ public enum PoolProcess {
         process.arguments = command.arguments
         if let directory = command.directory { process.currentDirectoryURL = directory }
         if !command.environment.isEmpty {
-            process.environment = ProcessInfo.processInfo.environment.merging(command.environment) { _, new in new }
+            process.environment = Pool.processEnvironment(adding: command.environment)
         }
         let input = Pipe()
         let output = Pipe()
