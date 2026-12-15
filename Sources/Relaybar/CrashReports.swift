@@ -21,7 +21,6 @@ enum CrashReports {
         SentrySDK.start { options in
             options.dsn = dsn
             options.environment = environment
-            options.sendDefaultPii = false
             options.maxBreadcrumbs = 0
             options.enableAutoBreadcrumbTracking = false
             options.enableNetworkBreadcrumbs = false
@@ -33,8 +32,6 @@ enum CrashReports {
             options.enableFileIOTracing = false
             options.enableCoreDataTracing = false
             options.enableSwizzling = false
-            options.enableMetricKit = false
-            options.enableLogs = false
             options.beforeSend = { event in clean(event, privacy) }
         }
     }
