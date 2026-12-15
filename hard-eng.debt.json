@@ -3,7 +3,7 @@
   "schedules": [
     {
       "total": 22,
-      "prs": 0
+      "prs": 1
     }
   ],
   "gates": {},
@@ -15,11 +15,6 @@
       "scripts/pool-eNe-moves.sh:N kills servers by process name; stop only the PID or process group started by this run": 1,
       "scripts/pool-eNe.sh:N hard-codes localhost port N; read the port or base URL from an env var or a free-port helper": 6,
       "scripts/pool-eNe.sh:N kills servers by process name; stop only the PID or process group started by this run": 2
-    },
-    "HE-ENV-CONFIG": {
-      ".gitignore:N does not ignore .env.local and .env.*.local (root and nested); add `.env.local` and `.env.*.local` to .gitignore": 1,
-      "Sources/RelaybarCore/PoolCommand.swift:N reads environment variables outside a config owner; move reads into the package config owner (or declare it in shipping.config_owners)": 1,
-      "Sources/RelaybarCore/PoolPaths.swift:N reads environment variables outside a config owner; move reads into the package config owner (or declare it in shipping.config_owners)": 1
     }
   }
 }
