@@ -4,7 +4,7 @@ Status: Ready
 
 ## Outcome + scope
 
-On the Mac, `codex+` (terminal and T3 Code's Codex+ entry) lists only the helper's OpenAI models instead of every Claude, Gemini and Antigravity model the helper serves. Non-goals: blocking a non-GPT model name typed by hand (Codex still sends unlisted names; CLIProxyAPI 8.1.20 has no per-client model limit), the Linux client's `codex+` and `~/.codex/config.toml` (no JSON tool there, and a missing catalog file stops Codex), any helper config change.
+On the Mac, `codex+` (terminal and T3 Code's Codex+ entry) lists only the helper's OpenAI models instead of every Claude, Gemini and Antigravity model the helper serves. Non-goals: blocking a non-GPT model name typed by hand (Codex still sends unlisted names; CLIProxyAPI 8.1.20 has no per-client model limit), the Linux client's `codex+` and `~/.codex/config.toml` (plain `codex` there reads a fixed `model_catalog_json` key that stops Codex when the file is missing, and no JSON tool is sure to exist on every Linux client; the owner's client has `python3` and `jq`, so this is a follow-up, not done here), any helper config change.
 Journeys: N/A — no screen or step changes; T3 Code's Codex+ model menu shows fewer entries (77 → 11 visible on the owner's helper).
 
 ## Sources + coverage
