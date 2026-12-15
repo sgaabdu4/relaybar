@@ -7,21 +7,20 @@ enum CrashReports {
     static let enabledKey = "sendCrashReports"
 
     static var dsn: String? {
-        (Bundle.main.object(forInfoDictionaryKey: "SentryDSN") as? String).flatMap { $0.isEmpty ? nil : $0 }
+        Bundle.main.object(forInfoDictionaryKey: "SentryDSN") as? String
     }
 
     static var enabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
 
     static func start(hosts: [String]) {
-        guard let dsn, enabled else { return }
+        guard let dsn, let environment = Bundle.main.object(forInfoDictionaryKey: "SentryEnvironment") as? String, enabled
+        else { return }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let privacy = CrashPrivacy(
             home: home, names: [NSUserName(), NSFullUserName(), Host.current().localizedName ?? ""] + hosts)
-        let info = Bundle.main.infoDictionary ?? [:]
         SentrySDK.start { options in
             options.dsn = dsn
-            options.environment = info["SentryEnvironment"] as? String ?? "production"
-            options.releaseName = "relaybar@" + (info["CFBundleShortVersionString"] as? String ?? "0")
+            options.environment = environment
             options.sendDefaultPii = false
             options.maxBreadcrumbs = 0
             options.enableAutoBreadcrumbTracking = false
