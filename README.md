@@ -114,7 +114,7 @@ Relaybar updates itself. It checks for a new version every hour and installs it 
 ## Privacy
 
 - No analytics and no server of its own. Relaybar asks Anthropic and OpenAI for your usage with your own logins.
-- Crash reports. If Relaybar crashes, it sends a report to [Sentry](https://sentry.io) in the EU so the crash can be fixed. A report holds the Relaybar version, the macOS version, the chip type (Apple or Intel) and where in the code it crashed. Before it leaves your Mac, Relaybar removes emails, your name, your computer's name, other computers' names and folder paths, and Sentry drops your IP address. To stop it, untick **Send crash reports** in the Relaybar menu.
+- Crash reports. If Relaybar crashes, it sends a report to [Sentry](https://sentry.io) in the EU so the crash can be fixed. A report holds the Relaybar version, the macOS version, the chip type (Apple or Intel) and where in the code it crashed. Before it leaves your Mac, Relaybar removes emails, your name, your computer's name, other computers' names and folder paths, and Sentry drops your IP address and location. To stop it, untick **Send crash reports** in the Relaybar menu.
 - Logins stay in your Keychain and in Claude's and Codex's own files. Relaybar never copies them.
 - When you combine accounts, Relaybar asks ipinfo.io for each computer's public address to check it is at home. Each night, the computer that runs the helper asks GitHub for new helper versions and Relaybar's block list. The helper itself also checks some tool versions online when it starts.
 - Desktop apps are clones of the official Claude and Codex apps on your disk. A clone takes almost no extra space.
