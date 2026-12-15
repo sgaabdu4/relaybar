@@ -26,11 +26,11 @@ Authority: Owner chat 2026-12-14: "yes" to building the suggested Codex+ GPT-onl
 
 ## Acceptance + steps
 
-- [ ] Mac `codex+` passes `-c model_catalog_json="<Application Support>/Relaybar/codex-models.json"` only when that file is non-empty; without it, Codex starts as before → `Tests/RelaybarCoreTests/PoolConfigTests.swift::codexPlusUsesTheGPTListOnlyWhenPresent`
-- [ ] Refresh runs in the background, detached from the caller's pipes, when the file is missing, older than 6 hours or older than the `codex` binary; it keeps only `owned_by: openai` entries of `/v1/models?client_version=<codex version>`, never writes a list with zero models and keeps the last good file when the helper fails → `Tests/RelaybarCoreTests/PoolConfigTests.swift::codexPlusRefreshKeepsOnlyGPTModels`
-- [ ] Existing combined setups get the new `codex+` at app start; a launcher without the Relaybar mark is left alone → `Tests/RelaybarCoreTests/PoolSetupTests.swift::refreshLaunchersRewritesOnlyRelaybarLaunchers`
-- [ ] Stop removes the GPT-only list with the terminal commands (REQ-POOL-RECOVERY: nothing left behind) → `Tests/RelaybarCoreTests/PoolSetupTests.swift` Stop test extended to check the file is gone
-- [ ] Linux client `codex+` text is unchanged → `Tests/RelaybarCoreTests/PoolConfigTests.swift::launchersSetTheProviderOnlyAtStart` still passes
+- [x] Mac `codex+` passes `-c model_catalog_json="<Application Support>/Relaybar/codex-models.json"` only when that file is non-empty; without it, Codex starts as before → `Tests/RelaybarCoreTests/PoolConfigTests.swift::codexPlusUsesTheGPTListOnlyWhenPresent`
+- [x] Refresh runs in the background, detached from the caller's pipes, when the file is missing, older than 6 hours or older than the `codex` binary; it keeps only `owned_by: openai` entries of `/v1/models?client_version=<codex version>`, never writes a list with zero models and keeps the last good file when the helper fails → `Tests/RelaybarCoreTests/PoolConfigTests.swift::codexPlusRefreshKeepsOnlyGPTModels`
+- [x] Existing combined setups get the new `codex+` at app start, and a missing `agy+` is made as before; a `codex+` without the Relaybar mark and a deleted `claude+` are left alone → `Tests/RelaybarCoreTests/PoolSetupTests.swift::refreshLaunchersUpdatesOnlyRelaybarsCodexPlus`
+- [x] Stop removes the GPT-only list with the terminal commands (REQ-POOL-RECOVERY: nothing left behind) → `Tests/RelaybarCoreTests/PoolSetupTests.swift::stopsWhatItCombined`
+- [x] Linux client `codex+` text is unchanged → `Tests/RelaybarCoreTests/PoolConfigTests.swift::launchersSetTheProviderOnlyAtStart`
 
 ## Baseline + execution
 
@@ -75,10 +75,10 @@ Rules:
 
 ## Verification
 
-Result: Pending
-Evidence: Pending
-E2E: Required — real `codex+ app-server` `model/list` on the owner's Mac through the helper tunnel lists only GPT models after one refresh.
-Real service: Required — CLIProxyAPI helper: the launcher's two `GET /v1/models` calls run once against the owner's helper over the tunnel.
+Result: Passed
+Evidence: Focused `swift test --filter 'PoolConfigTests|PoolSetupTests'` passed 30 tests; removing the Codex-update trigger made `codexPlusRefreshKeepsOnlyGPTModels` fail (planted bug caught). Full `check --plan-stage Draft --base origin/main` passed tests (95% `RelaybarCore` coverage), build, efficiency, shellcheck, actionlint, zizmor, vulnerabilities and secrets; format failed once and was fixed with `swift format`. Limit: the Linux client is not covered (see Outcome + scope).
+E2E: Passed — on the owner's Mac the generated `codex+` was installed; `codex+ app-server` `model/list` returned 65 visible models before the first refresh and the 11 GPT models after it; T3 Code's own Codex+ entry then returned no `claude-opus` model while Claude+ still did.
+Real service: Passed — CLIProxyAPI helper over the owner's tunnel: the launcher's two `GET /v1/models` calls wrote a 964 KB GPT-only list, and one real `codex+ exec -m gpt-6-luna` request answered "ready" with that list in use.
 AI calls: N/A — no AI calls are added; the launcher only reads model lists.
 Retro: Pending
 
