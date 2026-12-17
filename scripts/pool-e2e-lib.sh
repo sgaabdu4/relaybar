@@ -36,6 +36,8 @@ for port in range(int(sys.argv[1]), 65000):
 ' "$((18500 + RANDOM % 3000))"
 }
 
+helperPort() { sed -n 's/.*static let port = \([0-9][0-9]*\).*/\1/p' "${repo:?}/Sources/RelaybarCore/PoolPaths.swift"; }
+
 httpCode() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$@"; }
 
 waitFor401() {
@@ -82,11 +84,11 @@ hub=homeuser@$2
 ssh \$o \$hub id 2> /dev/null < /dev/null
 echo "rc=\$?"
 ssh \$o -W 127.0.0.1:22 \$hub 2> /dev/null < /dev/null | head -c 20
-ssh \$o -N -R 127.0.0.1:18317:127.0.0.1:22 \$hub 2> /dev/null < /dev/null
+ssh \$o -N -R 127.0.0.1:$3:127.0.0.1:22 \$hub 2> /dev/null < /dev/null
 echo "remote=\$?"
-timeout 8 ssh \$o -N -L 127.0.0.1:18318:127.0.0.1:8317 \$hub 2> /dev/null < /dev/null &
+timeout 8 ssh \$o -N -L 127.0.0.1:$4:127.0.0.1:$5 \$hub 2> /dev/null < /dev/null &
 sleep 3
-echo "local=\$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:18318/v1/models)"
+echo "local=\$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:$4/v1/models)"
 wait
 timeout 4 ssh \$o -N -R /tmp/rb-probe.sock:127.0.0.1:22 \$hub 2> /dev/null < /dev/null
 echo "unix=\$?"

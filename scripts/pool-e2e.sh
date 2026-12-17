@@ -885,7 +885,7 @@ EOF
 
   swiftStep add e2eAddsTheClient
 
-  writeKeyProbes "$work/probe-hub.sh" "$hubIp"
+  writeKeyProbes "$work/probe-hub.sh" "$hubIp" "$(freePort)" "$(freePort)" "$(helperPort)"
   out="$(clientRemote sh -s < "$work/probe-hub.sh")" || fail "cannot run the key checks on the client"
   unixForward="$(printf '%s\n' "$out" | sed -n 's/^unix=//p')"
   [ "$(printf '%s\n' "$out" | grep -v '^unix=')" = "$(printf 'rc=1\nremote=255\nlocal=401')" ] ||
