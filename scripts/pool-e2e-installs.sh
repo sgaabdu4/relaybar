@@ -210,25 +210,26 @@ for key, (name, binary) in want.items():
   python3 -I -c '
 import json, sys, tomllib
 home = sys.argv[3]
+port = sys.argv[4]
 settings = json.load(open(sys.argv[1]))
 if settings.get("apiKeyHelper") != "/bin/cat \x27%s/.config/relaybar/access-key\x27" % home:
     sys.exit("apiKeyHelper: %s" % settings.get("apiKeyHelper"))
-if settings.get("env") != {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8317", "KEEP": "1"} or settings.get("model") != "sample-model":
+if settings.get("env") != {"ANTHROPIC_BASE_URL": "http://127.0.0.1:" + port, "KEEP": "1"} or settings.get("model") != "sample-model":
     sys.exit("settings: %s" % settings)
 config = tomllib.load(open(sys.argv[2], "rb"))
 provider = config["model_providers"]["relaybar"]
 if config.get("model_provider") != "relaybar" or config.get("model") != "sample" or config["mcp_servers"]["x"] != {"command": "x"}:
     sys.exit("config: %s" % config)
-if provider["base_url"] != "http://127.0.0.1:8317/v1" or provider["auth"] != {"command": "/bin/cat", "args": [home + "/.config/relaybar/access-key"]}:
+if provider["base_url"] != "http://127.0.0.1:" + port + "/v1" or provider["auth"] != {"command": "/bin/cat", "args": [home + "/.config/relaybar/access-key"]}:
     sys.exit("provider: %s" % provider)
-' "$work/claude-settings.json" "$work/codex-config.toml" "$homeDir" || fail "the Claude Code settings or Codex config on the client are wrong"
+' "$work/claude-settings.json" "$work/codex-config.toml" "$homeDir" "$(helperPort)" || fail "the Claude Code settings or Codex config on the client are wrong"
   ! grep -qF -f "$work/access-key" "$work/claude-settings.json" "$work/codex-config.toml" || fail "the access key was written into the settings or the config"
   helper="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["apiKeyHelper"])' "$work/claude-settings.json")"
   cat > "$work/helper-headers.sh" <<EOF
 key=\$($helper)
 other=\$(cat "\$HOME/.config/relaybar/access-key")
 [ "\$key" = "\$other" ] || { echo "the helper command and the key file differ"; exit 0; }
-c() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "\$@" http://127.0.0.1:8317/v1/models; }
+c() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "\$@" http://127.0.0.1:$(helperPort)/v1/models; }
 echo "\$(c -H "x-api-key: \$key" -H "Authorization: Bearer \$key") \$(c -H "x-api-key: \$key") \$(c -H "Authorization: Bearer \$key") \$(c) \$(c -H "x-api-key: wrong" -H "Authorization: Bearer wrong")"
 EOF
   out="$(clientRemote sh -s < "$work/helper-headers.sh")" || fail "cannot query the helper from the client"
