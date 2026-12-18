@@ -62,7 +62,7 @@ struct PoolTeardownTests {
             #"{"defaultModelSelection": {"instanceId": "codex", "model": "m"}, "favorites": [{"provider": "claudeAgent", "model": "cm"}], "providerInstances": {}}"#
         )
         try t3.addPoolEntries(
-            accessKey: "k", hex: "#32ade6")
+            accessKey: "k", hex: "#32ade6", antigravityBinary: "/h/.local/bin/agy+")
         guard case .set(let previous) = try t3.setPoolDefault() else {
             Issue.record("the default did not change")
             return

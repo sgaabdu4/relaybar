@@ -77,10 +77,14 @@ extension T3SettingsTests {
 
     @Test func addsPoolEntriesWithSensitiveEnvironment() throws {
         let (home, settings) = try seeded()
-        try settings.addPoolEntries(accessKey: "k-123", hex: "#32ade6", codexBinary: "/h/.local/bin/codex+")
+        try settings.addPoolEntries(
+            accessKey: "k-123", hex: "#32ade6", codexBinary: "/h/.local/bin/codex+", antigravityBinary: "/h/.local/bin/agy+")
         let root = try home.json(settingsPath)
         let instances = try #require(root["providerInstances"] as? [String: [String: Any]])
-        #expect(instances.keys.sorted() == ["claudeAgent_all_accounts", "claudeAgent_keep", "claudeAgent_old", "codex_all_accounts"])
+        #expect(
+            instances.keys.sorted() == [
+                "antigravity_all_accounts", "claudeAgent_all_accounts", "claudeAgent_keep", "claudeAgent_old", "codex_all_accounts",
+            ])
         let claude = try #require(instances["claudeAgent_all_accounts"])
         #expect(claude["driver"] as? String == "claudeAgent")
         #expect(claude["displayName"] as? String == "Claude+")
@@ -141,7 +145,8 @@ extension T3SettingsTests {
 
     @Test func backupHasNoPoolKey() throws {
         let (home, settings) = try seeded()
-        try settings.addPoolEntries(accessKey: "plain-key-xyz", hex: "#32ade6", codexBinary: "/h/.local/bin/codex+")
+        try settings.addPoolEntries(
+            accessKey: "plain-key-xyz", hex: "#32ade6", codexBinary: "/h/.local/bin/codex+", antigravityBinary: "/h/.local/bin/agy+")
         _ = try settings.setPoolDefault()
         _ = try settings.addUsageSource(url: "http://127.0.0.1:8317", managementSecret: "plain-secret-xyz", alreadyAdded: false)
         for name in ["", ".relaybar-backup"] {
@@ -265,7 +270,8 @@ extension T3SettingsTests {
         let file = home.root.appendingPathComponent(settingsPath)
         #expect(throws: T3SettingsError.unreadable) { try settings.validate() }
         #expect(throws: T3SettingsError.unreadable) {
-            try settings.addPoolEntries(accessKey: "k", hex: "#32ade6", codexBinary: "/h/.local/bin/codex+")
+            try settings.addPoolEntries(
+                accessKey: "k", hex: "#32ade6", codexBinary: "/h/.local/bin/codex+", antigravityBinary: "/h/.local/bin/agy+")
         }
         #expect(throws: T3SettingsError.unreadable) { _ = try settings.setPoolDefault() }
         #expect(throws: T3SettingsError.unreadable) {
@@ -288,7 +294,8 @@ extension T3SettingsTests {
         let original = try String(contentsOf: file, encoding: .utf8)
         let flow = T3Flow()
         let settings = T3Settings(home: home.root, flow: flow)
-        try settings.addPoolEntries(accessKey: "k", hex: "#32ade6", codexBinary: "/h/.local/bin/codex+")
+        try settings.addPoolEntries(
+            accessKey: "k", hex: "#32ade6", codexBinary: "/h/.local/bin/codex+", antigravityBinary: "/h/.local/bin/agy+")
         _ = try settings.setPoolDefault()
         _ = try settings.addUsageSource(url: "u", managementSecret: "s", alreadyAdded: false)
         let backup = file.appendingPathExtension("relaybar-backup")

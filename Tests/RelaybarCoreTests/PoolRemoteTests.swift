@@ -573,7 +573,7 @@ struct PoolJoinTests {
         let pushed = try #require(try JSONSerialization.jsonObject(with: settingsPush.stdin ?? Data()) as? [String: Any])
         let instances = try #require(pushed["providerInstances"] as? [String: [String: Any]])
         #expect(instances.keys.sorted() == ["antigravity_all_accounts", "claudeAgent_all_accounts", "codex_all_accounts"])
-        #expect((instances["antigravity_all_accounts"]?["config"] as? [String: String]) == ["binaryPath": "/home/sam/.local/bin/agy+"])
+        #expect((instances["antigravity_all_accounts"]?["config"] as? [String: String]) == ["binaryPath": "/home/sam/.config/relaybar/agy"])
         #expect((instances["claudeAgent_all_accounts"]?["config"] as? [String: String])?["homePath"] == nil)
         #expect((instances["codex_all_accounts"]?["config"] as? [String: String]) == ["binaryPath": "/home/sam/.local/bin/codex+"])
         #expect(instances["claudeAgent_all_accounts"]?["displayName"] as? String == "Claude+")
@@ -644,7 +644,10 @@ struct PoolJoinTests {
         #expect(sent.first?.arguments.contains("homebox") == true)
         let undo = remoteScript(try #require(sent.last))
         #expect(undo.contains("systemctl --user disable --now relaybar-tunnel.service"))
-        #expect(undo.contains("rm -f \"$HOME/.config/systemd/user/relaybar-tunnel.service\" \"$HOME/.config/relaybar/access-key\""))
+        #expect(
+            undo.contains(
+                "rm -f \"$HOME/.config/systemd/user/relaybar-tunnel.service\" \"$HOME/.config/relaybar/agy\" \"$HOME/.config/relaybar/access-key\""
+            ))
         for file in ["hub_key", "hub_key.pub", "known_hosts"] {
             #expect(undo.contains("\"$HOME/.config/relaybar/\(file)\""))
         }

@@ -54,6 +54,7 @@ public struct PoolPaths: Sendable {
     public var claudePlus: URL { home.appendingPathComponent(".local/bin/claude+") }
     public var codexPlus: URL { home.appendingPathComponent(".local/bin/codex+") }
     public var agyPlus: URL { home.appendingPathComponent(".local/bin/agy+") }
+    public var antigravityLauncher: URL { appSupport.appendingPathComponent("Antigravity/agy") }
     var claudeAll: URL { home.appendingPathComponent(".local/bin/claude-all") }
     var codexAll: URL { home.appendingPathComponent(".local/bin/codex-all") }
 

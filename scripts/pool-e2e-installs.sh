@@ -184,6 +184,7 @@ EOF
   clientRemote "test -e $homeDir/.t3/fake-session && ! test -e $homeDir/.t3/fake-pending" || fail "the add did not wait for the link to be confirmed in T3 Code"
   grep -q 'e2e-session-1' "$work/client.json" || fail "the T3 Code session was not recorded"
   clientRemote "grep -q 'exec \"\$HOME/.local/bin/claude\"' $homeDir/.local/bin/claude+ && grep -q 'exec \"\$HOME/.local/bin/codex\" -c ' $homeDir/.local/bin/codex+ && grep -q 'exec \"\$HOME/.local/bin/agy\" ' $homeDir/.local/bin/agy+" || fail "claude+, codex+ and agy+ do not call the tools by their full path"
+  [ "$(clientRemote "readlink $homeDir/.config/relaybar/agy")" = "$homeDir/.local/bin/agy+" ] || fail "the agy link for T3 Code does not point at agy+"
   clientRemote "grep -q CODEX_HOME $homeDir/.local/bin/codex+ || grep -q CLAUDE_CONFIG_DIR $homeDir/.local/bin/claude+" && fail "the launchers set a config folder"
   [ -z "$(clientRemote "ls -d $homeDir/.claude-hub $homeDir/.codex-hub 2> /dev/null; true")" ] || fail "a hub folder was made on the client"
   [ "$(clientRemote "cd $homeDir && sha256sum .claude/.credentials.json .claude/settings.json .codex/auth.json .codex/config.toml")" = "$loginsBefore" ] || fail "Keep Them changed a login or settings file"
@@ -196,7 +197,7 @@ if sorted(found) != ["antigravity_all_accounts", "claudeAgent_all_accounts", "co
     sys.exit("entries: %s" % sorted(found))
 home = sys.argv[2]
 want = {"claudeAgent_all_accounts": ("Claude+", home + "/.local/bin/claude"), "codex_all_accounts": ("Codex+", home + "/.local/bin/codex+"),
-        "antigravity_all_accounts": ("Antigravity+", home + "/.local/bin/agy+")}
+        "antigravity_all_accounts": ("Antigravity+", home + "/.config/relaybar/agy")}
 for key, (name, binary) in want.items():
     if found[key]["displayName"] != name or found[key]["config"] != {"binaryPath": binary}:
         sys.exit("entry %s: %s" % (key, found[key]))
@@ -251,7 +252,7 @@ EOF
   python3 -I -c '
 import json, sys
 found = json.load(open(sys.argv[1])).get("providerInstances", {})
-if sorted(found) != ["antigravity_all_accounts"] or found["antigravity_all_accounts"]["config"] != {"binaryPath": sys.argv[2] + "/.local/bin/agy+"}:
+if sorted(found) != ["antigravity_all_accounts"] or found["antigravity_all_accounts"]["config"] != {"binaryPath": sys.argv[2] + "/.config/relaybar/agy"}:
     sys.exit("entries: %s" % found)
 ' "$work/settings-replace.json" "$homeDir" || fail "Replace did not add only the Antigravity+ entry to T3 Code"
   swiftStep remove e2eRemovesTheClient

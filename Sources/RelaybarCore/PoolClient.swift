@@ -212,17 +212,15 @@ extension PoolJoin {
         let installT3 = options.t3Channel != nil && found.t3Path == nil && !found.t3Running
         let pairable = options.t3Channel != nil && (installT3 || (found.t3Running && found.t3Path != nil))
         let replace = try await decideReplace(remote, lines: lines, hooks: hooks, progress: progress)
-        if !replace {
-            if let link = lines.first(where: { $0.hasPrefix("cmdlink:") }) {
-                let target = String(link.dropFirst(8))
-                throw PoolFileError.link("\(host):\(target.hasPrefix(".local") ? target : ".local/bin/" + target)")
-            }
-            if let foreign = lines.first(where: { $0.hasPrefix("foreign:") }) {
-                throw PoolFileError.notRelaybars("\(host):.local/bin/\(foreign.dropFirst(8))")
-            }
+        let conflicts = lines.filter { !replace || ["cmdlink:.local", "cmdlink:.local/bin", "cmdlink:agy+", "foreign:agy+"].contains($0) }
+        if let link = conflicts.first(where: { $0.hasPrefix("cmdlink:") }) {
+            let target = String(link.dropFirst(8))
+            throw PoolFileError.link("\(host):\(target.hasPrefix(".local") ? target : ".local/bin/" + target)")
         }
-        let writesAgyPlus =
-            !replace || ["cmdlink:.local", "cmdlink:.local/bin", "cmdlink:agy+", "foreign:agy+"].allSatisfy { !lines.contains($0) }
+        if let foreign = conflicts.first(where: { $0.hasPrefix("foreign:") }) {
+            throw PoolFileError.notRelaybars("\(host):.local/bin/\(foreign.dropFirst(8))")
+        }
+        let t3Runs = found.t3Running && found.t3Path != nil
         var stages: [PoolAddStage] = [.letIn]
         if !found.missing.isEmpty { stages.append(.tools) }
         if options.tailscale { stages.append(.tailscale) }
@@ -317,23 +315,21 @@ extension PoolJoin {
             progress(replace ? "Saving the key on \(host)" : "Setting up claude+, codex+ and agy+ on \(host)")
             let keyFile = "\(clientConfig)/access-key"
             try remote.execute("umask 077; cat > \"\(keyFile)\"", stdin: Data(accessKey.utf8))
-            var launchers: [(String, String)] = []
-            if !replace {
-                launchers = [
-                    ("claude+", PoolConfig.claudePlus(keyCommand: "cat \"\(keyFile)\"", binary: binary("claude"))),
-                    (
-                        "codex+",
-                        PoolConfig.codexPlus(keyCommand: ["/bin/cat", home + "/.config/relaybar/access-key"], binary: binary("codex"))
-                    ),
-                ]
+            let checked = try remote.execute(
+                "if [ -L \"$HOME/.local\" ] || [ -L \"$HOME/.local/bin\" ]; then echo link; else mkdir -p \"$HOME/.local/bin\"; fi")
+            if checked.split(whereSeparator: \.isNewline).contains("link") {
+                throw PoolFileError.link("\(host):.local/bin")
             }
-            if writesAgyPlus { launchers.append(("agy+", PoolConfig.agyPlus(keyCommand: "cat \"\(keyFile)\"", binary: binary("agy")))) }
-            if !launchers.isEmpty {
-                let checked = try remote.execute(
-                    "if [ -L \"$HOME/.local\" ] || [ -L \"$HOME/.local/bin\" ]; then echo link; else mkdir -p \"$HOME/.local/bin\"; fi")
-                if checked.split(whereSeparator: \.isNewline).contains("link") {
-                    throw PoolFileError.link("\(host):.local/bin")
-                }
+            var launchers = [("agy+", PoolConfig.agyPlus(keyCommand: "cat \"\(keyFile)\"", binary: binary("agy")))]
+            if !replace {
+                launchers.insert(
+                    contentsOf: [
+                        ("claude+", PoolConfig.claudePlus(keyCommand: "cat \"\(keyFile)\"", binary: binary("claude"))),
+                        (
+                            "codex+",
+                            PoolConfig.codexPlus(keyCommand: ["/bin/cat", home + "/.config/relaybar/access-key"], binary: binary("codex"))
+                        ),
+                    ], at: 0)
             }
             for (name, text) in launchers {
                 let written = try remote.execute(
@@ -343,6 +339,7 @@ extension PoolJoin {
                     throw PoolFileError.link("\(host):.local/bin/\(name)")
                 }
             }
+            try remote.execute("ln -sfn \"$HOME/.local/bin/agy+\" \"\(clientConfig)/agy\"")
             let unit = try PoolTunnel.linuxUnit(
                 user: facts.user, addresses: facts.routes(worked: address), key: key, knownHosts: knownHosts, port: facts.port,
                 ssh: sshPath(lines))
@@ -386,12 +383,12 @@ extension PoolJoin {
                 try waitForT3(remote)
                 hasT3 = true
             }
-            if hasT3, !replace || writesAgyPlus {
+            if hasT3 || t3Runs {
                 progress("Adding the entries to T3 Code on \(host)")
                 try addT3Entries(
                     remote, home: home, accessKey: accessKey, client: &client, checkpoint: checkpoint,
                     claudeBinary: local.contains("claude") ? home + "/.local/bin/claude" : elsewhere["claude"],
-                    codexBinary: home + "/.local/bin/codex+", antigravityOnly: replace, orEmpty: installT3,
+                    codexBinary: home + "/.local/bin/codex+", antigravityOnly: replace, orEmpty: installT3 || t3Runs,
                     model: options.t3Model)
             }
             if installT3 {
@@ -580,7 +577,7 @@ extension PoolJoin {
             guard try pullT3(remote, into: t3, orEmpty: orEmpty) else { return }
             client.t3Entries = true
             checkpoint(client)
-            let antigravity = home + "/.local/bin/agy+"
+            let antigravity = home + "/.config/relaybar/agy"
             if antigravityOnly {
                 try t3.addAntigravityEntry(hex: PoolSetup.combinedColor, binary: antigravity)
             } else {
@@ -662,7 +659,7 @@ extension PoolJoin {
         do { removal.keptBackups = try restoreLogins(remote, client: client) } catch { problem = problem ?? error }
         var steps = ["systemctl --user disable --now relaybar-tunnel.service >/dev/null 2>&1"]
         steps += [
-            "rm -f \"$HOME/.config/systemd/user/relaybar-tunnel.service\" \"\(config)/access-key\" \"\(config)/hub_key\" \"\(config)/hub_key.pub\" \"\(config)/known_hosts\"",
+            "rm -f \"$HOME/.config/systemd/user/relaybar-tunnel.service\" \"\(config)/agy\" \"\(config)/access-key\" \"\(config)/hub_key\" \"\(config)/hub_key.pub\" \"\(config)/known_hosts\"",
             "f=\"$HOME/.codex-hub/config.toml\"; grep -q '\(PoolFile.marker)' \"$f\" 2>/dev/null && rm -f \"$f\"",
             "for f in \((clientCommands + legacyClientCommands).joined(separator: " ")); do p=\"$HOME/.local/bin/$f\"; grep -q '\(PoolFile.marker)' \"$p\" 2>/dev/null && rm -f \"$p\"; done",
             "systemctl --user daemon-reload >/dev/null 2>&1",
