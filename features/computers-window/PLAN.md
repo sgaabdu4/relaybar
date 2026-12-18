@@ -60,6 +60,9 @@ Review declined: features/computers-window/PLAN.md:90 AGENTS.md:18 No end-to-end
 Review declined: Sources/Relaybar/ComputersWindow.swift:78 Sources/Relaybar/ComputersWindow.swift:35 Sources/Relaybar/ComputersWindow.swift:132 Moving dashes are an extra mode :: the owner asked for a lively view with moving dotted lines; it stops when the window is hidden or Reduce Motion is on.
 Review declined: Sources/Relaybar/ComputersWindow.swift:103 Sources/RelaybarCore/PoolComputers.swift:85 Blank-name fallback is unreachable :: one short fallback keeps a missing host from crashing the window.
 
+Review declined: Tests/RelaybarCoreTests/PoolComputersTests.swift:61 Sources/Relaybar/ComputersWindow.swift:30 Sources/Relaybar/ComputersWindow.swift:139 Sources/Relaybar/ComputersWindow.swift:282 Sources/Relaybar/ComputersWindow.swift:366 Sources/Relaybar/PoolController.swift:328 No tests for window behaviours :: these are AppKit window, click and animation behaviours with no test harness in this project; the pure model has tests and the window is checked in the renders.
+Review declined: Sources/Relaybar/PoolController.swift:188 Sources/Relaybar/PoolController.swift:191 Sources/Relaybar/PoolController.swift:193 Sources/Relaybar/PoolController.swift:117 Extra model builds on a routine poll :: building the small model is cheap, and the window skips the redraw when the model is unchanged.
+
 ## ux_reference
 
 Result: Passed
