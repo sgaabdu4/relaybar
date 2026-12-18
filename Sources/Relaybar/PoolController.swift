@@ -27,8 +27,12 @@ final class PoolController: NSObject {
     private var passwordSkipped = false
     private var statuses: [String: PoolStatus] = [:]
     var busy = false {
-        didSet { if busy { app.dismissNote() } }
+        didSet {
+            if busy { app.dismissNote() }
+            computers.refreshIfVisible()
+        }
     }
+    private(set) lazy var computers = ComputersWindow(pool: self)
     var generation = 0
     var signing = false
     var openingSignIn = false
@@ -426,22 +430,11 @@ final class PoolController: NSObject {
                 menu.addItem(unreachableItem())
             }
         }
-        let computers = state?.linuxClients ?? []
-        if !computers.isEmpty {
-            menu.addItem(.separator())
-            menu.addItem(.sectionHeader(title: "Computers"))
-            for computer in computers { menu.addItem(computerItem(computer)) }
-        }
         menu.addItem(.separator())
-        if state?.ssh != nil { menu.addItem(action("Add a computer…", #selector(addComputer))) }
+        menu.addItem(action("Computers…", #selector(showComputers)))
         if state?.needsTailscale == true { menu.addItem(action("Use it away from home…", #selector(setUpTailscale))) }
         if state?.joined == true, !reachable, movedOffer == nil {
             menu.addItem(action("Connect to the new computer…", #selector(connectToNewComputer)))
-        }
-        if state?.canMoveHelper == true {
-            let move = action("Move the helper…", #selector(moveHelper))
-            subtitle(move, "Now on \(hostName)")
-            menu.addItem(move)
         }
         menu.addItem(action("Stop combining…", #selector(stopCombining)))
         let item = NSMenuItem(title: "All accounts", action: nil, keyEquivalent: "")
@@ -450,25 +443,16 @@ final class PoolController: NSObject {
         return item
     }
 
-    private func computerItem(_ client: PoolLinuxClient) -> NSMenuItem {
-        let host = client.host
-        let menu = NSMenu()
-        if T3Code.isInstalled, client.canLinkT3 {
-            let relink = NSMenuItem(
-                title: client.t3Session != nil ? "Re-link T3 Code" : "Link T3 Code",
-                action: #selector(relinkT3Computer(_:)), keyEquivalent: "")
-            relink.target = self
-            relink.representedObject = host
-            menu.addItem(relink)
-        }
-        let remove = NSMenuItem(title: "Remove \(host)…", action: #selector(removeComputer(_:)), keyEquivalent: "")
-        remove.target = self
-        remove.representedObject = host
-        menu.addItem(remove)
-        let item = NSMenuItem(title: host, action: nil, keyEquivalent: "")
-        if expiredT3Hosts.contains(host) { subtitle(item, "T3 Code link expired", red: true) }
-        item.submenu = menu
-        return item
+    func computersModel() -> PoolComputersModel? {
+        guard let state else { return nil }
+        let kinds = PoolAccounts.rows(accounts: inputs(), members: members).map(\.account.kind)
+        return PoolComputers.model(
+            state: state, kinds: kinds, expiredT3Hosts: expiredT3Hosts, t3Installed: T3Code.isInstalled, hubReachable: reachable,
+            hasOrder: !orderLists().isEmpty, movedOffer: movedOffer != nil)
+    }
+
+    @objc func showComputers() {
+        computers.show()
     }
 
     private func reSignInMenuItem(_ rows: [PoolAccountRow]) -> NSMenuItem {
