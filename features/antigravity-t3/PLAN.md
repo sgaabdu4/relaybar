@@ -22,7 +22,7 @@ Single source: Antigravity+ entry id and name → `T3Settings.antigravityPoolID`
 
 Blockers: None.
 Handoff: Approval
-Authority: Autonomous — "(Recommended) Autonomous: I plan, build, test and open one PR, and only stop for real decisions" (chat 2026-12-18); scope "fix relaybar" (chat 2026-12-18).
+Authority: Autonomous — "(Recommended) Autonomous: I plan, build, test and open one PR, and only stop for real decisions" (chat 2026-12-18); scope "fix relaybar" (chat 2026-12-18). Merge: owner in chat on 2026-12-18, "Yes merge it once the checks pass and remove my computer names from the history too".
 Decision: `agy+` uses agy's `AGY_LLM_GATEWAY_*` variables, because `agy acp` honours them and the documented Gemini API key route needs a settings file inside T3 Code's own per-entry folder.
 Decision: only models the helper marks `owned_by: antigravity` are offered, so Claude and ChatGPT plans never run inside agy (README rule 2).
 Decision: T3 Code accepts a custom Antigravity executable only when its file name is `agy` or `antigravity`, so the Antigravity+ entry runs an `agy` link to `agy+` (`~/Library/Application Support/Relaybar/Antigravity/agy` on the Mac, `~/.config/relaybar/agy` on Linux).
@@ -75,5 +75,5 @@ Real service: Passed — the owner's helper on their Linux helper computer throu
 AI calls: N/A — Relaybar makes no AI calls; it only writes launchers and settings.
 Retro: Ready check wanted a `path::test` on the E2E row → None — fixed at once, the template already asks for it; old test expectations failed after the change → None — they were updated with the behavior; `agy+` broke because agy's ACP mode ignores `--settings` → Outside cause: None — upstream agy change, now pinned by `Tests/RelaybarCoreTests/PoolConfigTests.swift::agyPlusOffersOnlyAntigravityModels`.; T3 Code refused the `agy+` file name and the review found 8 gaps → Judgement: the review step (`python3 .hooks/hard-eng.py challenge`) caught them before the PR, and `Tests/RelaybarCoreTests/PoolSetupTests.swift::refreshUpdatesAgyPlusAndAddsAntigravityEntry` pins the `agy` link; `helperMoves` failed once because it read the hub settings after CLIProxyAPI rewrote them with a hashed secret → Mechanical: fixed at its owner, `scripts/pool-e2e-moves.sh` reads the settings before the restart; `helperMoves` failed once when the real Claude Code installer gave no message → Outside cause: None — internet download in the container, the next run passed unchanged
 
-Delivery target: PR
+Delivery target: Merge
 Delivery: Pending — required remote proof.
