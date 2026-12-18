@@ -84,7 +84,7 @@ public enum PoolComputers {
         let computers = state.linuxClients.map { client in
             PoolComputerCard(
                 host: client.host, route: client.tailscaleInstalled ? .tailscale : .homeNetwork,
-                status: status(client, expired: expiredT3Hosts.contains(client.host), t3Installed: t3Installed),
+                status: status(client, expired: expiredT3Hosts.contains(client.host)),
                 canLinkT3: t3Installed && client.canLinkT3, linked: client.t3Session != nil)
         }
         var actions: [PoolHubAction] = [.addAccount]
@@ -97,7 +97,7 @@ public enum PoolComputers {
             computers: computers, hubActions: actions, canAddComputer: state.ssh != nil)
     }
 
-    private static func status(_ client: PoolLinuxClient, expired: Bool, t3Installed: Bool) -> PoolComputerStatus {
+    private static func status(_ client: PoolLinuxClient, expired: Bool) -> PoolComputerStatus {
         if client.needsRepoint { return .needsNewAddress }
         if expired { return .t3LinkExpired }
         if client.t3Session != nil { return .t3Linked }

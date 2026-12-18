@@ -6,6 +6,7 @@ final class ComputersWindow: NSObject, NSWindowDelegate {
     private unowned let pool: PoolController
     private var window: NSWindow?
     private let map = ComputersMap()
+    private var shown: PoolComputersModel?
 
     init(pool: PoolController) {
         self.pool = pool
@@ -15,6 +16,7 @@ final class ComputersWindow: NSObject, NSWindowDelegate {
         guard let model = pool.computersModel() else { return }
         let window = self.window ?? makeWindow()
         self.window = window
+        shown = model
         map.update(model, pool: pool)
         window.setContentSize(map.frame.size)
         window.makeKeyAndOrderFront(nil)
@@ -23,11 +25,13 @@ final class ComputersWindow: NSObject, NSWindowDelegate {
     }
 
     func refreshIfVisible() {
-        guard let window, window.isVisible else { return }
+        guard let window else { return }
         guard let model = pool.computersModel() else {
             window.close()
             return
         }
+        guard window.isVisible || window.isMiniaturized, model != shown else { return }
+        shown = model
         map.update(model, pool: pool)
         window.setContentSize(map.frame.size)
     }
@@ -130,9 +134,9 @@ final class ComputersMap: NSView {
         let size = legend.fittingSize
         legend.frame = NSRect(x: (Self.width - size.width) / 2, y: height - size.height - 12, width: size.width, height: size.height)
         addSubview(legend)
-        addSubview(makeHub(model, center: center, pool: pool))
+        addSubview(makeHub(model, center: center, cloud: path, pool: pool))
         applyColors()
-        setFlowing(flowing || window?.isVisible == true)
+        setFlowing(flowing)
     }
 
     private func cloudPath(center: CGPoint) -> CGPath {
@@ -179,7 +183,7 @@ final class ComputersMap: NSView {
         }
     }
 
-    private func makeHub(_ model: PoolComputersModel, center: CGPoint, pool: PoolController) -> NSView {
+    private func makeHub(_ model: PoolComputersModel, center: CGPoint, cloud: CGPath, pool: PoolController) -> NSView {
         let dot = NSView(frame: NSRect(x: 0, y: 0, width: 8, height: 8))
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 4
@@ -197,8 +201,9 @@ final class ComputersMap: NSView {
         stack.spacing = 3
         stack.alignment = .leading
         let size = stack.fittingSize
-        let hit = HubView(frame: NSRect(x: center.x - 110, y: center.y - 110, width: 220, height: 150))
-        stack.frame = NSRect(x: 110 - size.width / 2, y: 74, width: size.width, height: size.height)
+        let hit = HubView(frame: NSRect(x: center.x - 114, y: center.y - 110, width: 228, height: 150))
+        hit.shape = cloud
+        stack.frame = NSRect(x: 114 - size.width / 2, y: 74, width: size.width, height: size.height)
         hit.addSubview(stack)
         hit.menu = Self.menu(model.hubActions.map(Self.item), target: pool)
         return hit
@@ -270,7 +275,13 @@ final class ComputersMap: NSView {
 }
 
 private final class HubView: NSView {
+    var shape: CGPath?
+
     override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        shape?.contains(point) == true ? super.hitTest(point) : nil
+    }
 
     override func mouseDown(with event: NSEvent) {
         if let menu { NSMenu.popUpContextMenu(menu, with: event, for: self) }
@@ -350,6 +361,10 @@ private final class CardView: NSView {
         path.setLineDash([5, 4], count: 2, phase: 0)
         NSColor.secondaryLabelColor.setStroke()
         path.stroke()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if let onClick { onClick() } else { super.rightMouseDown(with: event) }
     }
 
     override func mouseDown(with event: NSEvent) {
