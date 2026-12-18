@@ -181,7 +181,7 @@ final class ComputersMap: NSView {
         let dot = NSView(frame: NSRect(x: 0, y: 0, width: 8, height: 8))
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 4
-        dot.layer?.backgroundColor = (model.hubReachable ? PoolStatus.color : NSColor.tertiaryLabelColor).cgColor
+        dot.layer?.backgroundColor = (model.hubReachable ? PoolStatus.color : NSColor.secondaryLabelColor).cgColor
         dot.widthAnchor.constraint(equalToConstant: 8).isActive = true
         dot.heightAnchor.constraint(equalToConstant: 8).isActive = true
         let name = Self.text(model.hubName, size: 15, color: .labelColor, weight: .semibold)
@@ -258,7 +258,7 @@ final class ComputersMap: NSView {
         let color: NSColor = route == .tailscale ? PoolStatus.color : .secondaryLabelColor
         let text = NSMutableAttributedString(
             string: route == .tailscale ? "•••  " : "– – –  ",
-            attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 15, weight: .heavy)])
+            attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 17, weight: .black)])
         text.append(
             NSAttributedString(
                 string: route.label, attributes: [.foregroundColor: NSColor.labelColor, .font: NSFont.systemFont(ofSize: 11)]))
@@ -333,7 +333,7 @@ private final class CardView: NSView {
 
     override func updateLayer() {
         layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-        layer?.borderColor = (hasProblem ? CardView.problemColor : NSColor.tertiaryLabelColor).cgColor
+        layer?.borderColor = (hasProblem ? CardView.problemColor : NSColor.secondaryLabelColor).cgColor
     }
 
     override func draw(_ dirtyRect: NSRect) {
