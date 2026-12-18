@@ -158,7 +158,7 @@ public enum PoolConfig {
             #!/bin/sh
             # \(PoolFile.marker).
             key=$(\(read)) || { echo "Relaybar could not read its access key." >&2; exit 1; }
-            models=$(printf 'header = "Authorization: Bearer %s"\\n' "$key" | curl -sf --max-time 10 -K - "\(base)/v1/models" |
+            models=$(printf 'header = "Authorization: Bearer %s"\\n' "$key" | curl -q -sf --noproxy '*' --max-time 10 -K - "\(base)/v1/models" |
               tr '{' '\\n' | grep '"owned_by": *"antigravity"' | sed -n 's/.*"id": *"\\([^"]*\\)".*/\\1/p' | paste -sd, -)
             if [ -z "$models" ]; then
               echo "Relaybar found no Antigravity models in the combined accounts. Check that the helper runs and has an Antigravity account." >&2

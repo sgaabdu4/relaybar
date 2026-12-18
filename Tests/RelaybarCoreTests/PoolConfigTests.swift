@@ -168,6 +168,7 @@ struct PoolConfigTests {
         #expect(run.curl.contains("header = \"Authorization: Bearer fixture-key\""))
         let curlArguments = run.curl.split(separator: "\n").last.map(String.init) ?? ""
         #expect(curlArguments.hasSuffix("-K - http://127.0.0.1:8317/v1/models"))
+        #expect(curlArguments.hasPrefix("-q ") && curlArguments.contains("--noproxy *"))
         #expect(!curlArguments.contains("fixture-key"))
 
         let none = try runAgyPlus(models: #"{"data":[{"id":"claude-opus-5-5","owned_by":"anthropic"}]}"#)

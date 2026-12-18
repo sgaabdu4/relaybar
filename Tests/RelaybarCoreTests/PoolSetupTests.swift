@@ -129,7 +129,9 @@ struct PoolSetupTests {
         #expect(try String(contentsOf: harness.paths.agyPlus, encoding: .utf8) == PoolConfig.agyPlus())
         let entry = try #require(
             (try harness.home.json(t3Path)["providerInstances"] as? [String: [String: Any]])?["antigravity_all_accounts"])
-        #expect((entry["config"] as? [String: String]) == ["binaryPath": harness.paths.agyPlus.path])
+        #expect((entry["config"] as? [String: String]) == ["binaryPath": harness.paths.antigravityLauncher.path])
+        #expect(
+            try FileManager.default.destinationOfSymbolicLink(atPath: harness.paths.antigravityLauncher.path) == harness.paths.agyPlus.path)
         try Data("mine\n".utf8).write(to: harness.paths.agyPlus)
         try setup.refreshLaunchers()
         #expect(try String(contentsOf: harness.paths.agyPlus, encoding: .utf8) == "mine\n")
@@ -152,6 +154,11 @@ struct PoolSetupTests {
         let state = try #require(PoolState.load(harness.paths))
         #expect(!state.steps.contains(.t3Entries))
         #expect((try harness.home.json(t3Path)["providerInstances"] as? [String: Any])?.isEmpty == true)
+        try PoolSetup(env: harness.env(t3: false)).refreshLaunchers()
+        #expect(PoolState.load(harness.paths)?.steps.contains(.t3Entries) == false)
+        try PoolSetup(env: harness.env()).refreshLaunchers()
+        #expect(PoolState.load(harness.paths)?.steps.contains(.t3Entries) == true)
+        #expect((try harness.home.json(t3Path)["providerInstances"] as? [String: Any])?.keys.sorted() == ["antigravity_all_accounts"])
     }
 
     @Test func rollsBackWhenTheDownloadFails() async throws {

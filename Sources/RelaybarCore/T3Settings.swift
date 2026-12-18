@@ -109,7 +109,7 @@ public struct T3Settings {
     private static let tokenVariable = "ANTHROPIC_AUTH_TOKEN"
 
     public func addPoolEntries(
-        accessKey: String, hex: String, claudeBinary: String? = nil, codexBinary: String? = nil, antigravityBinary: String? = nil
+        accessKey: String, hex: String, claudeBinary: String? = nil, codexBinary: String? = nil, antigravityBinary: String
     ) throws {
         var root = try read()
         try writeSecret(
@@ -127,7 +127,7 @@ public struct T3Settings {
             "driver": "codex", "displayName": Pool.codexName, "accentColor": hex, "enabled": true,
             "config": Self.config(binaryPath: codexBinary),
         ]
-        if let antigravityBinary { instances[Self.antigravityPoolID] = Self.antigravityEntry(hex: hex, binary: antigravityBinary) }
+        instances[Self.antigravityPoolID] = Self.antigravityEntry(hex: hex, binary: antigravityBinary)
         root["providerInstances"] = instances
         try write(root)
     }

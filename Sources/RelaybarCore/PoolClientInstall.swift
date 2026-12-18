@@ -404,11 +404,12 @@ extension PoolJoin {
             }
         }
         if client.antigravityInstalled {
-            steps.append("rm -f \"$HOME/.local/bin/agy\"; rm -rf \"$HOME/.cache/antigravity\"")
+            steps.append(
+                "rm -f \"$HOME/.local/bin/agy\"; rmdir \"$HOME/.cache/antigravity/staging\" \"$HOME/.cache/antigravity\" 2>/dev/null")
             if client.antigravityProfile {
                 steps.append(
                     "for n in .profile .bashrc .zshrc .zprofile; do f=\"$HOME/$n\"; if [ -f \"$f\" ] && [ ! -L \"$f\" ] && grep -qx '\(antigravityMarker)' \"$f\"; then "
-                        + "t=$(mktemp) && awk 'skip { skip = 0; if ($0 ~ /^export PATH=/) next } $0 == \"\(antigravityMarker)\" { skip = 1; next } { print }' \"$f\" > \"$t\" "
+                        + "t=$(mktemp) && awk 'skip { skip = 0; if ($0 == \"export PATH=\\\"\" ENVIRON[\"HOME\"] \"/.local/bin:$PATH\\\"\") next } $0 == \"\(antigravityMarker)\" { skip = 1; next } { print }' \"$f\" > \"$t\" "
                         + "&& cat \"$t\" > \"$f\"; rm -f \"$t\"; fi; done")
             }
         }

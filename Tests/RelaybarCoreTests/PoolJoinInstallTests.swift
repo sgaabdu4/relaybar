@@ -87,8 +87,24 @@ extension PoolJoinTests {
         let launcher = try #require(onLaptop(agy).first { remoteScript($0).contains(".local/bin/agy+\"") && $0.stdin != nil })
         #expect(String(decoding: launcher.stdin ?? Data(), as: UTF8.self).contains("exec \"$HOME/.local/bin/agy\" \"$@\""))
         let removal = PoolJoin.removeInstalls(antigravity).joined(separator: "; ")
-        #expect(removal.contains("rm -f \"$HOME/.local/bin/agy\"; rm -rf \"$HOME/.cache/antigravity\""))
-        #expect(removal.contains("$0 == \"# Added by Antigravity CLI installer\" { skip = 1; next }"))
+        #expect(removal.contains("rm -f \"$HOME/.local/bin/agy\"; rmdir \"$HOME/.cache/antigravity/staging\" \"$HOME/.cache/antigravity\""))
+        let profiles = try Fixture()
+        let line = "export PATH=\"\(profiles.root.path)/.local/bin:$PATH\""
+        try profiles.write(".profile", "a\n# Added by Antigravity CLI installer\n\(line)\nb\n")
+        try profiles.write(
+            ".bashrc", "a\n# Added by Antigravity CLI installer\nexport PATH=\"$HOME/tools:\(profiles.root.path)/.local/bin:$PATH\"\n")
+        try profiles.write(".cache/antigravity/mine.txt", "kept")
+        let cleanup = Process()
+        cleanup.executableURL = URL(fileURLWithPath: "/bin/sh")
+        cleanup.arguments = ["-c", removal]
+        cleanup.environment = ["HOME": profiles.root.path, "PATH": "/usr/bin:/bin"]
+        try cleanup.run()
+        cleanup.waitUntilExit()
+        #expect(try String(contentsOf: profiles.root.appendingPathComponent(".profile"), encoding: .utf8) == "a\nb\n")
+        #expect(
+            try String(contentsOf: profiles.root.appendingPathComponent(".bashrc"), encoding: .utf8)
+                == "a\nexport PATH=\"$HOME/tools:\(profiles.root.path)/.local/bin:$PATH\"\n")
+        #expect(FileManager.default.fileExists(atPath: profiles.root.appendingPathComponent(".cache/antigravity/mine.txt").path))
         var kept = antigravity
         kept.antigravityProfile = false
         #expect(!PoolJoin.removeInstalls(kept).joined().contains("Antigravity CLI installer"))
@@ -954,9 +970,8 @@ extension PoolJoinTests {
     @Test func replacesTheLoginsAfterAsking() async throws {
         let home = try Fixture()
         try seedLogins(home)
-        try home.write(".local/bin/agy+", "#!/bin/sh\necho mine\n")
         let host = FakeClientHost(
-            probe: "new:.config/relaybar\nforeign:agy+\nlinger:off\nlogin:claude\nlogin:codex\nt3:yes", settings: t3File)
+            probe: "new:.config/relaybar\nlinger:off\nlogin:claude\nlogin:codex", settings: t3File)
         let recorder = fileBacked(host, home: home)
         let asked = Asked()
         let log = AddLog()
@@ -1132,7 +1147,35 @@ extension PoolJoinTests {
         let settings = try #require(try JSONSerialization.jsonObject(with: pushed.stdin ?? Data()) as? [String: Any])
         let instances = try #require(settings["providerInstances"] as? [String: [String: Any]])
         #expect(instances.keys.sorted() == ["antigravity_all_accounts"])
-        #expect((instances["antigravity_all_accounts"]?["config"] as? [String: String]) == ["binaryPath": "/home/sam/.local/bin/agy+"])
+        #expect((instances["antigravity_all_accounts"]?["config"] as? [String: String]) == ["binaryPath": "/home/sam/.config/relaybar/agy"])
+
+        let mine = try Fixture()
+        try seedLogins(mine)
+        let foreign = fileBacked(
+            FakeClientHost(probe: "new:.config/relaybar\nforeign:agy+\nlinger:off\nlogin:claude\nlogin:codex"), home: mine)
+        var asked = AddLog().hooks
+        asked.replaceLogins = { _ in true }
+        await #expect(throws: PoolFileError.notRelaybars("laptop:.local/bin/agy+")) {
+            _ = try await PoolJoin.linuxClient(
+                host: "laptop", hub: "homebox", accessKey: secrets.accessKey, hooks: asked, run: foreign.runner)
+        }
+        #expect(!foreign.commands.contains { remoteScript($0).contains("access-key") && $0.stdin != nil })
+    }
+
+    @Test func addsEntriesToARunningT3CodeWithoutSettings() async throws {
+        let recorder = Recorder()
+        clientHost(recorder, FakeClientHost(probe: FakeClientHost.probe + "\nt3path:/home/sam/.local/bin/t3\nt3svc:yes"))
+        let client = try await add(recorder)
+        let pushed = try #require(
+            onLaptop(recorder).first {
+                remoteScript($0).contains("relaybar-new") && remoteScript($0).contains(".t3/userdata/settings.json")
+            })
+        let settings = try #require(try JSONSerialization.jsonObject(with: pushed.stdin ?? Data()) as? [String: Any])
+        #expect(
+            (settings["providerInstances"] as? [String: Any])?.keys.sorted() == [
+                "antigravity_all_accounts", "claudeAgent_all_accounts", "codex_all_accounts",
+            ])
+        #expect(client.t3Entries)
     }
 
     @Test func asksWhenThereIsAnotherSetup() async throws {
