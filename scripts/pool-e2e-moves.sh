@@ -75,8 +75,7 @@ Host *
   LogLevel ERROR
 EOF
   randomHex > "$work/mgmt-secret"
-  remote "sed -i 's|^\( *secret-key: *\).*\$|\1\"$(cat "$work/mgmt-secret")\"|' $homeDir/.local/share/relaybar-helper/config.yaml && systemctl --user restart relaybar-helper.service" || fail "cannot set a known management secret on the hub"
-  remote "cat $homeDir/.local/share/relaybar-helper/config.yaml" > "$work/hub-config.yaml" || fail "cannot read the hub settings"
+  remote "sed -i 's|^\( *secret-key: *\).*\$|\1\"$(cat "$work/mgmt-secret")\"|' $homeDir/.local/share/relaybar-helper/config.yaml && cat $homeDir/.local/share/relaybar-helper/config.yaml && systemctl --user restart relaybar-helper.service" > "$work/hub-config.yaml" || fail "cannot set a known management secret on the hub"
   sed -n '/api-keys:/{n;s/^ *- *"\(.*\)"$/\1/p;}' "$work/hub-config.yaml" > "$work/access-key"
   [ -s "$work/access-key" ] && [ "$(sed -n 's/^ *secret-key: *"\(.*\)"$/\1/p' "$work/hub-config.yaml")" = "$(cat "$work/mgmt-secret")" ] || fail "the hub settings do not hold the known keys"
   for ((i = 0; i < 30; i++)); do
