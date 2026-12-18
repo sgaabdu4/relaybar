@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Container, Generator, Iterable, Sequence
+from collections.abc import Callable, Container, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from gate_config import Group
+    from nightly_e2e import NightlyConfig
 
 INSTALL_LOCKS = {
     "uv": "uv.lock",
@@ -41,6 +42,17 @@ MCP_FILES = (
     ".codex/config.toml",
     ".agents/mcp_config.json",
 )
+
+
+def is_plugin_mcp_path(name: str) -> bool:
+    return (
+        name[-16:] == "/mcp_config.json"
+        and name[:16] == ".agents/plugins/"
+        and len(name) > 32
+        and name.count("/") == 3
+    )
+
+
 SKILL_SUBMODULES = ".agents/skill-sources/"
 PIN_TABLE = ".hooks/tool_setup.py"
 DEPENDENCY_LOCKS = frozenset(
@@ -63,13 +75,16 @@ DEPENDENCY_LOCKS = frozenset(
         "composer.lock",
     }
 )
-TABLE, REQUIREMENTS = "table", "requirements"
+TABLE, REQUIREMENTS, FORCED = "table", "requirements", "forced"
 VERSION_MANIFESTS: dict[str, tuple[tuple[tuple[str, ...], str], ...]] = {
     "package.json": (
         (("dependencies",), TABLE),
         (("devDependencies",), TABLE),
         (("peerDependencies",), TABLE),
         (("optionalDependencies",), TABLE),
+        (("overrides",), FORCED),
+        (("resolutions",), FORCED),
+        (("pnpm", "overrides"), FORCED),
     ),
     "pubspec.yaml": (
         (("dependencies",), TABLE),
@@ -133,36 +148,261 @@ JSONC = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', re.DOTALL)
 TRAILING_COMMA = re.compile(r",(\s*[}\]])")
 # A file watcher answers late on a busy Mac; a listing gains nothing from it.
 GIT_LISTING = ("git", "-c", "core.fsmonitor=")
+SANDBOX_UV_CACHE = "HARD_ENG_SANDBOX_UV_CACHE"
+SANDBOX_UV_TOOLS = "HARD_ENG_SANDBOX_UV_TOOLS"
+SANDBOX_UV_FOLDER = "sandbox-uv-cache"
+VISIBLE_TEMP = Path("/tmp")
 SOURCE_FILE = ".hooks/hard-eng-source.json"
+UNOWNED = (".hooks/", ".agents/", ".claude/")
+UPDATE_BRANCH = "hard-eng/update"
+UPDATE_REF = f"refs/heads/{UPDATE_BRANCH}"
+NIGHTLY_CONFIGS: dict[Path, "NightlyConfig | None"] = {}
+NIGHTLY_UNCONFIGURED: list[Path | None] = [None]
+
+
+def register_nightly(
+    root: Path, raw: object, *, once: bool = False
+) -> "NightlyConfig | None":
+    if once and (NIGHTLY_UNCONFIGURED[0] is root or root in NIGHTLY_CONFIGS):
+        return None if NIGHTLY_UNCONFIGURED[0] is root else NIGHTLY_CONFIGS[root]
+    if isinstance(raw, dict) and raw.get("enabled") is False:
+        NIGHTLY_UNCONFIGURED[0] = root
+        if NIGHTLY_CONFIGS:
+            NIGHTLY_CONFIGS[root] = None
+        return None
+    from nightly_e2e import sync_nightly
+
+    return sync_nightly(root, raw)
+
+
+def nightly_config_for(root: Path) -> "NightlyConfig | None":
+    if NIGHTLY_UNCONFIGURED[0] == root:
+        return None
+    if root in NIGHTLY_CONFIGS:
+        return NIGHTLY_CONFIGS[root]
+    path = root / "hard-eng.gates.json"
+    if not path.is_file():
+        NIGHTLY_UNCONFIGURED[0] = root
+        return None
+    raw_text = path.read_text(encoding="utf-8")
+    if '"nightly_e2e"' not in raw_text:
+        NIGHTLY_UNCONFIGURED[0] = root
+        return None
+    data = json.loads(raw_text)
+    if not isinstance(data, dict) or "nightly_e2e" not in data:
+        NIGHTLY_UNCONFIGURED[0] = root
+        return None
+    return register_nightly(root, data["nightly_e2e"])
+
+
+def nightly_status(root: Path) -> str:
+    try:
+        cfg = nightly_config_for(root)
+    except (OSError, ValueError, TypeError) as error:
+        return f"\nNightly E2E: invalid config ({error})."
+    if cfg is None:
+        return ""
+    from nightly_e2e import session_nightly_notice
+
+    note = session_nightly_notice(root, cfg)
+    return f"\n{note}" if note else ""
+
+
+def check_nightly_plan(
+    root: Path,
+    applicable: Sequence[Path],
+    base: str,
+    stage: str,
+    changed: Sequence[str] | set[str] = (),
+) -> None:
+    if (cfg := nightly_config_for(root)) is not None:
+        from nightly_e2e_repair import check_nightly_repair
+
+        check_nightly_repair(root, cfg, applicable, base, stage, changed)
+
+
+def installed_record(root: Path) -> dict[str, object] | None:
+    marker = root / SOURCE_FILE
+    return (json_record(marker) or {}) if marker.is_file() else None
+
+
+def installed_skill_folders(record: dict[str, object]) -> tuple[str, ...]:
+    names = record.get("skills")
+    if isinstance(names, list):
+        return tuple(
+            sorted(
+                f".agents/skills/{name}/"
+                for name in names
+                if isinstance(name, str) and "/" not in name
+            )
+        )
+    return ()
 
 
 def installed_paths(root: Path) -> list[str]:
     """Folders Hard Eng installed at the repository root, as its install record lists them; an older record lists no skills."""
-    marker = root / SOURCE_FILE
-    if not marker.is_file():
+    if (record := installed_record(root)) is None:
         return []
-    try:
-        record: object = json.loads(marker.read_text())
-    except (OSError, ValueError):
-        record = None
-    skills = record.get("skills") if isinstance(record, dict) else None
-    names: list[object] = skills if isinstance(skills, list) else []
+    return [".hooks/", *installed_skill_folders(record)]
+
+
+def scan_exclusions(
+    root: Path, *, legacy_hooks: bool = False
+) -> tuple[set[str], tuple[str, ...]]:
+    if (record := installed_record(root)) is None:
+        return set(), ()
+    files = record.get("files")
+    if isinstance(files, list):
+        return {
+            SOURCE_FILE,
+            *(
+                name
+                for name in files
+                if isinstance(name, str) and name.startswith(UNOWNED)
+            ),
+        }, ()
+    skills = installed_skill_folders(record)
+    return {SOURCE_FILE}, (".hooks/", *skills) if legacy_hooks else skills
+
+
+def project_names(
+    root: Path, names: list[str], *, legacy_hooks: bool = True
+) -> list[str]:
+    files, folders = scan_exclusions(root, legacy_hooks=legacy_hooks)
+    if not files and not folders:
+        return names
     return [
-        ".hooks/",
-        *(
-            f".agents/skills/{name}/"
-            for name in names
-            if isinstance(name, str) and "/" not in name
-        ),
+        name for name in names if name not in files and not name.startswith(folders)
     ]
 
 
-def project_names(root: Path, names: list[str]) -> list[str]:
-    """An install's listing leaves out its installed folders; Hard Eng's own tree has no install record."""
-    installed = tuple(installed_paths(root))
-    if not installed:
-        return names
-    return [name for name in names if not name.startswith(installed)]
+def official_file_hashes(folder: Path) -> dict[str, str]:
+    from hashlib import sha256
+
+    files: dict[str, str] = {}
+    pending = [folder]
+    source = folder / "SOURCE.json"
+    while pending:
+        for path in pending.pop().iterdir():
+            if path == source:
+                continue
+            if path.is_symlink():
+                raise ValueError(f"{path} must be a regular file or directory")
+            if path.is_dir():
+                pending.append(path)
+            elif path.is_file():
+                data = path.read_bytes()
+                if path.suffix == ".md" or path.name == "LICENSE":
+                    data = data.replace(b"\r\n", b"\n")
+                digest = sha256(data).hexdigest()
+                files[path.relative_to(folder).as_posix()] = f"sha256:{digest}"
+            else:
+                raise ValueError(f"{path} must be a regular file or directory")
+    return dict(sorted(files.items()))
+
+
+def official_inventory_pin(source: Mapping[str, object]) -> str:
+    from hashlib import sha256
+
+    pin = [
+        source.get("repo"),
+        source.get("path"),
+        source.get("commit"),
+        source.get("drop", []),
+    ]
+    return "sha256:" + sha256(json.dumps(pin).encode()).hexdigest()
+
+
+def official_copy_matches(root: Path, copy: str) -> bool:
+    folder = root / copy
+    record = folder / "SOURCE.json"
+    try:
+        if record.is_symlink() or folder.resolve() != root.resolve() / copy:
+            return False
+        source = json.loads(record.read_text())
+        if not isinstance(source, dict) or source.get(
+            "inventory_pin"
+        ) != official_inventory_pin(source):
+            return False
+        if not all(
+            isinstance(value, str) and value.strip()
+            for value in (source.get("repo"), source.get("path"), source.get("commit"))
+        ):
+            return False
+        return bool(source.get("files")) and source["files"] == official_file_hashes(
+            folder
+        )
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def official_copy(name: str) -> str | None:
+    if name[:15] != ".agents/skills/":
+        return None
+    skill, marker, rest = name[15:].partition("/references/official/")
+    copy, under, _ = rest.partition("/")
+    if not under or not copy or not skill or "/" in skill:
+        return None
+    return f".agents/skills/{skill}{marker}{copy}"
+
+
+def matches_official_copy(
+    root: Path, name: str, checked: dict[str, bool] | None = None
+) -> bool:
+    if (copy := official_copy(name)) is None:
+        return False
+    if checked is None:
+        return official_copy_matches(root, copy)
+    if copy not in checked:
+        checked[copy] = official_copy_matches(root, copy)
+    return checked[copy]
+
+
+def gate_input_names(root: Path, names: list[str], *, starting: bool) -> list[str]:
+    kept: list[str] = []
+    start = 0
+    end = len(names)
+    for record in [
+        name
+        for name in names
+        if name[-1:] == "n"
+        and name[-12:] == "/SOURCE.json"
+        and name[:15] == ".agents/skills/"
+        and "/references/official/" in name[:-12]
+    ]:
+        skill, _, copy = record[15:-12].partition("/references/official/")
+        if "/" in skill or "/" in copy or not os.path.isfile(f"{root}/{record}"):
+            continue
+        folder = record[:-11]
+        size = len(folder)
+        low = high = names.index(record, start)
+        while low > start and names[low - 1][:size] == folder:
+            low -= 1
+        while high < end and names[high][:size] == folder:
+            high += 1
+        if not starting and not official_copy_matches(root, record[:-12]):
+            continue
+        kept += names[start:low]
+        if starting:
+            # Inline, as a session start counts every call; guide prose and licenses wait for verification.
+            kept += [
+                name
+                for name in names[low:high]
+                if name != record and name[-3:] != ".md" and name[-8:] != "/LICENSE"
+            ]
+        start = high
+    kept += names[start:]
+    if not starting:
+        return kept
+    return [
+        name
+        for name in kept
+        if not name.endswith((".md", ".yaml", ".yml"))
+        or name.startswith(".github/workflows/")
+        or (filename := name.rpartition("/")[2]) in PACKAGE_MANIFESTS
+        or filename == "Chart.yaml"
+        or "." not in filename.lstrip(".")
+    ]
 
 
 def is_gitlab_ci() -> bool:
@@ -230,15 +470,7 @@ def json_record(path: Path) -> dict[str, object] | None:
 
 def kept_text(path: Path) -> str:
     """Read a UTF-8 file once while `records` is open."""
-    if "records" not in KEPT:
-        return path.read_text()
-    store = KEPT["records"]
-    key = ("text", str(path))
-    if key in store and isinstance(text := store[key], str):
-        return text
-    text = path.read_text()
-    store[key] = text
-    return text
+    return keep("records", ("text", str(path)), path.read_text)
 
 
 def tell_once(text: str) -> None:
@@ -330,12 +562,30 @@ def syntax_error(name: str, error: Exception) -> ValueError:
 
 
 def parse_project_text[T](
-    text: str, name: str, parse: Callable[[str], T] = json.loads
+    text: str,
+    name: str,
+    parse: Callable[[str], T] = json.loads,
+    *,
+    root: Path | None = None,
 ) -> T:
     try:
-        return parse(text)
+        parsed = parse(text)
     except syntax_errors() as error:
         raise syntax_error(name, error) from error
+    if root is not None:
+        if '"nightly_e2e"' not in text or not (
+            isinstance(parsed, dict) and "nightly_e2e" in parsed
+        ):
+            NIGHTLY_UNCONFIGURED[0] = root
+            if NIGHTLY_CONFIGS:
+                NIGHTLY_CONFIGS[root] = None
+        elif not (
+            NIGHTLY_UNCONFIGURED[0] is root
+            and isinstance(raw := parsed["nightly_e2e"], dict)
+            and raw.get("enabled") is False
+        ):
+            register_nightly(root, parsed["nightly_e2e"])
+    return parsed
 
 
 def repository_name(path: Path, root: Path | None) -> str:
@@ -453,17 +703,24 @@ def replace_file(
     atomic_replace(target, content, mode, follow_symlink=follow_symlink)
 
 
-def git_stdout(root: Path, *args: str) -> str | None:
+def git_stdout(root: Path, *args: str, env: dict[str, str] | None = None) -> str | None:
     """Run git in root and return stdout when exit code is 0, else None."""
     done = subprocess.run(
         ["git", *args],
         cwd=root,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
         check=False,
     )
     return done.stdout if done.returncode == 0 else None
+
+
+def update_branch_tip(root: Path) -> str:
+    return (
+        git_stdout(root, "rev-parse", "--verify", "--quiet", UPDATE_REF) or ""
+    ).strip()
 
 
 def dependency_free(directory: Path) -> bool:
@@ -564,6 +821,20 @@ SIZED_SUFFIXES = (".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts")
 SIZED_SUFFIXES += (".cts", ".dart", ".sh", ".bash")
 
 
+def temporary_root() -> Path:
+    """Biome skips its React rules for files below a hidden folder, so avoid one."""
+    import tempfile
+
+    root = Path(tempfile.gettempdir())
+    hidden = any(part.startswith(".") for part in root.resolve().parts)
+    return VISIBLE_TEMP if hidden else root
+
+
+def shared_tool_folder() -> Path:
+    runner_temp = os.environ.get("RUNNER_TEMP")
+    return (Path(runner_temp) if runner_temp else temporary_root()) / "hard-eng-tools"
+
+
 def sized_source(name: str) -> bool:
     if not name.endswith(SIZED_SUFFIXES):
         return False
@@ -584,8 +855,9 @@ CLAUDE_TEXT = (
 )
 
 
-def instruction_name(root: Path, name: str) -> bool:
-    """An agent rule file, a Claude rule, command, agent or output style, a skill, or Markdown under its `references/`."""
+def instruction_name(
+    root: Path, name: str, checked: dict[str, bool] | None = None
+) -> bool:
     if not name.endswith(".md"):
         return False
     base = name.rpartition("/")[2]
@@ -593,15 +865,22 @@ def instruction_name(root: Path, name: str) -> bool:
         return True
     if name.startswith(CLAUDE_TEXT):
         return True
-    skill, found, _ = f"/{name}".partition("/references/")
-    return bool(found) and (root / skill[1:] / "SKILL.md").is_file()
+    skill, found, rest = f"/{name}".partition("/references/")
+    if not found:
+        return False
+    if rest.startswith("official/") and matches_official_copy(root, name, checked):
+        return False
+    return (root / skill[1:] / "SKILL.md").is_file()
 
 
 def instruction_lint(
     root: Path, added: dict[str, list[tuple[int, str]]], changed: set[str]
 ) -> None:
+    checked: dict[str, bool] = {}
     lint = {
-        name: lines for name, lines in added.items() if instruction_name(root, name)
+        name: lines
+        for name, lines in added.items()
+        if instruction_name(root, name, checked)
     }
     skills = [
         name

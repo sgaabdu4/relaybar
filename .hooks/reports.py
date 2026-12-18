@@ -360,8 +360,8 @@ def check_coverage(path: Path, kind: str, directory: Path, expected: set[Path]) 
     )
     if covered * 100 < total * 70:
         raise ValueError(
-            "HE-COVERAGE-MIN: Line coverage is below 70%. Files with the most uncovered lines: "
-            + most_uncovered(files, directory)
+            "HE-COVERAGE-MIN: Add tests for uncovered lines: Line coverage is below 70%. "
+            "Files with the most uncovered lines: " + most_uncovered(files, directory)
         )
 
 
@@ -755,7 +755,7 @@ def validate_scanner_report(
     elif scanner == "fallow":
         from fallow_settings import checked_fallow
 
-        checked_fallow(path, directory)
+        checked_fallow(path, directory, gate, command)
     elif scanner == "semgrep":
         validate_semgrep(path, directory)
     elif scanner == "deno-audit":
@@ -780,7 +780,7 @@ def scanner_result(
     if code == 1 and scanner == "fallow" and STATIC_RUN.is_set():
         from fallow_settings import static_pass
 
-        if static_pass(path, directory):
+        if static_pass(path, directory, gate, command):
             return True
     if code == 0:
         try:

@@ -1,6 +1,5 @@
 """Run native gate commands and handle the three agreed hook events; `problem add <kind> <text>` records an environment problem that the Stop hook and check show, and `problem close <number>` closes it; `fold [--base <ref>] [--max <n>]` joins the branch's commits under the commit limit with the same tree."""
 
-import fcntl
 import os
 import subprocess
 import sys
@@ -8,8 +7,7 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Generator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, TextIO
@@ -26,7 +24,7 @@ from dart_boundaries import (
     validate_dart_boundaries,
     validate_dart_typing,
 )
-from debt import AFTER_RUN, OUTPUTS, judge_later, remember, without_fixes
+from debt import AFTER_RUN, OUTPUTS, conflicted, judge_later, remember, without_fixes
 from dependency_graph import SOURCE_SUFFIXES, biome_children
 from gate_config import Gate, GateConfig, Group, nonproduction_source
 from generated_marks import generated_sources
@@ -137,13 +135,21 @@ def prepare_command(
     if not command:
         return []
     command = ignoring_settings(without_fixes(command))
+    bun = (
+        "role" in gate
+        and gate["role"] == "freshness"
+        and Path(command[0]).name == "bun"
+    )
+    if bun and "--no-cache" not in command:
+        command = [*command, "--no-cache"]
     if command[0] == "biome" and "." in command:
+        from debt_update import biome_scope
         from project_setup import javascript_files
 
-        files = javascript_files(
-            ROOT / group["path"],
-            biome_children(ROOT, group, gate, groups or [], every_group(groups)),
-        )
+        configured = every_group(groups)
+        selected = biome_scope(ROOT, group, gate, groups, configured)
+        excluded = biome_children(ROOT, group, gate, selected, configured)
+        files = javascript_files(directory, excluded)
         if not files:
             return []
         if gate.get("role") == "typing-style":
@@ -472,7 +478,7 @@ def run_limited_gate(
                     (group, gate),
                     command,
                     (directory, report_path),
-                    bool(related_base) or RECORDING.is_set(),
+                    bool(related_base) or (RECORDING.is_set() and conflicted(ROOT)),
                     started,
                 )
             ) is None:
@@ -575,18 +581,6 @@ def run_limited_gate(
         return True
 
 
-@contextmanager
-def check_lock(root: Path) -> Generator[IO[str]]:
-    """Gates write fixed report paths, so one check runs per checkout at a time."""
-    from process_group import check_lock_file
-
-    with check_lock_file(root) as (lock, held):
-        if held:
-            print("Waiting for another Hard Eng check in this checkout", flush=True)
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        yield lock
-
-
 def proven_elsewhere(
     base: str | None,
     quick: bool = False,
@@ -675,7 +669,7 @@ def check(
     from reports import quick_groups
 
     try:
-        require_ci_base(base, ROOT)
+        require_ci_base(base, ROOT, ci_gates=not quick)
         base = push_base(ROOT, base)
         config = gate_config.parse_config(
             gate_config.kept_text(ROOT / "hard-eng.gates.json")
@@ -693,7 +687,7 @@ def check(
 
                 mark_shard(ROOT, shard, True)
             return 0
-        with check_lock(ROOT) as lock:
+        with gate_times.check_lock(ROOT) as lock:
             installed = process_group.read_installed(lock, ROOT)
             narrowed = (
                 (
@@ -775,7 +769,7 @@ def check(
 def changed_file_rules(changed: set[str], quick: bool, verify_plan: bool) -> None:
     """The quick check scans the changed sources for backend query names and dropped replies, which the full check scans in the whole-project pass; only the full check reads the test projects of the changed plans."""
     if quick:
-        from comments import UNOWNED
+        from project_files import UNOWNED
         from source_scan import reply_candidates
 
         if own := reply_candidates(ROOT, sorted(changed), UNOWNED):
@@ -850,7 +844,7 @@ def adopt(
     from tool_setup import ensure_python_runtime
 
     ensure_python_runtime()
-    with nullcontext() if AFTER_RUN else check_lock(ROOT):
+    with nullcontext() if AFTER_RUN else gate_times.check_lock(ROOT, update):
         groups = gate_config.load_groups(ROOT)
         judged = resolved_update_base(ROOT, judged) if judged else None
         update = update or judged is not None
@@ -875,7 +869,12 @@ def check_command(args: "Namespace") -> int:
     from tool_setup import ensure_python_runtime
 
     if not ci_jobs.merging_in_workflow(args.shard):
-        ensure_python_runtime()
+        if os.environ.get("CODEX_SANDBOX_NETWORK_DISABLED") == "1":
+            from sandbox_uv_cache import start_check
+
+            start_check(ROOT, bootstrap_only=args.commit_secrets)
+        else:
+            ensure_python_runtime()
     exit_when_stopped()
     if args.commit_secrets:
         from push_text import commit_secrets_check
@@ -897,19 +896,19 @@ def check_command(args: "Namespace") -> int:
 
 
 def _direct(name: str, argv: list[str]) -> int:
-    if name == "problem":
-        from failures import problem_command
-
-        return problem_command(ROOT, argv)
-    from fold import fold_command
-
-    return fold_command(ROOT, argv)
+    if name == "fold":
+        from fold import fold_command as command
+    elif name == "mistakes":
+        from mistakes import mistakes_command as command
+    else:
+        from failures import problem_command as command
+    return command(ROOT, argv)
 
 
 def main() -> int:
     import argparse
 
-    if sys.argv[1:2] in (["problem"], ["fold"]):
+    if sys.argv[1:2] in (["problem"], ["fold"], ["mistakes"]):
         return _direct(sys.argv[1], sys.argv[2:])
     if "pre-push" in (Path(sys.argv[0]).name, *sys.argv[1:2]) and not {
         "-h",
@@ -962,7 +961,6 @@ def main() -> int:
 
 
 def run() -> None:
-    """Run the command line; print one `Hard Eng:` line and exit 1 on an error."""
     try:
         # ssh under `git push` shares this pipe and leaves it non-blocking.
         for stream in (sys.stdout, sys.stderr):

@@ -353,13 +353,20 @@ def resolve_scope(
         )
     if problem := target_problem(target, policy["delivery"]):
         raise ShippingError(problem)
+    if infer and resolved_plan is not None:
+        from plans import default_branch_point
+        from real_service import record_problem
+
+        name = resolved_plan.resolve().relative_to(root.resolve()).as_posix()
+        if problem := record_problem(root, name, default_branch_point(root)):
+            raise ShippingError(problem)
     return resolved_plan, target, fetch() if pull is None else pull
 
 
 def _plan_reader(
     root: Path, read_remote: Callable[[str, str], str | None] | None
 ) -> Callable[[str, str], str | None]:
-    from change_size import held_text
+    from plans import held_text
 
     seen: dict[tuple[str, str], str | None] = {}
 
@@ -603,10 +610,10 @@ def _ui_evidence(
     plan: Path | None,
     merged: str | None,
 ) -> None:
-    from ui_proof import ui_evidence
+    from local_ui_proof import shown_ui_evidence
 
     try:
-        ui_evidence(
+        shown_ui_evidence(
             root, pull, files, policy["ui_paths"], plan, check_attachment, merged
         )
     except ValueError as error:

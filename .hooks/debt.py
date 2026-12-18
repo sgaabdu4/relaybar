@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
-from gate_config import DEBT_FILE, SOURCE_FILE, WAITING_ASK, Gate, Group
+from gate_config import DEBT_FILE, WAITING_ASK, Gate, Group
 from project_files import GIT_LISTING, git_file, read_project_file
 from scan_findings import SEMGREP_FELL_BACK, SEMGREP_NO_SUMMARY
 
@@ -177,16 +177,16 @@ def recordable(gate: Gate) -> bool:
 
 
 def placed_findings(kind: str, path: Path, directory: Path) -> Counter[str]:
-    """A dead-code report's findings with their places in the neutral form; a failure the report does not explain is unreadable."""
-    from fallow_report import finding_lines
+    """A dead-code report's findings with their places in the neutral form; a failure the report does not explain, or a scan with an analysis note the gate refuses, is unreadable."""
+    from fallow_report import REFUSED_NOTE, finding_lines
     from scan_findings import decimate_findings
 
     found = (
         finding_lines(path, directory) if kind == "fallow" else decimate_findings(path)
     )
-    return Counter(DIGIT_RUN.sub("N", line) for line in found) or Counter(
-        {UNREADABLE: 1}
-    )
+    counted = Counter(DIGIT_RUN.sub("N", line) for line in found)
+    noted = any(line.split(" ")[1:2] == [REFUSED_NOTE] for line in found)
+    return counted + Counter({UNREADABLE: 1}) if noted or not counted else counted
 
 
 def real_lines(root: Path, group: Group, gate: Gate, output: str) -> list[str]:
@@ -196,7 +196,17 @@ def real_lines(root: Path, group: Group, gate: Gate, output: str) -> list[str]:
     if report.get("stdout") is True and path.is_file():
         lines += path.read_text().splitlines()
     cleaned = [ANSI.sub("", line).replace(str(root), ".").strip() for line in lines]
+    if may_run_biome(gate["command"]):
+        from debt_update import biome_lines
+
+        cleaned = biome_lines(root, group, gate, cleaned)
     return [line for line in cleaned if line and not RUNNER_LINES.match(line)]
+
+
+def may_run_biome(command: list[str]) -> bool:
+    return command[0] in {"bun", "bunx", "env"} or any(
+        "biome" in word for word in command
+    )
 
 
 def stable_rules(line: str) -> str:
@@ -303,7 +313,7 @@ class Record:
         )
 
     def allowed(self) -> int:
-        return sum(total * (PRS - prs) // PRS for total, prs in self.schedules)
+        return sum(-(-total * (PRS - prs) // PRS) for total, prs in self.schedules)
 
     def counted(self) -> list[tuple[int, int]]:
         return [(total, min(PRS, prs + 1)) for total, prs in self.schedules]
@@ -523,14 +533,15 @@ def judged_late(
 ) -> bool:
     """The deferred judge of this check's update PR, after its own run; the check reports its own failed gates."""
     asked = LATE[:]
-    LATE.clear()
     if asked != [(root, base)]:
+        LATE.clear()
         return False
     kept = list(failed)
     AFTER_RUN.append(shard == "rest")
     try:
         return bool(adopt(judged=base))
     finally:
+        LATE.clear()
         AFTER_RUN.clear()
         failed[:] = kept
 
@@ -548,6 +559,10 @@ def judge(root: Path, group: Group, gate: Gate, failed: bool, output: str) -> bo
         )
         return True
     ruff = ruff_check(gate["command"]) >= 0
+    if may_run_biome(gate["command"]):
+        from debt_update import biome_lines
+
+        debt = Counter(biome_lines(root, group, gate, list(debt.elements())))
     old = by_form(debt, ruff)
     if new := by_form(current, ruff) - old:
         print(f"FAIL {gate['name']} @ {group['path']}: findings beyond {DEBT_FILE}:")
@@ -556,11 +571,9 @@ def judge(root: Path, group: Group, gate: Gate, failed: bool, output: str) -> bo
         print_new(new, old, spelling)
         return True
     if fixed := old - by_form(current, ruff):
-        from debt_change import fixed_line_problem
+        from debt_update import fixed_gate_problem
 
-        if not judge_keeps_gate(root, key) and fixed_line_problem(
-            root, group, gate, fixed
-        ):
+        if fixed_gate_problem(root, group, gate, key, fixed):
             return True
     print(
         f"DEBT {gate['name']} @ {group['path']}: the failure above holds only the "
@@ -597,6 +610,10 @@ def settled_run(
     current = before if merged or conflicted(root) else load_record(root)
     if current is not None and not current.gates and before and not updating:
         return
+    if judged is None:
+        from debt_update import enable_send_limits
+
+        enable_send_limits(root)
     before = worktree(root)
     run()
     if worktree(root) != before:
@@ -793,22 +810,6 @@ def written(root: Path, new: Record, left_out: Counter[str]) -> int:
     return 0
 
 
-def updated_debt(root: Path, changes: dict[str, str]) -> None:
-    """A Hard Eng update marks the record as waiting for `adopt` and keeps its lines and schedules; the scan of old findings runs in `adopt`."""
-    try:
-        old = json.loads((root / SOURCE_FILE).read_text()).get("revision")
-        new = json.loads(changes[SOURCE_FILE]).get("revision")
-    except (OSError, ValueError, KeyError, AttributeError):
-        return
-    if not isinstance(old, str) or not isinstance(new, str) or old == new:
-        return
-    from debt_change import marked_branch
-
-    before = load_record(root) or Record({}, {}, [])
-    mark = Record(before.gates, before.rules, before.schedules, marked_branch(root))
-    changes[DEBT_FILE] = mark.text()
-
-
 def counted_schedules(
     current: Record, before: Record, updating: bool, added: int
 ) -> tuple[list[tuple[int, int]], bool]:
@@ -834,12 +835,12 @@ def schedule_problems(
     added: int = 0,
     base: str = "",
 ) -> list[str]:
-    """A counted PR leaves at most each schedule's lines less a tenth for each PR counted since that schedule started."""
+    """A counted PR leaves at most each schedule's lines less a tenth for each PR counted since that schedule started, rounded up."""
     schedules, kept = counted_schedules(current, before, updating, added)
     allowed, count = Record({}, {}, schedules).allowed(), current.lines()
     if count > allowed:
         return [
-            f"HE-DEBT-SHRINK-ONLY: this PR must bring {DEBT_FILE} to at most {allowed} lines, a tenth fewer of each schedule's lines; it holds {count}. Fix {count - allowed} more recorded findings, then run {ADOPT}"
+            f"HE-DEBT-SHRINK-ONLY: this PR must bring {DEBT_FILE} to at most {allowed} lines, a tenth fewer of each schedule's lines, rounded up; it holds {count}. Fix {count - allowed} more recorded findings, then run {ADOPT}"
         ]
     if not kept:
         behind = any(

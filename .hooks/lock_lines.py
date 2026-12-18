@@ -19,7 +19,8 @@ DECLARED = re.compile(r'^\s*"?version"?(?:\s*[:=]|\s+")')
 
 
 def _text(part: str) -> str:
-    return SIZE.sub(r"\1<size>", STAMP.sub("<time>", HASH.sub("<hash>", part)))
+    hashed = HASH.sub("<hash>", part).replace('"<hash>"', "<hash>")
+    return SIZE.sub(r"\1<size>", STAMP.sub("<time>", hashed))
 
 
 def _url(part: str) -> str:
@@ -109,6 +110,40 @@ def _entry_moved(old: list[str], new: list[str], at: int) -> bool:
     for span in _entries(new, at):
         if versions := _entry_versions(new, span):
             return versions != _entry_versions(old, span)
+    return False
+
+
+def _children(lines: list[str], at: int) -> range:
+    depth = _indent(lines[at])
+    end = next(
+        (
+            after
+            for after in range(at + 1, len(lines))
+            if not lines[after].strip() or _indent(lines[after]) <= depth
+        ),
+        len(lines),
+    )
+    return range(at, end)
+
+
+def holds_pin(text: str, name: str, version: str) -> bool:
+    """Whether a lock pins the package at this version: an entry keyed by its name declares the version on its key line before any nested table, in its own lines or in its blank-line block."""
+    lines = text.splitlines()
+    name = name.lower()
+    keys = (f'"{name}"', f"{name}:", f'name = "{name}"', f'"{name}@')
+    keys += (f'"npm:{name}@', f'"jsr:{name}@')
+    for at, line in enumerate(lines):
+        if not line.strip().lower().startswith(keys):
+            continue
+        if own := _line_versions([line.partition("{")[0]]):
+            if version in own:
+                return True
+            continue
+        for span in (_children(lines, at), *_entries(lines, at)):
+            if versions := _entry_versions(lines, span):
+                if version in versions:
+                    return True
+                break
     return False
 
 
