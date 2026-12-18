@@ -29,6 +29,8 @@ Blockers: None.
 Handoff: Approval
 Authority: Owner in chat on 2026-12-17: "yes this is the one, build it" after the cloud picture; "always need to be a hub in the middle"; "it should be where I add accounts too within the hub"; and "Calmer and native" when asked about the look. That choice dropped the glow, the haze and the pills; counts are plain text.
 
+Decision: An expired T3 Code link shows "Click to re-link" under its red status, so the next step is visible without opening a menu. The "Add a computer…" tile stays a dashed card in the place the owner approved in the picture, because it is the empty slot of the map.
+
 ## Acceptance + steps
 
 - [x] The cloud counts accounts by kind and skips empty kinds → `Tests/RelaybarCoreTests/PoolComputersTests.swift::theCloudCountsAccountsByKindAndSkipsEmptyKinds`
