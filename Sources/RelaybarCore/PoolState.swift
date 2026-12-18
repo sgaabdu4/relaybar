@@ -49,6 +49,7 @@ public struct PoolLinuxClient: Codable, Equatable, Sendable {
     public var previousSelection: String?
     public var t3Secrets: [String] = []
     public var t3SecretsFolder = false
+    public var t3SettingsCreated = false
     public var claudeInstalled = false
     public var codexInstalled = false
     public var codexProfile = false
@@ -85,6 +86,7 @@ public struct PoolLinuxClient: Codable, Equatable, Sendable {
         previousSelection = try values.decodeIfPresent(String.self, forKey: .previousSelection)
         t3Secrets = try values.decodeIfPresent([String].self, forKey: .t3Secrets) ?? []
         t3SecretsFolder = try values.decodeIfPresent(Bool.self, forKey: .t3SecretsFolder) ?? false
+        t3SettingsCreated = try values.decodeIfPresent(Bool.self, forKey: .t3SettingsCreated) ?? false
         claudeInstalled = try values.decodeIfPresent(Bool.self, forKey: .claudeInstalled) ?? false
         codexInstalled = try values.decodeIfPresent(Bool.self, forKey: .codexInstalled) ?? false
         codexProfile = try values.decodeIfPresent(Bool.self, forKey: .codexProfile) ?? false
