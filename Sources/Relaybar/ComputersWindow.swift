@@ -154,7 +154,7 @@ final class ComputersMap: NSView {
         let line = CAShapeLayer()
         line.path = path
         line.fillColor = nil
-        line.lineWidth = route == .tailscale ? 3 : 2
+        line.lineWidth = route == .tailscale ? 4 : 2
         line.lineCap = route == .tailscale ? .round : .butt
         line.lineDashPattern = route == .tailscale ? [0.1, 8] : [6, 6]
         line.name = route == .tailscale ? "tailscale" : "home"
@@ -167,7 +167,7 @@ final class ComputersMap: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let cyan = PoolStatus.color
             cloudShape.fillColor = NSColor.controlBackgroundColor.cgColor
-            cloudShape.strokeColor = NSColor.separatorColor.cgColor
+            cloudShape.strokeColor = NSColor.secondaryLabelColor.cgColor
             for line in lines {
                 switch line.name {
                 case "tailscale": line.strokeColor = cyan.cgColor
@@ -307,12 +307,18 @@ private final class CardView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
+    static let problemColor = NSColor(name: nil) { appearance in
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return dark ? NSColor(srgbRed: 1, green: 0.55, blue: 0.5, alpha: 1) : NSColor(srgbRed: 0.72, green: 0.08, blue: 0.08, alpha: 1)
+    }
+
     func add(title: String, status: String?, problem: Bool) {
         let name = ComputersMap.text(title, size: 13, color: .labelColor, weight: ghost ? .medium : .semibold)
         name.frame = NSRect(x: 44, y: status == nil ? (bounds.height - 17) / 2 : 12, width: bounds.width - 52, height: 17)
         addSubview(name)
         if let status {
-            let line = ComputersMap.text(status, size: 11, color: problem ? .systemRed : .labelColor)
+            let line = ComputersMap.text(
+                status, size: 11, color: problem ? CardView.problemColor : .labelColor)
             line.frame = NSRect(x: 44, y: 31, width: bounds.width - 52, height: 15)
             addSubview(line)
         }
@@ -328,7 +334,7 @@ private final class CardView: NSView {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 12, yRadius: 12)
         path.lineWidth = 1.5
         path.setLineDash([5, 4], count: 2, phase: 0)
-        NSColor.secondaryLabelColor.setStroke()
+        NSColor.tertiaryLabelColor.setStroke()
         path.stroke()
     }
 
