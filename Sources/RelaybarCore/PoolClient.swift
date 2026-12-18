@@ -195,7 +195,7 @@ extension PoolJoin {
                 + "c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:\(Pool.port)/v1/models 2>/dev/null); "
                 + "if [ -n \"$c\" ] && [ \"$c\" != 000 ]; then if ! { systemctl --user is-active --quiet relaybar-tunnel.service 2>/dev/null "
                 + "&& grep -q relaybar/hub_key \"$HOME/.config/systemd/user/relaybar-tunnel.service\" 2>/dev/null; }; then echo port:busy; fi; fi; "
-                + "if [ -f \"\(t3Settings)\" ]; then echo t3:yes; [ -d \"$HOME/.t3/userdata/secrets\" ] || echo t3secrets:new; fi; "
+                + "if [ -f \"\(t3Settings)\" ]; then echo t3:yes; fi; [ -d \"$HOME/.t3/userdata/secrets\" ] || echo t3secrets:new; "
                 + probeTools + "true")
         let lines = probe.split(whereSeparator: \.isNewline).map(String.init)
         if lines.contains("hub:yes") { throw PoolClientError.isTheHub(host) }
@@ -339,7 +339,6 @@ extension PoolJoin {
                     throw PoolFileError.link("\(host):.local/bin/\(name)")
                 }
             }
-            try remote.execute("ln -sfn \"$HOME/.local/bin/agy+\" \"\(clientConfig)/agy\"")
             let unit = try PoolTunnel.linuxUnit(
                 user: facts.user, addresses: facts.routes(worked: address), key: key, knownHosts: knownHosts, port: facts.port,
                 ssh: sshPath(lines))
@@ -576,7 +575,9 @@ extension PoolJoin {
         try withT3 { t3 in
             guard try pullT3(remote, into: t3, orEmpty: orEmpty) else { return }
             client.t3Entries = true
+            client.t3SettingsCreated = !FileManager.default.fileExists(atPath: t3.settings.path)
             checkpoint(client)
+            try remote.execute("ln -sfn \"$HOME/.local/bin/agy+\" \"\(clientConfig)/agy\"")
             let antigravity = home + "/.config/relaybar/agy"
             if antigravityOnly {
                 try t3.addAntigravityEntry(hex: PoolSetup.combinedColor, binary: antigravity)
@@ -611,7 +612,11 @@ extension PoolJoin {
                 if client.t3DefaultSet { try t3.restoreDefault(to: client.previousSelection) }
                 try t3.removePoolEntries()
                 let after = try Data(contentsOf: t3.settings)
-                if after != before { try pushT3(remote, settings: after) }
+                if client.t3SettingsCreated, t3.holdsNothing() {
+                    try remote.execute("rm -f \"\(t3Settings)\"")
+                } else if after != before {
+                    try pushT3(remote, settings: after)
+                }
             }
         }
         let names = client.t3Secrets.filter(isSafeName)

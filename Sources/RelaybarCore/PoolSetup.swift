@@ -291,13 +291,13 @@ public struct PoolSetup: Sendable {
             let missing = url == paths.agyPlus && !FileManager.default.fileExists(atPath: url.path)
             if refreshed || missing { try PoolFile.writeOwned(text, to: url, executable: true) }
         }
-        guard PoolFile.isOwned(paths.agyPlus) else { return }
-        try Self.linkAntigravity(paths)
-        guard env.t3Installed else { return }
+        guard env.t3Installed, FileManager.default.fileExists(atPath: paths.agyPlus.path) else { return }
+        try env.t3.validate()
         if !state.steps.contains(.t3Entries) {
             state.record(.t3Entries)
             try state.save(paths)
         }
+        try Self.linkAntigravity(paths)
         try env.t3.addAntigravityEntry(hex: Self.combinedColor, binary: paths.antigravityLauncher.path)
     }
 
@@ -386,13 +386,13 @@ public struct PoolSetup: Sendable {
         state.record(.terminalCommands)
         try state.save(paths)
         for (url, text) in Self.launchers(paths) { try PoolFile.writeOwned(text, to: url, executable: true) }
-        try Self.linkAntigravity(paths)
         guard env.t3Installed else { return }
         progress("Adding Claude+, Codex+ and Antigravity+ to T3 Code")
         let t3 = env.t3
         try t3.validate()
         state.record(.t3Entries)
         try state.save(paths)
+        try Self.linkAntigravity(paths)
         try t3.addPoolEntries(
             accessKey: secrets.accessKey, hex: Self.combinedColor, codexBinary: paths.codexPlus.path,
             antigravityBinary: paths.antigravityLauncher.path)

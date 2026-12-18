@@ -1164,7 +1164,7 @@ extension PoolJoinTests {
 
     @Test func addsEntriesToARunningT3CodeWithoutSettings() async throws {
         let recorder = Recorder()
-        clientHost(recorder, FakeClientHost(probe: FakeClientHost.probe + "\nt3path:/home/sam/.local/bin/t3\nt3svc:yes"))
+        clientHost(recorder, FakeClientHost(probe: FakeClientHost.probe + "\nt3path:/home/sam/.local/bin/t3\nt3svc:yes\nt3secrets:new"))
         let client = try await add(recorder)
         let pushed = try #require(
             onLaptop(recorder).first {
@@ -1175,7 +1175,26 @@ extension PoolJoinTests {
             (settings["providerInstances"] as? [String: Any])?.keys.sorted() == [
                 "antigravity_all_accounts", "claudeAgent_all_accounts", "codex_all_accounts",
             ])
-        #expect(client.t3Entries)
+        #expect(client.t3Entries && client.t3SettingsCreated && client.t3SecretsFolder)
+        #expect(
+            onLaptop(recorder).contains { plainScript($0).contains("ln -sfn \"$HOME/.local/bin/agy+\" \"$HOME/.config/relaybar/agy\"") })
+
+        let pushedText = String(decoding: pushed.stdin ?? Data(), as: UTF8.self)
+        let removal = Recorder()
+        clientHost(removal, FakeClientHost(settings: pushedText))
+        try PoolJoin.removeLinuxClient(client, hubRoutes: [], run: removal.runner)
+        let undo = onLaptop(removal).map(plainScript)
+        #expect(undo.contains { $0 == "rm -f \"$HOME/.t3/userdata/settings.json\"" })
+        #expect(!onLaptop(removal).contains { remoteScript($0).contains("relaybar-new") })
+        #expect(undo.contains { $0.contains("rmdir \"$HOME/.t3/userdata/secrets\"") })
+
+        let kept = Recorder()
+        var later = try #require(try JSONSerialization.jsonObject(with: pushed.stdin ?? Data()) as? [String: Any])
+        later["theme"] = "dark"
+        clientHost(kept, FakeClientHost(settings: String(decoding: try JSONSerialization.data(withJSONObject: later), as: UTF8.self)))
+        try PoolJoin.removeLinuxClient(client, hubRoutes: [], run: kept.runner)
+        #expect(!onLaptop(kept).map(plainScript).contains { $0 == "rm -f \"$HOME/.t3/userdata/settings.json\"" })
+        #expect(onLaptop(kept).contains { remoteScript($0).contains("relaybar-new") })
     }
 
     @Test func asksWhenThereIsAnotherSetup() async throws {

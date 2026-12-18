@@ -45,6 +45,11 @@ public struct T3Settings {
         _ = try read()
     }
 
+    func holdsNothing() -> Bool {
+        guard let root = try? read() else { return false }
+        return root.values.allSatisfy { ($0 as? [String: Any])?.isEmpty == true || ($0 as? [Any])?.isEmpty == true }
+    }
+
     public func add(claude: Bool, name: String, hex: String, homePath: String) throws {
         var root = try read()
         var instances = instances(in: root)

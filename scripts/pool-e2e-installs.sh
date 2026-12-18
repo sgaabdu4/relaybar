@@ -258,12 +258,7 @@ if sorted(found) != ["antigravity_all_accounts"] or found["antigravity_all_accou
   swiftStep remove e2eRemovesTheClient
   checkLoginsBack "after Replace"
   [ -z "$(clientRemote "ls -d $homeDir/.local/bin/claude+ $homeDir/.local/bin/codex+ $homeDir/.local/bin/agy+ $homeDir/.local/bin/agy 2> /dev/null; true")" ] || fail "Remove left claude+, codex+, agy+ or agy"
-  clientRemote "cat $homeDir/.t3/userdata/settings.json" > "$work/settings-restored.json"
-  python3 -I -c '
-import json, sys
-data = json.load(open(sys.argv[1]))
-sys.exit(1 if data.get("providerInstances") else 0)
-' "$work/settings-restored.json" || fail "the T3 Code entries are still in the client settings"
+  [ -z "$(clientRemote "ls $homeDir/.t3/userdata/settings.json 2> /dev/null; true")" ] || fail "Remove left the T3 Code settings file that the add made"
   replaceLogins=replace installStep addInstalls e2eAddsTheClientWithInstalls
   clientRemote "cd $homeDir && sed -i 's/\"model\" *: *\"sample-model\"/\"model\" : \"later\",\n  \"permissions\" : { \"allow\" : [ \"Read\" ] }/' .claude/settings.json && printf '\n[mcp_servers.later]\ncommand = \"later\"\n' >> .codex/config.toml" || fail "cannot change the client settings after Replace"
   swiftStep remove e2eRemovesTheClient
