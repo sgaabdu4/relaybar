@@ -30,6 +30,7 @@ final class ComputersWindow: NSObject, NSWindowDelegate {
             window.close()
             return
         }
+        map.applyFlow()
         guard window.isVisible || window.isMiniaturized, model != shown else { return }
         shown = model
         map.update(model, pool: pool)
@@ -38,6 +39,8 @@ final class ComputersWindow: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         map.setFlowing(false)
+        window = nil
+        shown = nil
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
@@ -64,6 +67,7 @@ final class ComputersMap: NSView {
     private static let cloudParts: [(x: CGFloat, y: CGFloat, r: CGFloat)] = [(-58, -26, 42), (10, -54, 54), (68, -28, 44)]
     private let cloudShape = CAShapeLayer()
     private var lines: [CAShapeLayer] = []
+    private var visible = false
     private var flowing = false
     private var movingLines: [CAShapeLayer] = []
 
@@ -74,6 +78,9 @@ final class ComputersMap: NSView {
         wantsLayer = true
         cloudShape.lineWidth = 1.5
         layer?.addSublayer(cloudShape)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.applyFlow() } }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -84,9 +91,15 @@ final class ComputersMap: NSView {
     }
 
     func setFlowing(_ on: Bool) {
-        flowing = on && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        visible = on
+        applyFlow()
+    }
+
+    func applyFlow() {
+        flowing = visible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         for line in movingLines {
             if flowing {
+                guard line.animation(forKey: "flow") == nil else { continue }
                 let animation = CABasicAnimation(keyPath: "lineDashPhase")
                 let period = (line.lineDashPattern ?? []).reduce(0) { $0 + $1.doubleValue }
                 animation.fromValue = 0
@@ -136,7 +149,7 @@ final class ComputersMap: NSView {
         addSubview(legend)
         addSubview(makeHub(model, center: center, cloud: path, pool: pool))
         applyColors()
-        setFlowing(flowing)
+        applyFlow()
     }
 
     private func cloudPath(center: CGPoint) -> CGPath {
@@ -201,8 +214,7 @@ final class ComputersMap: NSView {
         stack.spacing = 3
         stack.alignment = .leading
         let size = stack.fittingSize
-        let hit = HubView(frame: NSRect(x: center.x - 114, y: center.y - 110, width: 228, height: 150))
-        hit.shape = cloud
+        let hit = HubView(frame: NSRect(x: center.x - 114, y: center.y - 110, width: 228, height: 150), shape: cloud)
         stack.frame = NSRect(x: 114 - size.width / 2, y: 74, width: size.width, height: size.height)
         hit.addSubview(stack)
         hit.menu = Self.menu(model.hubActions.map(Self.item), target: pool)
@@ -275,12 +287,19 @@ final class ComputersMap: NSView {
 }
 
 private final class HubView: NSView {
-    var shape: CGPath?
+    private let shape: CGPath
+
+    init(frame: NSRect, shape: CGPath) {
+        self.shape = shape
+        super.init(frame: frame)
+    }
+
+    required init?(coder: NSCoder) { nil }
 
     override var isFlipped: Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        shape?.contains(point) == true ? super.hitTest(point) : nil
+        shape.contains(point) ? super.hitTest(point) : nil
     }
 
     override func mouseDown(with event: NSEvent) {
