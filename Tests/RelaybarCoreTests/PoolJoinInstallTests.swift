@@ -1195,6 +1195,12 @@ extension PoolJoinTests {
         try PoolJoin.removeLinuxClient(client, hubRoutes: [], run: kept.runner)
         #expect(!onLaptop(kept).map(plainScript).contains { $0 == "rm -f \"$HOME/.t3/userdata/settings.json\"" })
         #expect(onLaptop(kept).contains { remoteScript($0).contains("relaybar-new") })
+
+        let blank = Recorder()
+        clientHost(blank, FakeClientHost(settings: "\n"))
+        try PoolJoin.removeLinuxClient(client, hubRoutes: [], run: blank.runner)
+        #expect(!onLaptop(blank).contains { remoteScript($0).contains("relaybar-new") })
+        #expect(onLaptop(blank).map(plainScript).contains { $0.contains("rmdir \"$HOME/.t3/userdata/secrets\"") })
     }
 
     @Test func asksWhenThereIsAnotherSetup() async throws {
