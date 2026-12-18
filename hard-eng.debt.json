@@ -3,7 +3,7 @@
   "schedules": [
     {
       "total": 22,
-      "prs": 2
+      "prs": 3
     }
   ],
   "gates": {},
