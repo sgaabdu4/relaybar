@@ -165,7 +165,7 @@ final class ComputersMap: NSView {
 
     private func applyColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let cyan = PoolStatus.color
+            let cyan = CardView.routeColor
             cloudShape.fillColor = NSColor.controlBackgroundColor.cgColor
             cloudShape.strokeColor = NSColor.secondaryLabelColor.cgColor
             for line in lines {
@@ -255,7 +255,7 @@ final class ComputersMap: NSView {
     }
 
     private static func legend(_ route: PoolComputerRoute) -> NSTextField {
-        let color: NSColor = route == .tailscale ? PoolStatus.color : .secondaryLabelColor
+        let color: NSColor = route == .tailscale ? CardView.routeColor : .secondaryLabelColor
         let text = NSMutableAttributedString(
             string: route == .tailscale ? "•••  " : "– – –  ",
             attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 17, weight: .black)])
@@ -308,6 +308,11 @@ private final class CardView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    static let routeColor = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? PoolStatus.color : NSColor(srgbRed: 0, green: 0.38, blue: 0.62, alpha: 1)
+    }
 
     static let problemColor = NSColor(name: nil) { appearance in
         let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
