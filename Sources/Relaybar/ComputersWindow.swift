@@ -23,7 +23,11 @@ final class ComputersWindow: NSObject, NSWindowDelegate {
     }
 
     func refreshIfVisible() {
-        guard let window, window.isVisible, let model = pool.computersModel() else { return }
+        guard let window, window.isVisible else { return }
+        guard let model = pool.computersModel() else {
+            window.close()
+            return
+        }
         map.update(model, pool: pool)
         window.setContentSize(map.frame.size)
     }
@@ -101,12 +105,12 @@ final class ComputersMap: NSView {
         var entries: [CardEntry] = []
         if let mac = model.thisMac { entries.append(.card(mac, name: "This Mac")) }
         entries += model.computers.map { .card($0, name: $0.host ?? "") }
-        entries.append(.add)
+        if model.canAddComputer { entries.append(.add) }
         let rows = max(2, (entries.count + 1) / 2)
         let height = max(356, CGFloat(rows) * 86 + 20)
         setFrameSize(NSSize(width: Self.width, height: height))
         let center = CGPoint(x: Self.width / 2, y: height / 2 - 2)
-        let path = cloudPath(center: center, grow: 0)
+        let path = cloudPath(center: center)
         cloudShape.path = path
 
         for (index, entry) in entries.enumerated() {
@@ -127,20 +131,18 @@ final class ComputersMap: NSView {
         legend.frame = NSRect(x: (Self.width - size.width) / 2, y: height - size.height - 12, width: size.width, height: size.height)
         addSubview(legend)
         addSubview(makeHub(model, center: center, pool: pool))
-        menu = Self.menu([("Add a computer…", #selector(PoolController.addComputer), nil)], target: pool)
         applyColors()
         setFlowing(flowing || window?.isVisible == true)
     }
 
-    private func cloudPath(center: CGPoint, grow: CGFloat) -> CGPath {
+    private func cloudPath(center: CGPoint) -> CGPath {
         let body = CGPath(
-            roundedRect: CGRect(x: center.x - 110 - grow, y: center.y - 38 - grow, width: 220 + 2 * grow, height: 76 + 2 * grow),
-            cornerWidth: 38 + grow, cornerHeight: 38 + grow, transform: nil)
+            roundedRect: CGRect(x: center.x - 110, y: center.y - 38, width: 220, height: 76), cornerWidth: 38, cornerHeight: 38,
+            transform: nil)
         return Self.cloudParts.reduce(body) { path, part in
             let circle = CGPath(
-                ellipseIn: CGRect(
-                    x: center.x + part.x - part.r - grow, y: center.y + part.y - part.r - grow, width: 2 * (part.r + grow),
-                    height: 2 * (part.r + grow)), transform: nil)
+                ellipseIn: CGRect(x: center.x + part.x - part.r, y: center.y + part.y - part.r, width: 2 * part.r, height: 2 * part.r),
+                transform: nil)
             return path.union(circle)
         }
     }
@@ -195,8 +197,8 @@ final class ComputersMap: NSView {
         stack.spacing = 3
         stack.alignment = .leading
         let size = stack.fittingSize
-        let hit = HubView(frame: NSRect(x: center.x - 110, y: center.y - 90, width: 220, height: 140))
-        stack.frame = NSRect(x: 110 - size.width / 2, y: 54, width: size.width, height: size.height)
+        let hit = HubView(frame: NSRect(x: center.x - 110, y: center.y - 110, width: 220, height: 150))
+        stack.frame = NSRect(x: 110 - size.width / 2, y: 74, width: size.width, height: size.height)
         hit.addSubview(stack)
         hit.menu = Self.menu(model.hubActions.map(Self.item), target: pool)
         return hit

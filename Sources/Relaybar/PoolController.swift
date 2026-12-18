@@ -6,9 +6,13 @@ final class PoolController: NSObject {
     unowned let app: App
     let gap: TimeInterval = 60
     private let scanGap: TimeInterval = 3600
-    private(set) var members: [PoolMember] = []
+    private(set) var members: [PoolMember] = [] {
+        didSet { computers.refreshIfVisible() }
+    }
     private(set) var loaded = false
-    private var reachable = true
+    private var reachable = true {
+        didSet { computers.refreshIfVisible() }
+    }
     private var reachReason: String?
     private var lastFetch = Date.distantPast
     private(set) var fetching = false
@@ -20,7 +24,9 @@ final class PoolController: NSObject {
     private let t3LinkGap: TimeInterval = 3600
     private var lastT3LinkCheck = Date.distantPast
     private var checkingT3Links = false
-    private(set) var expiredT3Hosts: [String] = []
+    private(set) var expiredT3Hosts: [String] = [] {
+        didSet { computers.refreshIfVisible() }
+    }
     private var notifiedExpiredT3: [String: String] = [:]
     private var lastSettle = Date.distantPast
     private var settling = false

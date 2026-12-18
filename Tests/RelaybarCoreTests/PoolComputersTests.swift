@@ -65,7 +65,7 @@ struct PoolComputersTests {
         #expect(model(PoolState(ssh: "homebox")).hubActions == [.addAccount, .changeOrder, .moveHelper, .useAwayFromHome])
         #expect(model(hub(), hasOrder: false).hubActions == [.addAccount, .moveHelper])
         let lost = model(hub(joined: true), reachable: false).hubActions
-        #expect(lost == [.addAccount, .changeOrder, .connectToNewComputer])
+        #expect(lost == [.addAccount, .connectToNewComputer])
         #expect(!model(hub(joined: true), reachable: false, offer: true).hubActions.contains(.connectToNewComputer))
         #expect(!model(hub(joined: true)).hubActions.contains(.connectToNewComputer))
         #expect(model(hub(), reachable: false).hubReachable == false)

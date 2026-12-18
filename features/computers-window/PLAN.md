@@ -50,6 +50,16 @@ Execution: One builder in this session on branch `computers-window` from `main` 
 
 Moving three menu items into a window hides them from the menu. Reviewed against REQ-POOL-RECOVERY: no move, Stop, sign-in or `pool.json` path changes; the window calls the same flows. The dotted lines animate only while the window is visible and Reduce Motion is off, so idle CPU stays as measured. Recovery: revert the commit.
 
+Review declined: Sources/RelaybarCore/PoolSetup.swift:173 Sources/Relaybar/PoolController.swift:32 A Mac can change order while Add a computer waits for setup :: the window offers the same Change order as the All accounts menu did; the joined-Mac case was fixed, and the wait case is an old flow this feature does not change.
+Review declined: Sources/Relaybar/PoolController.swift:448 Tests/RelaybarCoreTests/PoolComputersTests.swift:21 The cloud counts local accounts :: the counts come from the same rows as the All accounts menu, so both show the same numbers; changing the source would change that menu too.
+Review declined: Sources/RelaybarCore/PoolComputers.swift:85 Sources/RelaybarCore/PoolClient.swift:453 Sources/RelaybarCore/PoolMove.swift:378 The Linux route uses the Tailscale install flag :: the saved state holds no other per-computer route, and adding one would be a new stored state for a line colour.
+Review declined: Sources/Relaybar/ComputersWindow.swift:180 Tests/RelaybarCoreTests/PoolComputersTests.swift:32 The cloud does not show the hub route :: the hub route is the colour of the lines that leave the cloud, and the legend names each route in use.
+Review declined: Sources/RelaybarCore/PoolComputers.swift:93 Sources/Relaybar/PoolController.swift:354 The cloud offers no host-specific connect item :: the dropdown banner that names the detected host stays, and the cloud keeps the generic item as before.
+Review declined: Sources/RelaybarCore/PoolComputers.swift:27 Sources/RelaybarCore/PoolComputers.swift:100 Tests/RelaybarCoreTests/PoolComputersTests.swift:49 The new-address status hides an expired link :: a computer that cannot reach the helper cannot be re-linked, so the address problem comes first.
+Review declined: features/computers-window/PLAN.md:90 AGENTS.md:18 No end-to-end check of the window journey :: the window only calls the same flows that scripts/pool-e2e.sh already runs; the pure model has unit tests and the drawing is covered by the ux_reference renders.
+Review declined: Sources/Relaybar/ComputersWindow.swift:78 Sources/Relaybar/ComputersWindow.swift:35 Sources/Relaybar/ComputersWindow.swift:132 Moving dashes are an extra mode :: the owner asked for a lively view with moving dotted lines; it stops when the window is hidden or Reduce Motion is on.
+Review declined: Sources/Relaybar/ComputersWindow.swift:103 Sources/RelaybarCore/PoolComputers.swift:85 Blank-name fallback is unreachable :: one short fallback keeps a missing host from crashing the window.
+
 ## ux_reference
 
 Result: Passed
