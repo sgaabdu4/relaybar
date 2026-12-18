@@ -62,7 +62,7 @@ Light: ![Light](ui-after-light.png)
 Mock approval: Human-loop — "yes this is the one, build it" (chat 2026-12-17, after the owner saw the cloud picture), then "Calmer and native" (same day, after the owner saw the built window).
 Controls: Computers… menu item — reuses `Sources/Relaybar/PoolController.swift`; Computers window with its cards, right-click menus and Add a computer… card — new `Sources/Relaybar/ComputersWindow.swift` — mockup ![After](features/computers-window/ui-after.png)
 Capture: The built app run with a fixture home and sample names, the window screenshotted with `screencapture` in dark and light.
-Review: Inspected both captures: the cloud sits in the middle with left-aligned text, each card shows one status line and an expired link shows in red, the two routes use different dot patterns and a legend, and no text is cut off.
+Review: Inspected both captures: the cloud sits in the middle with left-aligned text, each card shows one status line and an expired link shows "Expired · click to fix" in red, the two routes use different dot patterns and a legend, and no text is cut off.
 Rules:
 
 - Mistake-proof: Pass — every destructive action keeps its old double confirmation; the window only opens the same flows.

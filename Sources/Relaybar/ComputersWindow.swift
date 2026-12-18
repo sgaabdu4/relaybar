@@ -221,7 +221,8 @@ final class ComputersMap: NSView {
             return card
         case .card(let info, let name):
             let card = CardView(frame: frame, symbol: info.host == nil ? "laptopcomputer" : "server.rack", ghost: false)
-            card.add(title: name, status: info.status.text, problem: info.status.isProblem)
+            let relink = info.status == .t3LinkExpired && info.canLinkT3
+            card.add(title: name, status: relink ? "Expired · click to fix" : info.status.text, problem: info.status.isProblem)
             if let host = info.host {
                 var items: [(String, Selector, String?)] = []
                 if info.canLinkT3 {
@@ -319,7 +320,7 @@ private final class CardView: NSView {
         hasProblem = problem
         needsDisplay = true
         let name = ComputersMap.text(
-            title, size: 13, color: ghost ? .secondaryLabelColor : .labelColor, weight: ghost ? .regular : .semibold)
+            title, size: 13, color: .labelColor, weight: ghost ? .regular : .semibold)
         name.frame = NSRect(x: 44, y: status == nil ? (bounds.height - 17) / 2 : 12, width: bounds.width - 52, height: 17)
         addSubview(name)
         if let status {
@@ -340,7 +341,7 @@ private final class CardView: NSView {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 12, yRadius: 12)
         path.lineWidth = 1.5
         path.setLineDash([5, 4], count: 2, phase: 0)
-        NSColor.tertiaryLabelColor.setStroke()
+        NSColor.secondaryLabelColor.setStroke()
         path.stroke()
     }
 
