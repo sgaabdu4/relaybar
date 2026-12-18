@@ -58,6 +58,7 @@ struct PoolComputersTests {
         state.linuxClients = [client]
         #expect(model(state).computers[0].canLinkT3)
         #expect(!model(state, t3: false).computers[0].canLinkT3)
+        #expect(model(state, t3: false).computers[0].status == .t3NotLinked)
     }
 
     @Test func theHubMenuShowsMovedHelperAndTailscaleOnlyWhenTheyApply() {

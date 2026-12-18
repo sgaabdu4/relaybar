@@ -18,7 +18,9 @@ final class PoolController: NSObject {
     private(set) var fetching = false
     private var lastScan = Date.distantPast
     private var offers: [PoolJoinOffer] = []
-    private(set) var movedOffer: PoolJoinOffer?
+    private(set) var movedOffer: PoolJoinOffer? {
+        didSet { computers.refreshIfVisible() }
+    }
     private let movedGap: TimeInterval = 300
     private var lastMovedScan = Date.distantPast
     private let t3LinkGap: TimeInterval = 3600
