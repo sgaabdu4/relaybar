@@ -56,6 +56,7 @@ public struct PoolComputersModel: Equatable, Sendable {
     public let thisMac: PoolComputerCard?
     public let computers: [PoolComputerCard]
     public let hubActions: [PoolHubAction]
+    public let canAddComputer: Bool
 }
 
 public struct PoolKindCount: Equatable, Sendable {
@@ -87,20 +88,20 @@ public enum PoolComputers {
                 canLinkT3: t3Installed && client.canLinkT3, linked: client.t3Session != nil)
         }
         var actions: [PoolHubAction] = [.addAccount]
-        if hasOrder { actions.append(.changeOrder) }
+        if hasOrder, !state.joined { actions.append(.changeOrder) }
         if state.canMoveHelper { actions.append(.moveHelper) }
         if state.needsTailscale { actions.append(.useAwayFromHome) }
         if state.joined, !hubReachable, !movedOffer { actions.append(.connectToNewComputer) }
         return PoolComputersModel(
             hubName: state.ssh ?? "This Mac", hubRoute: route, hubReachable: hubReachable, counts: counts, thisMac: mac,
-            computers: computers, hubActions: actions)
+            computers: computers, hubActions: actions, canAddComputer: state.ssh != nil)
     }
 
     private static func status(_ client: PoolLinuxClient, expired: Bool, t3Installed: Bool) -> PoolComputerStatus {
         if client.needsRepoint { return .needsNewAddress }
         if expired { return .t3LinkExpired }
         if client.t3Session != nil { return .t3Linked }
-        if t3Installed, client.canLinkT3 { return .t3NotLinked }
+        if client.canLinkT3 { return .t3NotLinked }
         return .connected
     }
 }
