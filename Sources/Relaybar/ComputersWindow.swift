@@ -256,7 +256,8 @@ final class ComputersMap: NSView {
     private static func legend(_ route: PoolComputerRoute) -> NSTextField {
         let color: NSColor = route == .tailscale ? PoolStatus.color : .secondaryLabelColor
         let text = NSMutableAttributedString(
-            string: route == .tailscale ? "•••  " : "– – –  ", attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 11)])
+            string: route == .tailscale ? "•••  " : "– – –  ",
+            attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 15, weight: .heavy)])
         text.append(
             NSAttributedString(
                 string: route.label, attributes: [.foregroundColor: NSColor.labelColor, .font: NSFont.systemFont(ofSize: 11)]))
@@ -312,8 +313,13 @@ private final class CardView: NSView {
         return dark ? NSColor(srgbRed: 1, green: 0.55, blue: 0.5, alpha: 1) : NSColor(srgbRed: 0.72, green: 0.08, blue: 0.08, alpha: 1)
     }
 
+    private var hasProblem = false
+
     func add(title: String, status: String?, problem: Bool) {
-        let name = ComputersMap.text(title, size: 13, color: .labelColor, weight: ghost ? .medium : .semibold)
+        hasProblem = problem
+        needsDisplay = true
+        let name = ComputersMap.text(
+            title, size: 13, color: ghost ? .secondaryLabelColor : .labelColor, weight: ghost ? .regular : .semibold)
         name.frame = NSRect(x: 44, y: status == nil ? (bounds.height - 17) / 2 : 12, width: bounds.width - 52, height: 17)
         addSubview(name)
         if let status {
@@ -326,7 +332,7 @@ private final class CardView: NSView {
 
     override func updateLayer() {
         layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-        layer?.borderColor = NSColor.separatorColor.cgColor
+        layer?.borderColor = (hasProblem ? CardView.problemColor : NSColor.tertiaryLabelColor).cgColor
     }
 
     override func draw(_ dirtyRect: NSRect) {
