@@ -5,6 +5,7 @@ from pathlib import Path, PurePosixPath
 MERGED_SKILL = ".agents/skills/trello-coordinator/"
 SHOWN_LINES = 40
 CONFLICT_HEADING = "has local edits on the same lines as this update."
+SETUP_STOPPED = "Setup stopped: "
 
 
 def differs(root: Path, name: str) -> ValueError:
@@ -56,13 +57,14 @@ def conflict_blocks(merged: str, limit: int | None = SHOWN_LINES) -> str:
 
 
 def refusal_reason(stderr: str) -> str:
-    """The last lines of a refusal; a conflict message keeps its blocks, one per line."""
-    lines = stderr.strip().splitlines()
+    """The error after setup's stop mark, so an earlier notice is no part of it, else the last lines; a conflict message keeps its blocks, one per line."""
+    _, marked, error = stderr.rpartition(SETUP_STOPPED)
+    lines = (error if marked else stderr).strip().splitlines()
     heading = next(
         (n for n, line in enumerate(lines) if CONFLICT_HEADING in line), None
     )
     if heading is None:
-        return " | ".join(lines[-5:])
+        return " | ".join(lines if marked else lines[-5:])
     return "\n".join(lines[heading:])
 
 
@@ -204,7 +206,13 @@ def resolve_scaffold_edit(
 
 
 def refuse_untracked_overlap(
-    root: Path, tip: str, landed: str, revision: str, repair: bool
+    root: Path,
+    tip: str,
+    landed: str,
+    revision: str,
+    repair: bool,
+    *,
+    ignored_only: bool,
 ) -> None:
     """The candidate never held this checkout's ignored or untracked files, so a pull could replace them."""
     from update import local_state
@@ -224,10 +232,11 @@ def refuse_untracked_overlap(
         if parent != Path(".")
         and ((root / parent).is_symlink() or (root / parent).is_file())
     }
+    states = ("!! ",) if ignored_only else ("?? ", "!! ")
     found = [
         line[3:].strip('"')
         for line in local_state(root, [*names, *sorted(parents)])
-        if line.startswith(("?? ", "!! "))
+        if line.startswith(states)
     ]
     if found:
         from hook_chain import SETUP_COMMAND
@@ -446,9 +455,13 @@ def validate_destinations(root: Path, changes: dict[str, str], hook: Path) -> No
 
 
 def install_record(
-    source: Path, root: Path, unused: set[str], changes: dict[str, str]
+    source: Path,
+    root: Path,
+    unused: set[str],
+    changes: dict[str, str],
+    scaffold: tuple[str, ...],
 ) -> None:
-    from debt import updated_debt
+    from debt_update import updated_debt
     from gate_config import SOURCE_FILE, json_file
 
     revision = None
@@ -460,5 +473,7 @@ def install_record(
         ).strip()
     skills = (source / ".agents/skills").iterdir()
     names = sorted(s.name for s in skills if s.is_dir() and s.name not in unused)
-    changes[SOURCE_FILE] = json_file(root, {"revision": revision, "skills": names})
+    changes[SOURCE_FILE] = json_file(
+        root, {"revision": revision, "skills": names, "files": sorted(scaffold)}
+    )
     updated_debt(root, changes)

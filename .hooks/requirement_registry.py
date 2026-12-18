@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 
 from gate_config import SOURCE_FILE, regular_file
 from plans import _git_output, _is_test
-from project_files import GIT_LISTING
+from project_files import GIT_LISTING, scan_exclusions
 from source_scan import (
     NOT_LINE_BREAK,
     blank_spans,
@@ -46,7 +46,12 @@ CALL_TEST_SUFFIXES = frozenset(
     {".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".dart"}
 )
 NO_CHECK = "No check because:"
+EXAMPLE = "Example:"
 RULE_PROOFS = {
+    "HE-SEND-LIMIT": (
+        ".hooks/scan_findings.py::semgrep_findings",
+        "tests/test_rule_proofs.py::uncapped_send",
+    ),
     "HE-REQUIREMENT-REGISTRY": (
         ".hooks/requirement_registry.py::validate_requirements",
         "tests/test_rule_proofs.py::registry_without_test",
@@ -68,7 +73,7 @@ RULE_PROOFS = {
         "tests/test_rule_proofs.py::new_debt_file",
     ),
     "HE-COMMENT-LINES": (
-        ".hooks/comments.py::block_hits",
+        ".hooks/comments.py::validate_comments",
         "tests/test_rule_proofs.py::comment_block",
     ),
     "HE-NO-SWITCH-OFF": (
@@ -76,11 +81,11 @@ RULE_PROOFS = {
         "tests/test_rule_proofs.py::rust_lint_allowed",
     ),
     "HE-NAMED-MARKDOWN": (
-        ".hooks/whole_project.py::unnamed_markdown",
+        ".hooks/whole_project.py::validate_whole_project",
         "tests/test_rule_proofs.py::unnamed_markdown",
     ),
     "HE-LIVING-DOCS": (
-        ".hooks/doc_checks.py::script_hits",
+        ".hooks/whole_project.py::validate_whole_project",
         "tests/test_rule_proofs.py::missing_script",
     ),
     "HE-UI-SOURCE": (
@@ -132,7 +137,7 @@ RULE_PROOFS = {
         "tests/test_rule_proofs.py::undeclared_environment",
     ),
     "HE-LEAN-RULE-FILES": (
-        ".hooks/rule_files.py::dead_links",
+        ".hooks/whole_project.py::validate_whole_project",
         "tests/test_rule_proofs.py::dead_rule_link",
     ),
 }
@@ -140,8 +145,10 @@ DELIM_DELTA = {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}
 Reference = tuple[str, int, str]
 
 
-def registry_entries(root: Path) -> tuple[dict[str, tuple[str, str]], list[str]]:
-    """Requirement ID to its proof kind ('retired' when retired) and definition."""
+def registry_entries(
+    root: Path, bodies: dict[str, str] | None = None
+) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """Requirement ID to its proof kind ('retired' when retired) and definition; `bodies`, when given, receives each entry's raw text."""
     entries: dict[str, tuple[str, str]] = {}
     errors = []
     for name in REQUIREMENT_FILES:
@@ -175,7 +182,14 @@ def registry_entries(root: Path) -> tuple[dict[str, tuple[str, str]], list[str]]
                     "'Proof: guidance' line"
                 )
             entries[requirement] = (proof[1] if proof else "", definition)
+            if bodies is not None:
+                bodies[requirement] = body
     return entries, errors
+
+
+def project_pathspec(root: Path) -> tuple[str, ...]:
+    files, folders = scan_exclusions(root)
+    return tuple(f":(exclude,top,literal){name}" for name in (*sorted(files), *folders))
 
 
 def requirement_references(root: Path) -> list[tuple[str, int, str]]:
@@ -190,6 +204,8 @@ def requirement_references(root: Path) -> list[tuple[str, int, str]]:
             "-z",
             "-E",
             r"(HE|REQ)-[A-Z0-9]",
+            "--",
+            *project_pathspec(root),
         )
     except subprocess.CalledProcessError as error:
         if error.returncode == 1:
@@ -351,9 +367,21 @@ def requirement_tests(
 
 
 def unproven_requirements(
-    root: Path, entries: dict[str, tuple[str, str]], references: list[Reference]
+    root: Path,
+    entries: dict[str, tuple[str, str]],
+    references: list[Reference],
+    bodies: dict[str, str],
 ) -> list[str]:
     installed = (root / SOURCE_FILE).is_file() or not (root / "setup.py").is_file()
+    if installed:
+        entries = {
+            requirement: entry
+            for requirement, entry in entries.items()
+            if requirement.startswith("REQ-")
+        }
+        if not entries:
+            return []
+        references = [reference for reference in references if "REQ-" in reference[2]]
     tests = requirement_tests(root, references)
     enforced: set[str] = set()
     linked: set[str] = set()
@@ -366,21 +394,34 @@ def unproven_requirements(
             enforced |= named
     errors = []
     for requirement, (proof, _) in entries.items():
-        if installed and requirement.startswith("HE-"):
-            continue
         if proof == "check" and requirement not in tests:
-            errors.append(f"{requirement} has no test naming it")
+            errors.append(
+                f"{requirement} has no test naming it; add a test whose name or docstring cites it"
+            )
         if proof == "check" and requirement not in enforced:
-            errors.append(f"{requirement} has no enforcing source that names it")
+            errors.append(
+                f"{requirement} has no enforcing source that names it; cite it in its check"
+            )
         if proof == "guidance" and requirement not in linked:
-            errors.append(f"{requirement} has no skill or AGENTS.md link")
-    return errors + ([] if installed else proof_rows(entries))
+            errors.append(
+                f"{requirement} has no skill or AGENTS.md link; link it from a skill or AGENTS.md"
+            )
+    return errors + ([] if installed else proof_rows(entries, bodies))
 
 
-def proof_rows(entries: dict[str, tuple[str, str]]) -> list[str]:
-    """Hard Eng's own rules: each checked rule has a `RULE_PROOFS` row, whose fixture its check fails in `tests/test_rule_proofs.py`, and each guidance rule says why no check holds it."""
+def _has_labeled_line(body: str, label: str) -> bool:
+    return any(
+        line.strip().startswith(label) and bool(line.strip()[len(label) :].strip())
+        for line in body.splitlines()
+    )
+
+
+def proof_rows(
+    entries: dict[str, tuple[str, str]], bodies: dict[str, str]
+) -> list[str]:
+    """Hard Eng's own rules: each checked rule has a `RULE_PROOFS` row, whose fixture its check fails in `tests/test_rule_proofs.py`, and each guidance rule says why no check holds it and gives an example."""
     errors = []
-    for requirement, (proof, definition) in entries.items():
+    for requirement, (proof, _) in entries.items():
         if not requirement.startswith("HE-"):
             continue
         if proof == "check" and requirement not in RULE_PROOFS:
@@ -394,10 +435,14 @@ def proof_rows(entries: dict[str, tuple[str, str]]) -> list[str]:
             errors.append(
                 f"{requirement} is not a checked rule; remove its RULE_PROOFS row"
             )
-        if proof == "guidance" and not definition.partition(NO_CHECK)[2].strip():
-            errors.append(
-                f"{requirement} needs a `{NO_CHECK} <what a check cannot see>` line"
-            )
+        if proof == "guidance":
+            body = bodies.get(requirement, "")
+            if not _has_labeled_line(body, NO_CHECK):
+                errors.append(
+                    f"{requirement} needs a `{NO_CHECK} <what a check cannot see>` line"
+                )
+            if not _has_labeled_line(body, EXAMPLE):
+                errors.append(f"{requirement} needs an `{EXAMPLE} <failure>` line")
     return errors
 
 
@@ -425,6 +470,7 @@ def copied_requirements(root: Path, entries: dict[str, tuple[str, str]]) -> list
         "--exclude-standard",
         "--",
         ":(icase)*.md",
+        *project_pathspec(root),
     ).split("\0")
     errors: list[str] = []
     for name in sorted(set(listed) - {""}):
@@ -447,7 +493,8 @@ def copied_requirements(root: Path, entries: dict[str, tuple[str, str]]) -> list
 
 
 def validate_requirements(root: Path) -> None:
-    entries, errors = registry_entries(root)
+    bodies: dict[str, str] = {}
+    entries, errors = registry_entries(root, bodies)
     if not entries and not errors:
         return
     references = requirement_references(root)
@@ -457,7 +504,7 @@ def validate_requirements(root: Path) -> None:
             # A one-part token such as a codec name is an ID only when the registry holds it.
             if proof == "retired" or proof == "unknown" and requirement.count("-") > 1:
                 errors.append(f"{path}:{line} names {proof} {requirement}")
-    errors += unproven_requirements(root, entries, references)
+    errors += unproven_requirements(root, entries, references, bodies)
     errors += copied_requirements(root, entries)
     if errors:
         raise ValueError(

@@ -23,6 +23,7 @@ from plans import (
     _validate_complete_shipping,
     acceptance_tests,
     default_branch_point,
+    held_text,
     is_documentation,
     is_plan_path,
     lazy_age,
@@ -520,13 +521,11 @@ def size_verdict(
     point: str | None = None,
     packages: dict[str, Group] | None = None,
     diff: tuple[list[str], list[str]] | None = None,
+    tree: str | None = None,
 ) -> tuple[bool, str]:
-    """Whether the whole branch change, not just this session's, is small, and the first reason."""
-    base_point = (
-        point
-        or (merge_point(root) if revision is None else None)
-        or default_branch_point(root)
-    )
+    """Whether the change from the branch point or the join's automatic merge tree is small."""
+    base_point = tree or point or (merge_point(root) if revision is None else None)
+    base_point = base_point or default_branch_point(root)
     if base_point is None:
         return False, "the branch point with the default branch cannot be found"
     try:
@@ -539,20 +538,21 @@ def size_verdict(
     resolved_packages = (
         configured_packages(root, revision=revision) if packages is None else packages
     )
-    if revision is not None and (
-        big := _big_without_update(
-            root,
-            base_point,
-            status,
-            counts,
-            untracked,
-            names,
-            resolved_packages,
-            revision,
-        )
-    ):
-        return big
-    names -= update_written(root, base_point, names, revision=revision)
+    if tree is None:
+        if revision is not None and (
+            big := _big_without_update(
+                root,
+                base_point,
+                status,
+                counts,
+                untracked,
+                names,
+                resolved_packages,
+                revision,
+            )
+        ):
+            return big
+        names -= update_written(root, base_point, names, revision=revision)
     if not names:
         return True, "only files the verified Hard Eng update wrote"
     if revision is None and (drifted := drifted_submodules(root, base_point, names)):
@@ -694,13 +694,6 @@ def moved_plans(root: Path, base: str | None, changed: set[str]) -> set[str]:
         and (root / name).read_text() in held
     }
     return moved
-
-
-def held_text(root: Path, reference: str, name: str) -> str | None:
-    try:
-        return _git_output(root, "show", f"{reference}:{name}")
-    except (subprocess.CalledProcessError, OSError):
-        return None
 
 
 def fails_todays_rules(root: Path, path: Path) -> bool:
@@ -857,7 +850,7 @@ def judged_stage(
     if quick:
         with keeping("references"):
             return _validated(root, base, stage)
-    from branch_cache import passed, remember, state_key
+    from branch_cache import kept, passed, remember, scoped, state_key
 
     with keeping("references", "listings"):
         point = base or judged_point(root)
@@ -866,28 +859,33 @@ def judged_stage(
             changed_files(root, point)
             key = state_key(root, point, plan_files(root))
         jobs = [lambda: _validated(root, base, stage)]
-        if not passed(key):
+        if not (passed(key) or passed(scoped(root, key))):
             jobs += _history(root, point)
         reached = cast(str, parallel_map(lambda job: job(), jobs)[0])
         if len(jobs) > 1:
-            remember(key)
+            remember(kept(root, key))
         return reached
 
 
 def deferred_stage(
     root: Path, base: str | None, stage: str | None, quick: bool, verify: bool
 ) -> tuple[str | None, list[str]]:
-    """#1028: the stage that the plans reach; a plan refusal waits until the gates have run, so their faults show in the same run, and the run still fails."""
+    """#1028: the stage that the plans reach; a plan refusal waits until the gates have run, so their faults show in the same run, and the run still fails. Only a full check asked for Complete reads the real-service run records."""
     if not verify:
         return stage, []
     from plans import ScopeError
 
+    records: list[str] = []
+    if stage == "Complete" and not quick:
+        from real_service import record_problems
+
+        records = record_problems(root, base)
     try:
-        return judged_stage(root, base, stage, quick=quick), []
+        return judged_stage(root, base, stage, quick=quick), records
     except ScopeError:
         raise
     except ValueError as error:
-        return stage, [str(error)]
+        return stage, [str(error), *records]
 
 
 def _history(root: Path, point: str | None) -> list[Callable[[], object]]:

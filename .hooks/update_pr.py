@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import subprocess
+from collections.abc import Collection
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -28,6 +29,7 @@ from update_runner import (
     locked_update,
     revision_at,
     update_base,
+    update_branch_tip,
     update_running,
 )
 
@@ -51,7 +53,6 @@ MERGE_METHODS = (
 )
 REPAIR_TITLE = "Repair the Hard Eng installation"
 RECORD_SUBJECT = "Record the old findings of the Hard Eng update"
-UPDATE_SCAN_SECONDS = 1800
 KEEP_BRANCH = "hard-eng-update-commits"
 
 
@@ -145,47 +146,21 @@ def check_state(pull: dict[str, JsonValue], required: list[str] | None = None) -
     return "pending" if pending else "passing"
 
 
-def branch_worktree(root: Path) -> Path | None:
-    from ship_actions import worktrees
+def publishing_checkout(root: Path) -> tuple[Path | None, str | None]:
+    from update_checkout import UpdateWorktreeBlocked, read_update_checkout
 
-    for fields in worktrees(root):
-        if fields.get("branch") == f"refs/heads/{UPDATE_BRANCH}":
-            return Path(fields["worktree"])
-    return None
+    try:
+        checkout, _, error = read_update_checkout(root)
+    except UpdateWorktreeBlocked as pending:
+        return None, str(pending)
+    return checkout, str(error) if error is not None else None
 
 
-def unfinished_update(root: Path, tip: str, own_only: bool = False) -> bool:
-    """Uncommitted edits in the update branch's worktree, or fixes beyond the update commit, are someone's work; with `own_only`, only a commit that the update did not write and no other branch holds is."""
-    worktree = branch_worktree(root)
-    if (
-        worktree is not None
-        and worktree.is_dir()
-        and subprocess.check_output(
-            ["git", "status", "--porcelain"], cwd=worktree, text=True
-        )
-    ):
+def unfinished_update(root: Path, tip: str) -> bool:
+    worktree, _ = publishing_checkout(root)
+    if worktree is not None and git_lines(worktree, "status", "--porcelain") != []:
         return True
-    branch = f"refs/heads/{UPDATE_BRANCH}"
-    span = f"{tip}...{branch}"
-    if own_only:
-        listing = git_lines(
-            root,
-            "log",
-            "--right-only",
-            "--cherry-pick",
-            "--format=%x01%h%x1f%s",
-            "--name-only",
-            span,
-            "--not",
-            f"--exclude={UPDATE_BRANCH}",
-            "--branches",
-            f"--exclude=origin/{UPDATE_BRANCH}",
-            "--remotes",
-        )
-        commits = generated_commits(listing or [])
-        if all(generated(subject, files) for _, subject, files in commits):
-            return False
-        return not landed(root, tip, branch)
+    span = f"{tip}...{UPDATE_REF}"
     ahead = subprocess.run(
         ["git", "rev-list", "--count", "--right-only", "--cherry-pick", span],
         cwd=root,
@@ -195,7 +170,50 @@ def unfinished_update(root: Path, tip: str, own_only: bool = False) -> bool:
     )
     if ahead.returncode != 0 or int(ahead.stdout) <= 1:
         return False
-    return not landed(root, tip, branch)
+    return not landed(root, tip, UPDATE_REF)
+
+
+def local_update_commits(root: Path, tip: str) -> list[tuple[str, str, list[str]]]:
+    listing = git_lines(
+        root,
+        "log",
+        "--right-only",
+        "--cherry-pick",
+        "--format=%x01%h%x1f%s",
+        "--name-only",
+        f"{tip}...{UPDATE_REF}",
+        "--not",
+        f"--exclude={UPDATE_BRANCH}",
+        "--branches",
+        f"--exclude=origin/{UPDATE_BRANCH}",
+        "--remotes",
+    )
+    return generated_commits(listing or [])
+
+
+def unrecorded_update(
+    root: Path,
+    tip: str,
+    commits: list[tuple[str, str, list[str]]],
+) -> bool:
+    if not commits:
+        return False
+    from local_edits import setup_may_write
+    from update_checkout import prepared_update_tip
+
+    legacy = all(
+        setup_may_write(name)
+        for _, _, files in commits
+        for name in files
+        if name and name != DEBT_FILE
+    )
+    return not prepared_update_tip(
+        root, update_branch_tip(root), legacy=legacy
+    ) and not landed(root, tip, UPDATE_REF)
+
+
+def generated_update(commits: list[tuple[str, str, list[str]]]) -> bool:
+    return all(generated(subject, files) for _, subject, files in commits)
 
 
 def merged_update(root: Path, tip: str) -> bool:
@@ -237,17 +255,19 @@ def fix_steps(root: Path) -> str:
             f"the update (only `environments/*.json` fixes for HE-ENV-CONFIG and their plan may "
             f"be committed on {UPDATE_BRANCH}): fix other checks on {base}. {BASE_FIRST} Then run `{UPDATE_COMMAND}` again."
         )
+    existing, unavailable = publishing_checkout(root)
+    if unavailable is not None:
+        return unavailable
     where = (
         f"in {existing}"
-        if (existing := branch_worktree(root)) is not None
+        if existing is not None
         else f"in its own worktree (`git worktree add {root.parent / f'{root.name}-hard-eng-update'} {UPDATE_BRANCH}`)"
     )
     return (
         f"Fix its checks on branch {UPDATE_BRANCH} {where}, commit there, then run `{UPDATE_COMMAND}` "
         f"from that worktree to push the fix. Clean non-schema `environments/*.json` fixes for HE-ENV-CONFIG "
         f"and their plan keep existing {DEBT_FILE} schedules uncounted; fix other checks on {base} first "
-        f"(or they count against {DEBT_FILE}). Once it merges, the next update detaches that worktree "
-        "when it is clean, so the branch can move."
+        f"(or they count against {DEBT_FILE}). The next update can reuse a clean linked checkout."
     )
 
 
@@ -395,7 +415,7 @@ def revision_follows(revision: str, reference: str) -> bool:
     return revision != reference and ordered.returncode == 0
 
 
-def generated(subject: str, files: list[str]) -> bool:
+def generated(subject: str, files: Collection[str]) -> bool:
     """A commit that the update writes: the one that moves the release marker, or the repair."""
     return SOURCE_FILE in files or subject == REPAIR_SUBJECT
 
@@ -522,7 +542,10 @@ def project_commit_note(
                 f"Keep every commit of {name} on its own branch: `git branch {branch} {tip}`"
             )
     if local:
-        if (worktree := branch_worktree(root)) is not None:
+        worktree, unavailable = publishing_checkout(root)
+        if unavailable is not None:
+            return unavailable
+        if worktree is not None:
             place = shlex.quote(str(worktree))
             steps.append(f"Free the update branch: `git -C {place} switch --detach`")
         steps.append(f"Delete the local update branch: `git branch -D {UPDATE_BRANCH}`")
@@ -613,22 +636,14 @@ def update_lease(root: Path, base: str, remote: str) -> str | None:
     return tip[0]
 
 
-def scan_update(root: Path, branch: str, timeout: float) -> bool:
-    """Run the new release's `adopt --update` in the tree of the update branch; True when it recorded."""
+def scan_update(root: Path, branch: str) -> bool:
+    """Run the new release's `adopt --update` in the tree of the update branch; True when it recorded. Each gate stops at its own limit, and a rerun reuses the passes the gate store holds."""
     command = ["python3", ".hooks/hard-eng.py", "adopt", "--update"]
     print(
         f"Recording the project's old findings with the new release in {DEBT_FILE}; on a large project this takes a few minutes.",
         flush=True,
     )
-    try:
-        done = subprocess.run(
-            command, cwd=root, timeout=timeout, check=False, env=handover()
-        )
-    except subprocess.TimeoutExpired:
-        print(
-            f"Recording the old findings ran past {int(timeout)} seconds; {branch} was not pushed."
-        )
-        return False
+    done = subprocess.run(command, cwd=root, check=False, env=handover())
     if done.returncode:
         print(
             f"Recording the old findings failed (exit {done.returncode}); {branch} was not pushed."
@@ -639,13 +654,22 @@ def scan_update(root: Path, branch: str, timeout: float) -> bool:
 
 def record_waiting(root: Path, text: str | None = None, *, stale: bool = False) -> bool:
     """Scan with the new release when the update branch holds the waiting mark or stale env debt, and commit the record; False leaves the branch as it was."""
+    from local_edits import setup_may_write
+    from update_checkout import (
+        PREPARED_UPDATE,
+        prepared_update_tip,
+    )
+
     branch = f"refs/heads/{UPDATE_BRANCH}"
     if text is None:
         text = "\n".join(git_lines(root, "show", f"{branch}:{DEBT_FILE}") or [])
     waiting = text.startswith(WAITING_HEAD)
     if not text or not (waiting or stale):
         return True
-    worktree = found if (found := branch_worktree(root)) and found.is_dir() else None
+    worktree, unavailable = publishing_checkout(root)
+    if unavailable is not None:
+        print(unavailable)
+        return False
     if worktree is not None and git_lines(worktree, "status", "--porcelain") != []:
         print(
             f"{worktree} holds uncommitted changes on {UPDATE_BRANCH}, so the old findings were not "
@@ -661,7 +685,7 @@ def record_waiting(root: Path, text: str | None = None, *, stale: bool = False) 
     )
     ctx = nullcontext(worktree) if worktree else candidate_worktree(root, branch)
     with ctx as tree:
-        if not scan_update(tree, UPDATE_BRANCH, UPDATE_SCAN_SECONDS):
+        if not scan_update(tree, UPDATE_BRANCH):
             return False
         if not git_lines(tree, "status", "--porcelain", "--", DEBT_FILE):
             return not waiting
@@ -673,14 +697,18 @@ def record_waiting(root: Path, text: str | None = None, *, stale: bool = False) 
             )
             return False
         folded = (git_lines(tree, "rev-parse", "HEAD") or [""])[0]
-        if (
-            worktree is None
-            and git_lines(root, "update-ref", branch, folded, tip) is None
-        ):
-            print(
-                f"{UPDATE_BRANCH} moved while the old findings were recorded; it was not pushed."
-            )
-            return False
+        if worktree is None:
+            legacy = all(setup_may_write(name) for name in files if name != DEBT_FILE)
+            prepared = prepared_update_tip(root, tip, legacy=legacy)
+            message = PREPARED_UPDATE if prepared else RECORD_SUBJECT
+            if (
+                git_lines(root, "update-ref", "-m", message, branch, folded, tip)
+                is None
+            ):
+                print(
+                    f"{UPDATE_BRANCH} moved while the old findings were recorded; it was not pushed."
+                )
+                return False
     return True
 
 

@@ -11,7 +11,11 @@ from pathlib import Path
 
 from command_words import PACKAGE_COMMANDS, flagged_built_in
 from coverage_sources import owned_files, source_roots
-from fallow_report import fallow_report_path, validate_scanner_command
+from fallow_report import (
+    add_fallow_report,
+    fallow_report_path,
+    validate_scanner_command,
+)
 from gate_config import (
     LANGUAGES,
     LOCKFILES,
@@ -20,6 +24,7 @@ from gate_config import (
     Group,
     JsonObject,
     Report,
+    config_groups,
     dart_scan_includes_boundaries,
     repository_files,
 )
@@ -27,6 +32,7 @@ from generated_marks import generated_sources
 from hook_chain import is_own
 from project_files import (
     INSTALL_LOCKS,
+    SANDBOX_UV_TOOLS,
     dependency_free,
     missing_lock_error,
     read_project_file,
@@ -457,32 +463,26 @@ def retire_boundary_gate(root: Path, package: Group, changes: dict[str, str]) ->
 
 
 def adapt_boundaries(package: Group) -> None:
-    command = ["dart-decimate", "check", ".", "--boundary-violations", "--strict"]
-    if package.get("language") == "dart" and any(
-        dart_scan_includes_boundaries(gate) for gate in package["checks"]
-    ):
-        generated = [
-            {"name": name, "role": "boundaries", "command": command}
-            for name in ("import-boundaries", "lint:boundaries")
-        ]
-        package["checks"] = [
-            gate
-            for gate in package["checks"]
-            if {k: v for k, v in gate.items() if k != "parallel"} not in generated
-            or gate.get("parallel") not in (None, True)
-        ]
+    if package.get("language") != "dart":
         return
-    if package.get("language") == "dart" and not any(
-        gate.get("role") == "boundaries" for gate in package["checks"]
-    ):
-        package["checks"].append(
-            {
-                "name": "lint:boundaries",
-                "role": "boundaries",
-                "parallel": True,
-                "command": command,
-            }
-        )
+    from dart_boundaries import BOUNDARY_SCAN, boundary_gate
+
+    covered = any(dart_scan_includes_boundaries(gate) for gate in package["checks"])
+    names = ("import-boundaries", "lint:boundaries")
+    forms: list[Gate] = [boundary_gate(name) for name in names]
+    forms += [
+        {"name": n, "role": "boundaries", "command": BOUNDARY_SCAN} for n in names
+    ]
+    kept: list[Gate] = []
+    for gate in package["checks"]:
+        ours = {k: v for k, v in gate.items() if k != "parallel"} in forms
+        if not ours or gate.get("parallel") not in (None, True):
+            kept.append(gate)
+        elif not covered:
+            kept.append({**gate, **boundary_gate(gate["name"])})
+    package["checks"] = kept
+    if not covered and not any(gate.get("role") == "boundaries" for gate in kept):
+        kept.append({**boundary_gate("lint:boundaries"), "parallel": True})
 
 
 def workspace_members(directory: Path, language: str) -> list[str]:
@@ -716,17 +716,22 @@ def strict_scanner_flags(package: Group) -> None:
             gate["command"] = add_health(gate["command"])
         if required and required[0] not in invocation:
             gate["command"] = [*gate["command"], *required]
+        if invocation[0] == "fallow":
+            add_fallow_report(gate, invocation)
 
 
 def drop_unanchored_excludes(config: GateConfig) -> None:
     """Remove the folder-name excludes older templates gave security scans; the gate now skips only installed files."""
     stale = {"--exclude=.agents", "--exclude=.hooks"}
-    for gate in [
-        *config["shared"],
-        *(g for p in config["packages"] for g in p["checks"]),
-    ]:
+    for gate in (g for group in config_groups(config) for g in group["checks"]):
         if gate.get("role") == "security" and stale & set(gate["command"]):
             gate["command"] = [part for part in gate["command"] if part not in stale]
+
+
+def refresh_scanner_gates(config: GateConfig) -> None:
+    drop_unanchored_excludes(config)
+    for group in config_groups(config):
+        strict_scanner_flags(group)
 
 
 FLUTTER_TESTS = [
@@ -900,12 +905,15 @@ def python_interpreter(directory: Path, timeout: float) -> str:
     )
     environment = dict(os.environ)
     environment.pop("VIRTUAL_ENV", None)
+    environment = (
+        command_uv_env(command, environment, directory=directory) or environment
+    )
+    if SANDBOX_UV_TOOLS in environment:
+        from sandbox_uv_cache import probe_output
+
+        return probe_output(command, directory, environment, timeout).strip()
     return subprocess.check_output(
-        command,
-        cwd=directory,
-        text=True,
-        timeout=timeout,
-        env=command_uv_env(command, environment),
+        command, cwd=directory, text=True, timeout=timeout, env=environment
     ).strip()
 
 
@@ -921,13 +929,15 @@ def python_target(directory: Path, timeout: float) -> list[str]:
     ]
 
 
-def javascript_files(directory: Path, excluded: tuple[Path, ...] = ()) -> list[str]:
+def javascript_files(
+    directory: Path, excluded: tuple[Path, ...] = (), *, names: list[str] | None = None
+) -> list[str]:
     directory = directory.resolve()
     excluded = tuple(owner.resolve() for owner in excluded)
     extensions = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
     files = [
         str(path.relative_to(directory))
-        for path in repository_files(directory)
+        for path in repository_files(directory, names)
         if path.suffix in extensions
         and not any(path.is_relative_to(owner) for owner in excluded)
         and not {"node_modules", "vendor", ".hooks", ".agents"}
@@ -935,7 +945,7 @@ def javascript_files(directory: Path, excluded: tuple[Path, ...] = ()) -> list[s
     ]
     generated = generated_sources(directory, files)
     files = [name for name in files if name not in generated]
-    if not files and not excluded:
+    if not files and not excluded and names is None:
         raise ValueError("No JavaScript or TypeScript source files found")
     return files
 
