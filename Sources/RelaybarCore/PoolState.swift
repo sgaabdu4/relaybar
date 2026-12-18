@@ -184,6 +184,7 @@ public struct PoolState: Codable, Equatable, Sendable {
     public var keepOn = PoolKeepOn()
     public var linuxClients: [PoolLinuxClient] = []
     public var usageSourceAdded = false
+    public var t3SettingsCreated = false
     public var order: [String: [String]] = [:]
     public var orderMode = PoolOrderMode.automatic
     public var move: PoolMove?
@@ -206,6 +207,7 @@ public struct PoolState: Codable, Equatable, Sendable {
         keepOn = try values.decodeIfPresent(PoolKeepOn.self, forKey: .keepOn) ?? PoolKeepOn()
         linuxClients = try values.decodeIfPresent([PoolLinuxClient].self, forKey: .linuxClients) ?? []
         usageSourceAdded = try values.decodeIfPresent(Bool.self, forKey: .usageSourceAdded) ?? false
+        t3SettingsCreated = try values.decodeIfPresent(Bool.self, forKey: .t3SettingsCreated) ?? false
         order = try values.decodeIfPresent([String: [String]].self, forKey: .order) ?? [:]
         orderMode = (try? values.decodeIfPresent(PoolOrderMode.self, forKey: .orderMode)) ?? .automatic
         move = try? values.decodeIfPresent(PoolMove.self, forKey: .move)

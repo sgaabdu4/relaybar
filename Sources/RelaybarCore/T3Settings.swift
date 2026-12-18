@@ -50,6 +50,12 @@ public struct T3Settings {
         return root.values.allSatisfy { ($0 as? [String: Any])?.isEmpty == true || ($0 as? [Any])?.isEmpty == true }
     }
 
+    func removeIfEmpty() {
+        guard FileManager.default.fileExists(atPath: settings.path), holdsNothing() else { return }
+        PoolFile.remove(settings)
+        PoolFile.remove(settings.appendingPathExtension("relaybar-backup"))
+    }
+
     public func add(claude: Bool, name: String, hex: String, homePath: String) throws {
         var root = try read()
         var instances = instances(in: root)
