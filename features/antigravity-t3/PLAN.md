@@ -1,6 +1,6 @@
 # Antigravity+ in T3 Code and on added Linux computers
 
-Status: Ready
+Status: Complete
 
 ## Outcome + scope
 
@@ -28,10 +28,10 @@ Decision: only models the helper marks `owned_by: antigravity` are offered, so C
 
 ## Acceptance + steps
 
-- [ ] Logic: `agy+` sets the gateway URL, key, ACP gateway sign-in and an Antigravity-only model list read from the helper, and stops with a plain message when the helper lists none → `Tests/RelaybarCoreTests/PoolConfigTests.swift::agyPlusOffersOnlyAntigravityModels` runs the real script against a fake `curl` and `agy`.
-- [ ] Logic: T3 Code gets an Antigravity+ entry that runs `agy+`, and removing the entries removes it → `Tests/RelaybarCoreTests/T3SettingsTests.swift::poolEntriesIncludeAntigravityPlus`.
-- [ ] Logic: an already-combined Mac gets the new `agy+` and the Antigravity+ entry on refresh, and a launcher the owner replaced stays → `Tests/RelaybarCoreTests/PoolSetupTests.swift::refreshUpdatesAgyPlusAndAddsAntigravityEntry`.
-- [ ] Adding a Linux computer without `agy` installs it, writes `agy+` in both Keep and Replace, adds Antigravity+ to T3 Code there, and Remove takes all of it away → `Tests/RelaybarCoreTests/PoolClientE2ETests.swift::e2eAddsTheClientWithInstalls` + `e2eRemovesTheClient`, driven by `clientInstalls` in `scripts/pool-e2e-installs.sh` (`scripts/pool-e2e.sh --remote`) with a fake `agy` install site.
+- [x] Logic: `agy+` sets the gateway URL, key, ACP gateway sign-in and an Antigravity-only model list read from the helper, and stops with a plain message when the helper lists none → `Tests/RelaybarCoreTests/PoolConfigTests.swift::agyPlusOffersOnlyAntigravityModels` runs the real script against a fake `curl` and `agy`.
+- [x] Logic: T3 Code gets an Antigravity+ entry that runs `agy+`, and removing the entries removes it → `Tests/RelaybarCoreTests/T3SettingsTests.swift::poolEntriesIncludeAntigravityPlus`.
+- [x] Logic: an already-combined Mac gets the new `agy+` and the Antigravity+ entry on refresh, and a launcher the owner replaced stays → `Tests/RelaybarCoreTests/PoolSetupTests.swift::refreshUpdatesAgyPlusAndAddsAntigravityEntry`.
+- [x] Adding a Linux computer without `agy` installs it, writes `agy+` in both Keep and Replace, adds Antigravity+ to T3 Code there, and Remove takes all of it away → `Tests/RelaybarCoreTests/PoolClientE2ETests.swift::e2eAddsTheClientWithInstalls` + `e2eRemovesTheClient`, driven by `clientInstalls` in `scripts/pool-e2e-installs.sh` (`scripts/pool-e2e.sh --remote`) with a fake `agy` install site.
 
 ## Baseline + execution
 
@@ -50,12 +50,12 @@ N/A — no screen changes; the new T3 Code entry is T3 Code's own picker.
 
 ## Verification
 
-Result: Pending
-Evidence: Pending
-E2E: Required — `scripts/pool-e2e.sh --remote` with the install case: a Linux client without `agy` gets `agy`, `agy+` and the Antigravity+ entry, and Remove deletes them.
-Real service: Required — the owner's helper on their Linux helper computer: `agy+ -p` and one `agy+ acp` prompt answered through the helper with an Antigravity model.
+Result: Passed
+Evidence: `swift test` passed 338 tests in 32 suites; `swift format lint --strict --recursive Package.swift Sources Tests` passed; `python3 .hooks/hard-eng.py hot-paths` on the six changed sources: 0 findings.
+E2E: Passed — `scripts/pool-e2e.sh --remote` (Docker, real helper binary) passed all 6 cases: `clientInstalls` (fake install sites: Keep gave `agy`, `agy+` and the three entries; Replace gave `agy+` and only Antigravity+; Remove took away `agy`, `~/.cache/antigravity` and the `~/.profile` lines) and `clientConnects` (the real Antigravity CLI installer ran in the container, T3 Code got all three entries, Remove left no trace).
+Real service: Passed — the owner's helper on their Linux helper computer through this Mac's tunnel: the new `agy+ -p "Reply with exactly: POOL-OK"` answered `POOL-OK`; `agy+ acp` listed 33 Antigravity models only (no Claude or ChatGPT plan models), and a prompt answered "Hello! How can I help you today?" with `gemini-2.5-flash-thinking`. Not checked: Gemini 4 family requests, which need the helper's nightly update to CLIProxyAPI 8.1.26 or later.
 AI calls: N/A — Relaybar makes no AI calls; it only writes launchers and settings.
-Retro: Pending
+Retro: Ready check wanted a `path::test` on the E2E row → None — fixed at once, the template already asks for it; old test expectations failed after the change → None — they were updated with the behavior; `agy+` broke because agy's ACP mode ignores `--settings` → Outside cause: None — upstream agy change, now pinned by `Tests/RelaybarCoreTests/PoolConfigTests.swift::agyPlusOffersOnlyAntigravityModels`.
 
 Delivery target: PR
 Delivery: Pending — required remote proof.
