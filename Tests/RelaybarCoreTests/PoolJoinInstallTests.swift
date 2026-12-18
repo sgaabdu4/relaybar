@@ -1162,16 +1162,6 @@ extension PoolJoinTests {
         #expect(!foreign.commands.contains { remoteScript($0).contains("access-key") && $0.stdin != nil })
     }
 
-    @Test func refusesABlankT3SettingsFileBeforeChangingTheHost() async throws {
-        let recorder = Recorder()
-        clientHost(
-            recorder,
-            FakeClientHost(
-                probe: FakeClientHost.probe + "\nt3path:/home/sam/.local/bin/t3\nt3svc:yes", settings: "\n\(PoolJoin.blankSettings)\n"))
-        await #expect(throws: PoolClientError.t3Unreadable("laptop")) { _ = try await add(recorder) }
-        #expect(!onLaptop(recorder).contains { plainScript($0).contains("ssh-keygen -q -t ed25519") })
-    }
-
     @Test func addsEntriesToARunningT3CodeWithoutSettings() async throws {
         let recorder = Recorder()
         clientHost(recorder, FakeClientHost(probe: FakeClientHost.probe + "\nt3path:/home/sam/.local/bin/t3\nt3svc:yes\nt3secrets:new"))

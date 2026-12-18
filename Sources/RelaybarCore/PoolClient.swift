@@ -207,9 +207,10 @@ extension PoolJoin {
         var hasT3 = lines.contains("t3:yes")
         let facts = try hubFacts(hubRemote)
         let found = PoolClientProbe(lines: lines)
-        if hasT3 || (found.t3Running && found.t3Path != nil) { try withT3 { t3 in _ = try pullT3(remote, into: t3) } }
+        let t3Runs = found.t3Running && found.t3Path != nil
+        if hasT3 || t3Runs { try withT3 { t3 in _ = try pullT3(remote, into: t3) } }
         let installT3 = options.t3Channel != nil && found.t3Path == nil && !found.t3Running
-        let pairable = options.t3Channel != nil && (installT3 || (found.t3Running && found.t3Path != nil))
+        let pairable = options.t3Channel != nil && (installT3 || t3Runs)
         let replace = try await decideReplace(remote, lines: lines, hooks: hooks, progress: progress)
         let conflicts = lines.filter { !replace || ["cmdlink:.local", "cmdlink:.local/bin", "cmdlink:agy+", "foreign:agy+"].contains($0) }
         if let link = conflicts.first(where: { $0.hasPrefix("cmdlink:") }) {
@@ -219,7 +220,6 @@ extension PoolJoin {
         if let foreign = conflicts.first(where: { $0.hasPrefix("foreign:") }) {
             throw PoolFileError.notRelaybars("\(host):.local/bin/\(foreign.dropFirst(8))")
         }
-        let t3Runs = found.t3Running && found.t3Path != nil
         var stages: [PoolAddStage] = [.letIn]
         if !found.missing.isEmpty { stages.append(.tools) }
         if options.tailscale { stages.append(.tailscale) }
@@ -551,13 +551,8 @@ extension PoolJoin {
         return try body(T3Settings(home: folder))
     }
 
-    static let blankSettings = "relaybar:blank-settings"
-
     private static func pullT3(_ remote: PoolRemote, into t3: T3Settings, orEmpty: Bool = false) throws -> Bool {
-        let text = try remote.execute(
-            "f=\"\(t3Settings)\"; [ -f \"$f\" ] && cat \"$f\"; [ -f \"$f\" ] && ! grep -q '[^[:space:]]' \"$f\" && echo \(blankSettings); true"
-        )
-        if text.trimmingCharacters(in: .whitespacesAndNewlines) == blankSettings { throw PoolClientError.t3Unreadable(remote.host) }
+        let text = try remote.execute("f=\"\(t3Settings)\"; [ -f \"$f\" ] && cat \"$f\"; true")
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return orEmpty }
         try PoolFile.write(Data(text.utf8), to: t3.settings, secret: true, backup: false)
         do { try t3.validate() } catch { throw PoolClientError.t3Unreadable(remote.host) }
