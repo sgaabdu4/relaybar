@@ -132,9 +132,6 @@ struct PoolSetupTests {
         #expect((entry["config"] as? [String: String]) == ["binaryPath": harness.paths.antigravityLauncher.path])
         #expect(
             try FileManager.default.destinationOfSymbolicLink(atPath: harness.paths.antigravityLauncher.path) == harness.paths.agyPlus.path)
-        try JSONSerialization.data(withJSONObject: settings).write(to: harness.home.root.appendingPathComponent(t3Path))
-        try setup.refreshLaunchers()
-        #expect((try harness.home.json(t3Path)["providerInstances"] as? [String: Any])?["antigravity_all_accounts"] == nil)
         try Data("mine\n".utf8).write(to: harness.paths.agyPlus)
         try setup.refreshLaunchers()
         #expect(try String(contentsOf: harness.paths.agyPlus, encoding: .utf8) == "mine\n")
