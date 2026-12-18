@@ -52,6 +52,8 @@ public struct PoolLinuxClient: Codable, Equatable, Sendable {
     public var claudeInstalled = false
     public var codexInstalled = false
     public var codexProfile = false
+    public var antigravityInstalled = false
+    public var antigravityProfile = false
     public var codexFolder = false
     public var t3Installed = false
     public var t3Service = false
@@ -86,6 +88,8 @@ public struct PoolLinuxClient: Codable, Equatable, Sendable {
         claudeInstalled = try values.decodeIfPresent(Bool.self, forKey: .claudeInstalled) ?? false
         codexInstalled = try values.decodeIfPresent(Bool.self, forKey: .codexInstalled) ?? false
         codexProfile = try values.decodeIfPresent(Bool.self, forKey: .codexProfile) ?? false
+        antigravityInstalled = try values.decodeIfPresent(Bool.self, forKey: .antigravityInstalled) ?? false
+        antigravityProfile = try values.decodeIfPresent(Bool.self, forKey: .antigravityProfile) ?? false
         codexFolder = try values.decodeIfPresent(Bool.self, forKey: .codexFolder) ?? false
         t3Installed = try values.decodeIfPresent(Bool.self, forKey: .t3Installed) ?? false
         t3Service = try values.decodeIfPresent(Bool.self, forKey: .t3Service) ?? false

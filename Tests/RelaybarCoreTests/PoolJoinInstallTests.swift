@@ -69,10 +69,29 @@ extension PoolJoinTests {
         clientHost(none)
         let nothing = try await add(none)
         #expect(installs(none).isEmpty)
-        #expect(!nothing.claudeInstalled && !nothing.codexInstalled)
+        #expect(!nothing.claudeInstalled && !nothing.codexInstalled && !nothing.antigravityInstalled)
         let probe = try #require(onLaptop(none).map(plainScript).first { $0.contains("for d in") })
+        #expect(probe.contains("for t in claude codex agy; do"))
         #expect(probe.contains("command -v $t"))
         #expect(probe.contains("need:$t"))
+        #expect(probe.contains("grep -qx '# Added by Antigravity CLI installer' \"$HOME/$f\" 2>/dev/null && echo profile:agy"))
+
+        let agy = Recorder()
+        clientHost(agy, FakeClientHost(probe: FakeClientHost.probe + "\nneed:agy"))
+        let antigravity = try await add(agy)
+        let agyInstall = try #require(installs(agy).first)
+        #expect(installs(agy).count == 1)
+        #expect(agyInstall.contains("curl -fsSL 'https://antigravity.google/cli/install.sh' -o \"$f\" && bash \"$f\""))
+        #expect(agyInstall.contains("[ -x \"$HOME/.local/bin/agy\" ]"))
+        #expect(antigravity.antigravityInstalled && antigravity.antigravityProfile && !antigravity.claudeInstalled)
+        let launcher = try #require(onLaptop(agy).first { remoteScript($0).contains(".local/bin/agy+\"") && $0.stdin != nil })
+        #expect(String(decoding: launcher.stdin ?? Data(), as: UTF8.self).contains("exec \"$HOME/.local/bin/agy\" \"$@\""))
+        let removal = PoolJoin.removeInstalls(antigravity).joined(separator: "; ")
+        #expect(removal.contains("rm -f \"$HOME/.local/bin/agy\"; rm -rf \"$HOME/.cache/antigravity\""))
+        #expect(removal.contains("$0 == \"# Added by Antigravity CLI installer\" { skip = 1; next }"))
+        var kept = antigravity
+        kept.antigravityProfile = false
+        #expect(!PoolJoin.removeInstalls(kept).joined().contains("Antigravity CLI installer"))
     }
 
     @Test func plansOnlyTheStepsThatApply() async throws {
@@ -483,7 +502,10 @@ extension PoolJoinTests {
         #expect(waiting.contains("echo notready"))
         let pushed = try #require(onLaptop(recorder).first { remoteScript($0).contains("relaybar-new") })
         let settings = try #require(try JSONSerialization.jsonObject(with: pushed.stdin ?? Data()) as? [String: Any])
-        #expect((settings["providerInstances"] as? [String: Any])?.keys.sorted() == ["claudeAgent_all_accounts", "codex_all_accounts"])
+        #expect(
+            (settings["providerInstances"] as? [String: Any])?.keys.sorted() == [
+                "antigravity_all_accounts", "claudeAgent_all_accounts", "codex_all_accounts",
+            ])
         #expect(plainScript(pushed).contains("if [ -e \"$f\" ]; then"))
         #expect(client.t3Entries)
         #expect(!client.t3SecretsFolder)
@@ -1086,6 +1108,31 @@ extension PoolJoinTests {
             host: "laptop", hub: "homebox", accessKey: secrets.accessKey, hooks: hooks,
             run: fileBacked(FakeClientHost(probe: probe), home: home).runner
         ).client
+    }
+
+    @Test func replaceStillGivesAgyPlusAndAntigravityPlus() async throws {
+        let home = try Fixture()
+        try seedLogins(home)
+        let host = FakeClientHost(probe: "new:.config/relaybar\nlinger:off\nlogin:claude\nlogin:codex\nt3:yes", settings: t3File)
+        let recorder = fileBacked(host, home: home)
+        var hooks = AddLog().hooks
+        hooks.replaceLogins = { _ in true }
+        let result = try await PoolJoin.linuxClient(
+            host: "laptop", hub: "homebox", accessKey: secrets.accessKey, options: PoolAddOptions(t3Channel: nil), hooks: hooks,
+            run: recorder.runner)
+        #expect(result.replaced && result.client.t3Entries && !result.client.t3DefaultSet)
+        let launcher = try #require(onLaptop(recorder).first { remoteScript($0).contains(".local/bin/agy+\"") && $0.stdin != nil })
+        let agyPlus = String(decoding: launcher.stdin ?? Data(), as: UTF8.self)
+        #expect(agyPlus.contains("AGY_LLM_GATEWAY_URL=") && agyPlus.contains("cat \"$HOME/.config/relaybar/access-key\""))
+        #expect(!onLaptop(recorder).map(plainScript).contains { $0.contains(".local/bin/claude+") || $0.contains(".local/bin/codex+") })
+        let pushed = try #require(
+            onLaptop(recorder).first {
+                remoteScript($0).contains("relaybar-new") && remoteScript($0).contains(".t3/userdata/settings.json")
+            })
+        let settings = try #require(try JSONSerialization.jsonObject(with: pushed.stdin ?? Data()) as? [String: Any])
+        let instances = try #require(settings["providerInstances"] as? [String: [String: Any]])
+        #expect(instances.keys.sorted() == ["antigravity_all_accounts"])
+        #expect((instances["antigravity_all_accounts"]?["config"] as? [String: String]) == ["binaryPath": "/home/sam/.local/bin/agy+"])
     }
 
     @Test func asksWhenThereIsAnotherSetup() async throws {

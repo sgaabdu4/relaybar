@@ -104,11 +104,12 @@ public struct T3Settings {
 
     public static let claudePoolID = "claudeAgent_all_accounts"
     public static let codexPoolID = "codex_all_accounts"
+    public static let antigravityPoolID = "antigravity_all_accounts"
     public static let usageSourceID = "relaybar"
     private static let tokenVariable = "ANTHROPIC_AUTH_TOKEN"
 
     public func addPoolEntries(
-        accessKey: String, hex: String, claudeBinary: String? = nil, codexBinary: String? = nil
+        accessKey: String, hex: String, claudeBinary: String? = nil, codexBinary: String? = nil, antigravityBinary: String? = nil
     ) throws {
         var root = try read()
         try writeSecret(
@@ -126,8 +127,25 @@ public struct T3Settings {
             "driver": "codex", "displayName": Pool.codexName, "accentColor": hex, "enabled": true,
             "config": Self.config(binaryPath: codexBinary),
         ]
+        if let antigravityBinary { instances[Self.antigravityPoolID] = Self.antigravityEntry(hex: hex, binary: antigravityBinary) }
         root["providerInstances"] = instances
         try write(root)
+    }
+
+    public func addAntigravityEntry(hex: String, binary: String) throws {
+        var root = try read()
+        var instances = instances(in: root)
+        guard instances[Self.antigravityPoolID] == nil else { return }
+        instances[Self.antigravityPoolID] = Self.antigravityEntry(hex: hex, binary: binary)
+        root["providerInstances"] = instances
+        try write(root)
+    }
+
+    private static func antigravityEntry(hex: String, binary: String) -> [String: Any] {
+        [
+            "driver": "antigravity", "displayName": Pool.antigravityName, "accentColor": hex, "enabled": true,
+            "config": config(binaryPath: binary),
+        ]
     }
 
     private static func config(binaryPath: String?) -> [String: String] {
@@ -135,7 +153,7 @@ public struct T3Settings {
     }
 
     public func removePoolEntries() throws {
-        try remove(matching: { [Self.claudePoolID, Self.codexPoolID].contains($0.key) })
+        try remove(matching: { [Self.claudePoolID, Self.codexPoolID, Self.antigravityPoolID].contains($0.key) })
         try? FileManager.default.removeItem(
             at: secretFile("provider-env-\(Self.encode(Self.claudePoolID))-\(Self.encode(Self.tokenVariable))"))
     }

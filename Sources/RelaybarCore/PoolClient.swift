@@ -221,6 +221,8 @@ extension PoolJoin {
                 throw PoolFileError.notRelaybars("\(host):.local/bin/\(foreign.dropFirst(8))")
             }
         }
+        let writesAgyPlus =
+            !replace || ["cmdlink:.local", "cmdlink:.local/bin", "cmdlink:agy+", "foreign:agy+"].allSatisfy { !lines.contains($0) }
         var stages: [PoolAddStage] = [.letIn]
         if !found.missing.isEmpty { stages.append(.tools) }
         if options.tailscale { stages.append(.tailscale) }
@@ -262,10 +264,10 @@ extension PoolJoin {
             checkpoint(client)
             report(.letIn, .done)
 
-            var local = Set(["claude", "codex"].filter(found.inLocalBin))
+            var local = Set(PoolClientProbe.tools.filter(found.inLocalBin))
             func binary(_ tool: String) -> String? { local.contains(tool) ? "$HOME/.local/bin/\(tool)" : elsewhere[tool] }
             var elsewhere = Dictionary(
-                uniqueKeysWithValues: ["claude", "codex"].compactMap { tool in found.fullPath(tool).map { (tool, $0) } })
+                uniqueKeysWithValues: PoolClientProbe.tools.compactMap { tool in found.fullPath(tool).map { (tool, $0) } })
             if !found.missing.isEmpty {
                 report(.tools, .working)
                 for tool in found.missing {
@@ -274,6 +276,12 @@ extension PoolJoin {
                         client.claudeInstalled = true
                         checkpoint(client)
                         try install(remote, site: .claude, interpreter: "bash", tool: "claude", name: "Claude Code")
+                    } else if tool == "agy" {
+                        progress("Installing the Antigravity CLI on \(host)")
+                        client.antigravityInstalled = true
+                        client.antigravityProfile = !found.has("profile:agy")
+                        checkpoint(client)
+                        try install(remote, site: .antigravity, interpreter: "bash", tool: "agy", name: "the Antigravity CLI")
                     } else {
                         progress("Installing Codex on \(host)")
                         client.codexInstalled = true
@@ -309,27 +317,30 @@ extension PoolJoin {
             progress(replace ? "Saving the key on \(host)" : "Setting up claude+, codex+ and agy+ on \(host)")
             let keyFile = "\(clientConfig)/access-key"
             try remote.execute("umask 077; cat > \"\(keyFile)\"", stdin: Data(accessKey.utf8))
+            var launchers: [(String, String)] = []
             if !replace {
-                let checked = try remote.execute(
-                    "if [ -L \"$HOME/.local\" ] || [ -L \"$HOME/.local/bin\" ]; then echo link; else mkdir -p \"$HOME/.local/bin\"; fi")
-                if checked.split(whereSeparator: \.isNewline).contains("link") {
-                    throw PoolFileError.link("\(host):.local/bin")
-                }
-                let launchers = [
+                launchers = [
                     ("claude+", PoolConfig.claudePlus(keyCommand: "cat \"\(keyFile)\"", binary: binary("claude"))),
                     (
                         "codex+",
                         PoolConfig.codexPlus(keyCommand: ["/bin/cat", home + "/.config/relaybar/access-key"], binary: binary("codex"))
                     ),
-                    ("agy+", PoolConfig.agyPlus(keyCommand: "cat \"\(keyFile)\"")),
                 ]
-                for (name, text) in launchers {
-                    let written = try remote.execute(
-                        "p=\"$HOME/.local/bin/\(name)\"; if [ -L \"$HOME/.local\" ] || [ -L \"$HOME/.local/bin\" ] || [ -L \"$p\" ]; then echo link; else cat > \"$p\" && chmod 755 \"$p\"; fi",
-                        stdin: Data(text.utf8))
-                    if written.split(whereSeparator: \.isNewline).contains("link") {
-                        throw PoolFileError.link("\(host):.local/bin/\(name)")
-                    }
+            }
+            if writesAgyPlus { launchers.append(("agy+", PoolConfig.agyPlus(keyCommand: "cat \"\(keyFile)\"", binary: binary("agy")))) }
+            if !launchers.isEmpty {
+                let checked = try remote.execute(
+                    "if [ -L \"$HOME/.local\" ] || [ -L \"$HOME/.local/bin\" ]; then echo link; else mkdir -p \"$HOME/.local/bin\"; fi")
+                if checked.split(whereSeparator: \.isNewline).contains("link") {
+                    throw PoolFileError.link("\(host):.local/bin")
+                }
+            }
+            for (name, text) in launchers {
+                let written = try remote.execute(
+                    "p=\"$HOME/.local/bin/\(name)\"; if [ -L \"$HOME/.local\" ] || [ -L \"$HOME/.local/bin\" ] || [ -L \"$p\" ]; then echo link; else cat > \"$p\" && chmod 755 \"$p\"; fi",
+                    stdin: Data(text.utf8))
+                if written.split(whereSeparator: \.isNewline).contains("link") {
+                    throw PoolFileError.link("\(host):.local/bin/\(name)")
                 }
             }
             let unit = try PoolTunnel.linuxUnit(
@@ -375,12 +386,12 @@ extension PoolJoin {
                 try waitForT3(remote)
                 hasT3 = true
             }
-            if hasT3, !replace {
+            if hasT3, !replace || writesAgyPlus {
                 progress("Adding the entries to T3 Code on \(host)")
                 try addT3Entries(
                     remote, home: home, accessKey: accessKey, client: &client, checkpoint: checkpoint,
                     claudeBinary: local.contains("claude") ? home + "/.local/bin/claude" : elsewhere["claude"],
-                    codexBinary: home + "/.local/bin/codex+", orEmpty: installT3,
+                    codexBinary: home + "/.local/bin/codex+", antigravityOnly: replace, orEmpty: installT3,
                     model: options.t3Model)
             }
             if installT3 {
@@ -563,17 +574,23 @@ extension PoolJoin {
 
     private static func addT3Entries(
         _ remote: PoolRemote, home: String, accessKey: String, client: inout PoolLinuxClient, checkpoint: (PoolLinuxClient?) -> Void,
-        claudeBinary: String?, codexBinary: String?, orEmpty: Bool, model: String?
+        claudeBinary: String?, codexBinary: String?, antigravityOnly: Bool, orEmpty: Bool, model: String?
     ) throws {
         try withT3 { t3 in
             guard try pullT3(remote, into: t3, orEmpty: orEmpty) else { return }
             client.t3Entries = true
             checkpoint(client)
-            try t3.addPoolEntries(
-                accessKey: accessKey, hex: PoolSetup.combinedColor, claudeBinary: claudeBinary, codexBinary: codexBinary)
-            if case .set(let previous) = try t3.setPoolDefault(fallbackModel: model) {
-                client.t3DefaultSet = true
-                client.previousSelection = previous
+            let antigravity = home + "/.local/bin/agy+"
+            if antigravityOnly {
+                try t3.addAntigravityEntry(hex: PoolSetup.combinedColor, binary: antigravity)
+            } else {
+                try t3.addPoolEntries(
+                    accessKey: accessKey, hex: PoolSetup.combinedColor, claudeBinary: claudeBinary, codexBinary: codexBinary,
+                    antigravityBinary: antigravity)
+                if case .set(let previous) = try t3.setPoolDefault(fallbackModel: model) {
+                    client.t3DefaultSet = true
+                    client.previousSelection = previous
+                }
             }
             let folder = t3.secretFile("x").deletingLastPathComponent()
             let files = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".bin") }.sorted()

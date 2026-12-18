@@ -12,6 +12,7 @@ public enum Pool {
     public static let tunnelLabel = "com.relaybar.helper-tunnel"
     public static let claudeName = "Claude+"
     public static let codexName = "Codex+"
+    public static let antigravityName = "Antigravity+"
     public static let usageSourceLabel = "All accounts"
     public static func overriddenURL(_ variable: String) -> String? {
         guard let value = ProcessInfo.processInfo.environment[variable], value.hasPrefix("https://") || value.hasPrefix("file:///"),

@@ -4,12 +4,14 @@ public enum PoolInstallSite: String, CaseIterable, Sendable {
     case claude
     case codex
     case t3
+    case antigravity
 
     public var address: String {
         switch self {
         case .claude: "https://claude.ai/install.sh"
         case .codex: "https://chatgpt.com/codex/install.sh"
         case .t3: "https://t3.codes/install.sh"
+        case .antigravity: "https://antigravity.google/cli/install.sh"
         }
     }
 
@@ -114,7 +116,9 @@ struct PoolClientProbe {
 
     func has(_ line: String) -> Bool { lines.contains(line) }
 
-    var missing: [String] { ["claude", "codex"].filter { has("need:\($0)") } }
+    var missing: [String] { Self.tools.filter { has("need:\($0)") } }
+
+    static let tools = ["claude", "codex", "agy"]
 
     func inLocalBin(_ tool: String) -> Bool { has("bin:\(tool)") }
 
@@ -144,7 +148,7 @@ public enum PoolT3RelinkResult: Equatable, Sendable {
 
 extension PoolJoin {
     static let probeTools =
-        "for t in claude codex; do p=$(PATH=\"$HOME/.local/bin:$PATH\" command -v $t 2>/dev/null); "
+        "for t in claude codex agy; do p=$(PATH=\"$HOME/.local/bin:$PATH\" command -v $t 2>/dev/null); "
         + "[ -n \"$p\" ] || p=$(\"${SHELL:-sh}\" -lc \"command -v $t\" </dev/null 2>/dev/null | grep '^/' | tail -n 1); "
         + "if [ -z \"$p\" ]; then echo need:$t; elif [ \"$p\" = \"$HOME/.local/bin/$t\" ]; then echo bin:$t; elif [ -x \"$p\" ]; then echo path:$t:$p; fi; done; "
         + "p=$(PATH=\"$HOME/.local/bin:$PATH\" command -v t3 2>/dev/null); "
@@ -152,7 +156,8 @@ extension PoolJoin {
         + "[ -x \"$p\" ] && echo t3path:$p; "
         + "systemctl --user is-active --quiet t3code.service 2>/dev/null && echo t3svc:yes; "
         + "systemctl --user show t3code.service -p ExecStart 2>/dev/null | sed -n 's/^ExecStart={ path=\\([^ ;]*\\) ;.*/t3exec:\\1/p'; "
-        + "for f in .profile .bashrc .zshrc .zprofile; do grep -q '>>> Codex installer >>>' \"$HOME/$f\" 2>/dev/null && echo profile:codex; done; "
+        + "for f in .profile .bashrc .zshrc .zprofile; do grep -q '>>> Codex installer >>>' \"$HOME/$f\" 2>/dev/null && echo profile:codex; "
+        + "grep -qx '\(antigravityMarker)' \"$HOME/$f\" 2>/dev/null && echo profile:agy; done; "
         + "[ -e \"$HOME/.codex\" ] || echo codexdir:new; "
         + PoolReplace.probe
 
@@ -398,8 +403,19 @@ extension PoolJoin {
                         + "&& cat \"$t\" > \"$f\"; rm -f \"$t\"; fi; done")
             }
         }
+        if client.antigravityInstalled {
+            steps.append("rm -f \"$HOME/.local/bin/agy\"; rm -rf \"$HOME/.cache/antigravity\"")
+            if client.antigravityProfile {
+                steps.append(
+                    "for n in .profile .bashrc .zshrc .zprofile; do f=\"$HOME/$n\"; if [ -f \"$f\" ] && [ ! -L \"$f\" ] && grep -qx '\(antigravityMarker)' \"$f\"; then "
+                        + "t=$(mktemp) && awk 'skip { skip = 0; if ($0 ~ /^export PATH=/) next } $0 == \"\(antigravityMarker)\" { skip = 1; next } { print }' \"$f\" > \"$t\" "
+                        + "&& cat \"$t\" > \"$f\"; rm -f \"$t\"; fi; done")
+            }
+        }
         return steps
     }
+
+    static let antigravityMarker = "# Added by Antigravity CLI installer"
 
     static func removeT3(_ remote: PoolRemote, client: PoolLinuxClient) throws {
         var steps: [String] = []
@@ -421,8 +437,11 @@ extension PoolJoin {
     }
 
     public static func removalNote(_ client: PoolLinuxClient) -> String {
-        let goes = [(client.t3Installed, "T3 Code"), (client.claudeInstalled, "Claude Code"), (client.codexInstalled, "Codex")]
-            .filter(\.0).map(\.1)
+        let goes = [
+            (client.t3Installed, "T3 Code"), (client.claudeInstalled, "Claude Code"), (client.codexInstalled, "Codex"),
+            (client.antigravityInstalled, "the Antigravity CLI"),
+        ]
+        .filter(\.0).map(\.1)
         let stays = [(client.t3Installed, "Your chats"), (client.tailscaleInstalled, "Tailscale")].filter(\.0).map(\.1)
         var parts: [String] = []
         if !client.kept.isEmpty { parts.append("Relaybar puts back the Claude Code and Codex logins and settings it set aside.") }
