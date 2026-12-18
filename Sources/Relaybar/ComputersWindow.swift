@@ -297,7 +297,7 @@ private final class CardView: NSView {
         self.ghost = ghost
         super.init(frame: frame)
         wantsLayer = true
-        let icon = NSImageView(frame: NSRect(x: 12, y: (frame.height - 24) / 2, width: 24, height: 24))
+        let icon = NSImageView(frame: NSRect(x: 12, y: ghost ? (frame.height - 24) / 2 : 12, width: 24, height: 24))
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         icon.contentTintColor = ghost ? .labelColor : .secondaryLabelColor
         addSubview(icon)
