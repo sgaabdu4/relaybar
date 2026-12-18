@@ -223,7 +223,7 @@ final class ComputersMap: NSView {
             let card = CardView(frame: frame, symbol: info.host == nil ? "laptopcomputer" : "server.rack", ghost: false)
             card.add(
                 title: name, status: info.status.text, problem: info.status.isProblem,
-                hint: info.status == .t3LinkExpired && info.canLinkT3 ? "Click to re-link" : nil)
+                hint: info.status == .t3LinkExpired && info.canLinkT3 ? "Click for Re-link" : nil)
             if let host = info.host {
                 var items: [(String, Selector, String?)] = []
                 if info.canLinkT3 {
@@ -297,7 +297,7 @@ private final class CardView: NSView {
         self.ghost = ghost
         super.init(frame: frame)
         wantsLayer = true
-        let icon = NSImageView(frame: NSRect(x: 12, y: ghost ? (frame.height - 24) / 2 : 12, width: 24, height: 24))
+        let icon = NSImageView(frame: NSRect(x: 12, y: ghost ? (frame.height - 24) / 2 : 17, width: 24, height: 24))
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         icon.contentTintColor = ghost ? .labelColor : .secondaryLabelColor
         addSubview(icon)
