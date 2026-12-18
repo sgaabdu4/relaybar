@@ -119,13 +119,64 @@ struct PoolConfigTests {
         #expect(linux.contains("model_providers.relaybar.auth.args=[\"/home/sam/.config/relaybar/access-key\"]"))
         #expect(linux.contains("exec \"/home/sam/.local/bin/codex\" -c"))
         #expect(!linux.contains("fixture-key"))
+    }
 
-        let agyScript = PoolConfig.agyPlus(keyCommand: "echo fixture-key")
-        #expect(agyScript.contains("GOOGLE_GEMINI_BASE_URL=\"http://127.0.0.1:8317\""))
-        #expect(agyScript.contains("GEMINI_API_KEY=\"$key\""))
-        #expect(agyScript.contains("--settings '{\"modelProvider\":\"gemini\"}'"))
-        let agyDefault = PoolConfig.agyPlus()
-        #expect(agyDefault.contains("key=$(/usr/bin/security find-generic-password -s \"Relaybar access key\" -w)"))
+    private func runAgyPlus(models: String) throws -> (status: Int32, output: [String], error: String, curl: String) {
+        let home = try Fixture()
+        try home.write("fixtures/models.json", models)
+        try home.write(
+            "bin/agy",
+            "#!/bin/sh\nfor v in AGY_LLM_GATEWAY_URL AGY_LLM_GATEWAY_API_KEY AGY_LLM_GATEWAY_MODELS AGY_ACP_ENABLE_GATEWAY_AUTH; do "
+                + "eval \"echo $v=\\${$v-unset}\"; done\nfor a in \"$@\"; do echo \"ARG=$a\"; done\n")
+        try home.write(
+            "bin/curl", "#!/bin/sh\ncat > \"$HOME/curl.log\"\necho \"$@\" >> \"$HOME/curl.log\"\ncat \"$HOME/fixtures/models.json\"\n")
+        try home.write("bin/agy+", PoolConfig.agyPlus(keyCommand: "echo fixture-key"))
+        for name in ["agy", "agy+", "curl"] {
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o755], ofItemAtPath: home.root.appendingPathComponent("bin/\(name)").path)
+        }
+        let process = Process()
+        process.executableURL = home.root.appendingPathComponent("bin/agy+")
+        process.arguments = ["acp", "--gemini-dir", "/t3/dir"]
+        process.environment = ["PATH": home.root.appendingPathComponent("bin").path + ":/usr/bin:/bin", "HOME": home.root.path]
+        let output = Pipe()
+        let error = Pipe()
+        process.standardOutput = output
+        process.standardError = error
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        let errorData = error.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let curl = (try? String(contentsOf: home.root.appendingPathComponent("curl.log"), encoding: .utf8)) ?? ""
+        return (
+            process.terminationStatus, String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init),
+            String(decoding: errorData, as: UTF8.self), curl
+        )
+    }
+
+    @Test func agyPlusOffersOnlyAntigravityModels() throws {
+        let run = try runAgyPlus(
+            models: #"{"data":[{"id":"gpt-6-sol","owned_by":"openai"},{"created":1,"id":"gemini-4-neon","owned_by":"antigravity"},"#
+                + #"{"id":"claude-opus-5-5","owned_by":"anthropic"},{"id": "gemini-4-carbon-low", "owned_by": "antigravity"}]}"#)
+        #expect(run.status == 0)
+        #expect(
+            run.output == [
+                "AGY_LLM_GATEWAY_URL=http://127.0.0.1:8317", "AGY_LLM_GATEWAY_API_KEY=fixture-key",
+                "AGY_LLM_GATEWAY_MODELS=gemini-4-neon,gemini-4-carbon-low", "AGY_ACP_ENABLE_GATEWAY_AUTH=true", "ARG=acp",
+                "ARG=--gemini-dir", "ARG=/t3/dir",
+            ])
+        #expect(run.curl.contains("header = \"Authorization: Bearer fixture-key\""))
+        let curlArguments = run.curl.split(separator: "\n").last.map(String.init) ?? ""
+        #expect(curlArguments.hasSuffix("-K - http://127.0.0.1:8317/v1/models"))
+        #expect(!curlArguments.contains("fixture-key"))
+
+        let none = try runAgyPlus(models: #"{"data":[{"id":"claude-opus-5-5","owned_by":"anthropic"}]}"#)
+        #expect(none.status == 1)
+        #expect(none.output.isEmpty)
+        #expect(none.error.contains("Relaybar found no Antigravity models in the combined accounts."))
+
+        #expect(PoolConfig.agyPlus().contains("key=$(/usr/bin/security find-generic-password -s \"Relaybar access key\" -w)"))
+        #expect(PoolConfig.agyPlus(binary: "/home/sam/.local/bin/agy").contains("exec \"/home/sam/.local/bin/agy\" \"$@\""))
     }
 
     private func runCodexPlus(

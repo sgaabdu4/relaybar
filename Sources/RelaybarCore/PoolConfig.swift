@@ -153,9 +153,22 @@ public enum PoolConfig {
     public static func agyPlus(keyCommand: String? = nil, binary: String? = nil) -> String {
         let read = keyCommand ?? "/usr/bin/security find-generic-password -s \"\(Pool.accessService)\" -w"
         let program = binary.map { "\"\($0)\"" } ?? "agy"
-        return "#!/bin/sh\n# \(PoolFile.marker).\n"
-            + "key=$(\(read)) || { echo \"Relaybar could not read its access key.\" >&2; exit 1; }\n"
-            + "GOOGLE_GEMINI_BASE_URL=\"http://127.0.0.1:\(Pool.port)\" GEMINI_API_KEY=\"$key\" exec \(program) --settings '{\"modelProvider\":\"gemini\"}' \"$@\"\n"
+        let base = Pool.base.absoluteString
+        return """
+            #!/bin/sh
+            # \(PoolFile.marker).
+            key=$(\(read)) || { echo "Relaybar could not read its access key." >&2; exit 1; }
+            models=$(printf 'header = "Authorization: Bearer %s"\\n' "$key" | curl -sf --max-time 10 -K - "\(base)/v1/models" |
+              tr '{' '\\n' | grep '"owned_by": *"antigravity"' | sed -n 's/.*"id": *"\\([^"]*\\)".*/\\1/p' | paste -sd, -)
+            if [ -z "$models" ]; then
+              echo "Relaybar found no Antigravity models in the combined accounts. Check that the helper runs and has an Antigravity account." >&2
+              exit 1
+            fi
+            PATH="$HOME/.local/bin:$PATH"
+            export AGY_LLM_GATEWAY_URL="\(base)" AGY_LLM_GATEWAY_API_KEY="$key" AGY_LLM_GATEWAY_MODELS="$models" AGY_ACP_ENABLE_GATEWAY_AUTH=true
+            exec \(program) "$@"
+
+            """
     }
 
     static func escape(_ value: String) -> String {

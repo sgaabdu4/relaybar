@@ -909,7 +909,7 @@ EOF
 import json, sys
 data = json.load(open(sys.argv[1]))
 ids = sorted(data.get("providerInstances", {}))
-if ids != ["claudeAgent_all_accounts", "codex_all_accounts"]:
+if ids != ["antigravity_all_accounts", "claudeAgent_all_accounts", "codex_all_accounts"]:
     sys.exit("entries: %s" % ids)
 if data["defaultModelSelection"]["instanceId"] != "claudeAgent_all_accounts":
     sys.exit("default not switched")
@@ -923,7 +923,7 @@ if "usageLimitSources" in data:
 
   swiftStep remove e2eRemovesTheClient
 
-  out="$(clientRemote "find $homeDir -iname '*relaybar*' -not -name '*.relaybar-backup' 2> /dev/null; ls -A $homeDir/.local/bin/claude+ $homeDir/.local/bin/codex+ $homeDir/.t3/userdata/secrets 2> /dev/null; systemctl --user is-active relaybar-tunnel.service; true")"
+  out="$(clientRemote "find $homeDir -iname '*relaybar*' -not -name '*.relaybar-backup' 2> /dev/null; ls -A $homeDir/.local/bin/claude+ $homeDir/.local/bin/codex+ $homeDir/.local/bin/agy+ $homeDir/.local/bin/agy $homeDir/.t3/userdata/secrets 2> /dev/null; systemctl --user is-active relaybar-tunnel.service; true")"
   [ "$out" = "inactive" ] || [ "$out" = "unknown" ] || fail "the client still has Relaybar files or an active tunnel: $out"
   clientRemote "cat $homeDir/.t3/userdata/settings.json" > "$work/settings-restored.json"
   python3 -I -c '
@@ -932,7 +932,7 @@ sys.exit(0 if json.load(open(sys.argv[1])) == json.load(open(sys.argv[2])) else 
 ' "$work/settings-restored.json" "$work/settings-before.json" || fail "the client T3 Code settings were not put back"
   [ "$(clientRemote 'curl -s -o /dev/null -w "%{http_code}" --max-time 3 http://127.0.0.1:8317/v1/models; true')" = 000 ] || fail "port 8317 still answers on the client"
   [ "$(remote "cat $homeDir/.ssh/authorized_keys")" = "$keysBefore" ] || fail "the hub authorized_keys is not as it was before the computer was added"
-  echo "  the client key was refused a command, another port and a listening port (Unix socket listener result ${unixForward:-unknown}: 124 means OpenSSH allows it), the client tunnel answered 401 then 200, T3 Code got both entries and no usage source, and removal left no trace"
+  echo "  the client key was refused a command, another port and a listening port (Unix socket listener result ${unixForward:-unknown}: 124 means OpenSSH allows it), the client tunnel answered 401 then 200, T3 Code got all three entries and no usage source, and removal left no trace"
 }
 
 tunnelLoop() {

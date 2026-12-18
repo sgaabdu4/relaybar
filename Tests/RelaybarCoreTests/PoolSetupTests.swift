@@ -112,6 +112,29 @@ struct PoolSetupTests {
         #expect(try String(contentsOf: harness.paths.codexPlus, encoding: .utf8) == "mine\n")
     }
 
+    @Test func refreshUpdatesAgyPlusAndAddsAntigravityEntry() async throws {
+        let harness = try seeded()
+        helperLifecycle(harness)
+        let setup = PoolSetup(env: harness.env())
+        try await setup.combineOnThisMac()
+        var settings = try harness.home.json(t3Path)
+        var instances = try #require(settings["providerInstances"] as? [String: Any])
+        #expect(instances.keys.sorted() == ["antigravity_all_accounts", "claudeAgent_all_accounts", "codex_all_accounts"])
+        instances["antigravity_all_accounts"] = nil
+        settings["providerInstances"] = instances
+        try JSONSerialization.data(withJSONObject: settings).write(to: harness.home.root.appendingPathComponent(t3Path))
+        let old = "#!/bin/sh\n# \(PoolFile.marker).\nexec agy --settings '{\"modelProvider\":\"gemini\"}' \"$@\"\n"
+        try PoolFile.writeOwned(old, to: harness.paths.agyPlus, executable: true)
+        try setup.refreshLaunchers()
+        #expect(try String(contentsOf: harness.paths.agyPlus, encoding: .utf8) == PoolConfig.agyPlus())
+        let entry = try #require(
+            (try harness.home.json(t3Path)["providerInstances"] as? [String: [String: Any]])?["antigravity_all_accounts"])
+        #expect((entry["config"] as? [String: String]) == ["binaryPath": harness.paths.agyPlus.path])
+        try Data("mine\n".utf8).write(to: harness.paths.agyPlus)
+        try setup.refreshLaunchers()
+        #expect(try String(contentsOf: harness.paths.agyPlus, encoding: .utf8) == "mine\n")
+    }
+
     @Test func aCodexPlusOfAnotherProgramLeavesNoClaudePlus() async throws {
         let harness = try seeded()
         helperLifecycle(harness)

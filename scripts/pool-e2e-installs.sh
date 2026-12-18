@@ -6,6 +6,7 @@ installStep() {
     env RELAYBAR_E2E_STEP="$step" RELAYBAR_E2E_SSH_CONFIG="$work/ssh_config" RELAYBAR_E2E_CLIENT_FILE="$work/client.json" \
       RELAYBAR_E2E_ACCESS_KEY_FILE="$work/access-key" RELAYBAR_E2E_PAIR_FILE="$work/pair-marker" RELAYBAR_E2E_REPLACE="${replaceLogins:-keep}" \
       RELAYBAR_CLAUDE_INSTALL_URL="$sites/claude.sh" RELAYBAR_CODEX_INSTALL_URL="$sites/codex.sh" RELAYBAR_T3_INSTALL_URL="$sites/t3.sh" \
+      RELAYBAR_ANTIGRAVITY_INSTALL_URL="$sites/agy.sh" \
       perl -e 'alarm shift; exec @ARGV or exit 127' 900 swift test --skip-build --filter "$name"
   ) > "$work/swift-$step.log" 2>&1 || fail "the $step step failed: $(cat "$work/swift-$step.log")"
   grep -q "Test $name() passed" "$work/swift-$step.log" || fail "the $step test did not run: $(cat "$work/swift-$step.log")"
@@ -34,6 +35,14 @@ ln -sfn "$P/releases/1.0.0" "$P/current"
 ln -sf "$P/current/bin/codex" "$HOME/.local/bin/codex"
 printf '\n# >>> Codex installer >>>\nexport PATH="%s/.local/bin:$PATH"\n# <<< Codex installer <<<\n' "$HOME" >> "$HOME/.profile"
 echo "Codex CLI 1.0.0 installed successfully."
+EOF
+  cat > "$work/sites/agy.sh" <<'EOF'
+set -eu
+mkdir -p "$HOME/.local/bin" "$HOME/.cache/antigravity/staging"
+printf '#!/bin/sh\necho "1.6.0"\n' > "$HOME/.local/bin/agy"
+chmod 755 "$HOME/.local/bin/agy"
+printf '\n# Added by Antigravity CLI installer\nexport PATH="%s/.local/bin:$PATH"\n' "$HOME" >> "$HOME/.profile"
+echo "Antigravity CLI installed"
 EOF
   cat > "$work/sites/t3.sh" <<'EOF'
 set -eu
@@ -150,19 +159,19 @@ EOF
   sed -n '/api-keys:/{n;s/^ *- *"\(.*\)"$/\1/p;}' "$work/hub-config.yaml" > "$work/access-key"
   [ -s "$work/access-key" ] || fail "the hub settings have no access key"
   keysBefore="$(remote "cat $homeDir/.ssh/authorized_keys")"
-  [ -z "$(clientRemote 'command -v claude codex t3; true')" ] || fail "the client container already has one of the tools"
+  [ -z "$(clientRemote 'command -v claude codex t3 agy; true')" ] || fail "the client container already has one of the tools"
   writeInstallFixtures
   clientRemote "mkdir -p $homeDir/e2e-sites $homeDir/.codex $homeDir/.claude && echo keep > $homeDir/.codex/keep.txt" || fail "cannot prepare the client"
   writeLoginFixtures
   loginsBefore="$(clientRemote "cd $homeDir && sha256sum .claude/.credentials.json .claude/settings.json .codex/auth.json .codex/config.toml")" || fail "cannot read the client logins"
-  for f in claude.sh codex.sh t3.sh t3-fake; do
+  for f in claude.sh codex.sh t3.sh t3-fake agy.sh; do
     clientRemote "cat > $homeDir/e2e-sites/$f" < "$work/sites/$f" || fail "cannot copy the fixture $f"
   done
   (cd "$repo" && perl -e 'alarm shift; exec @ARGV or exit 127' 1800 swift build --build-tests) > "$work/swift-build.log" 2>&1 || fail "swift build failed: $(cat "$work/swift-build.log")"
 
   replaceLogins=keep installStep addInstalls e2eAddsTheClientWithInstalls
 
-  for f in claude codex t3 claude+ codex+; do
+  for f in claude codex t3 agy claude+ codex+ agy+; do
     clientRemote "test -x $homeDir/.local/bin/$f" || fail "$f is not in ~/.local/bin on the client"
   done
   [ "$(clientRemote "$homeDir/.local/bin/claude --version")" = "1.0.0 (Claude Code)" ] || fail "the installed Claude Code does not run"
@@ -174,7 +183,7 @@ EOF
   [ "$(clientRemote 'systemctl --user is-active t3code.service')" = active ] || fail "the T3 Code service is not active on the client"
   clientRemote "test -e $homeDir/.t3/fake-session && ! test -e $homeDir/.t3/fake-pending" || fail "the add did not wait for the link to be confirmed in T3 Code"
   grep -q 'e2e-session-1' "$work/client.json" || fail "the T3 Code session was not recorded"
-  clientRemote "grep -q 'exec \"\$HOME/.local/bin/claude\"' $homeDir/.local/bin/claude+ && grep -q 'exec \"\$HOME/.local/bin/codex\" -c ' $homeDir/.local/bin/codex+" || fail "claude+ and codex+ do not call the tools by their full path"
+  clientRemote "grep -q 'exec \"\$HOME/.local/bin/claude\"' $homeDir/.local/bin/claude+ && grep -q 'exec \"\$HOME/.local/bin/codex\" -c ' $homeDir/.local/bin/codex+ && grep -q 'exec \"\$HOME/.local/bin/agy\" ' $homeDir/.local/bin/agy+" || fail "claude+, codex+ and agy+ do not call the tools by their full path"
   clientRemote "grep -q CODEX_HOME $homeDir/.local/bin/codex+ || grep -q CLAUDE_CONFIG_DIR $homeDir/.local/bin/claude+" && fail "the launchers set a config folder"
   [ -z "$(clientRemote "ls -d $homeDir/.claude-hub $homeDir/.codex-hub 2> /dev/null; true")" ] || fail "a hub folder was made on the client"
   [ "$(clientRemote "cd $homeDir && sha256sum .claude/.credentials.json .claude/settings.json .codex/auth.json .codex/config.toml")" = "$loginsBefore" ] || fail "Keep Them changed a login or settings file"
@@ -183,10 +192,11 @@ EOF
 import json, sys
 data = json.load(open(sys.argv[1]))
 found = data.get("providerInstances", {})
-if sorted(found) != ["claudeAgent_all_accounts", "codex_all_accounts"]:
+if sorted(found) != ["antigravity_all_accounts", "claudeAgent_all_accounts", "codex_all_accounts"]:
     sys.exit("entries: %s" % sorted(found))
 home = sys.argv[2]
-want = {"claudeAgent_all_accounts": ("Claude+", home + "/.local/bin/claude"), "codex_all_accounts": ("Codex+", home + "/.local/bin/codex+")}
+want = {"claudeAgent_all_accounts": ("Claude+", home + "/.local/bin/claude"), "codex_all_accounts": ("Codex+", home + "/.local/bin/codex+"),
+        "antigravity_all_accounts": ("Antigravity+", home + "/.local/bin/agy+")}
 for key, (name, binary) in want.items():
     if found[key]["displayName"] != name or found[key]["config"] != {"binaryPath": binary}:
         sys.exit("entry %s: %s" % (key, found[key]))
@@ -195,14 +205,16 @@ for key, (name, binary) in want.items():
 
   swiftStep remove e2eRemovesTheClient
 
-  for f in .local/bin/claude .local/bin/codex .local/bin/t3 .local/bin/claude+ .local/bin/codex+ .local/share/claude .codex/packages .t3/runtime .config/systemd/user/t3code.service; do
+  for f in .local/bin/claude .local/bin/codex .local/bin/t3 .local/bin/agy .local/bin/claude+ .local/bin/codex+ .local/bin/agy+ .local/share/claude .codex/packages .cache/antigravity .t3/runtime .config/systemd/user/t3code.service; do
     [ -z "$(clientRemote "ls -d $homeDir/$f 2> /dev/null; true")" ] || fail "Remove left $f on the client"
   done
+  clientRemote "grep -q 'Antigravity CLI installer' $homeDir/.profile" && fail "Remove left the Antigravity PATH lines in ~/.profile"
   checkLoginsBack "after Keep Them"
 
   replaceLogins=replace installStep addInstalls e2eAddsTheClientWithInstalls
   [ -z "$(clientRemote "ls $homeDir/.claude/.credentials.json $homeDir/.codex/auth.json 2> /dev/null; true")" ] || fail "Replace left a login file in place"
   [ -z "$(clientRemote "ls $homeDir/.local/bin/claude+ $homeDir/.local/bin/codex+ 2> /dev/null; true")" ] || fail "Replace made claude+ or codex+"
+  clientRemote "test -x $homeDir/.local/bin/agy+ && test -x $homeDir/.local/bin/agy" || fail "Replace did not install agy or make agy+"
   [ "$(clientRemote "stat -c %a $homeDir/.config/relaybar/kept")" = 700 ] || fail "the kept folder is not mode 0700"
   [ "$(clientRemote "cd $homeDir/.config/relaybar/kept && sha256sum claude-credentials.json codex-auth.json | cut -d' ' -f1")" = "$(printf '%s\n' "$loginsBefore" | sed -n '1p;3p' | cut -d' ' -f1)" ] || fail "the kept logins are not the originals"
   clientRemote "cat $homeDir/.claude/settings.json" > "$work/claude-settings.json"
@@ -238,11 +250,13 @@ EOF
   clientRemote "cat $homeDir/.t3/userdata/settings.json" > "$work/settings-replace.json"
   python3 -I -c '
 import json, sys
-sys.exit(1 if json.load(open(sys.argv[1])).get("providerInstances") else 0)
-' "$work/settings-replace.json" || fail "Replace added T3 Code entries"
+found = json.load(open(sys.argv[1])).get("providerInstances", {})
+if sorted(found) != ["antigravity_all_accounts"] or found["antigravity_all_accounts"]["config"] != {"binaryPath": sys.argv[2] + "/.local/bin/agy+"}:
+    sys.exit("entries: %s" % found)
+' "$work/settings-replace.json" "$homeDir" || fail "Replace did not add only the Antigravity+ entry to T3 Code"
   swiftStep remove e2eRemovesTheClient
   checkLoginsBack "after Replace"
-  [ -z "$(clientRemote "ls -d $homeDir/.local/bin/claude+ $homeDir/.local/bin/codex+ 2> /dev/null; true")" ] || fail "Remove left claude+ or codex+"
+  [ -z "$(clientRemote "ls -d $homeDir/.local/bin/claude+ $homeDir/.local/bin/codex+ $homeDir/.local/bin/agy+ $homeDir/.local/bin/agy 2> /dev/null; true")" ] || fail "Remove left claude+, codex+, agy+ or agy"
   clientRemote "cat $homeDir/.t3/userdata/settings.json" > "$work/settings-restored.json"
   python3 -I -c '
 import json, sys
@@ -269,5 +283,5 @@ if config.get("model_provider") != "other" or config.get("mcp_servers", {}).get(
   [ "$(clientRemote "cd $homeDir && sha256sum .claude/.credentials.json .codex/auth.json")" = "$(printf '%s\n' "$loginsBefore" | sed -n '1p;3p')" ] || fail "the logins are not back after Remove with changed settings"
   clientRemote "rm -rf $homeDir/.config/relaybar/kept" || fail "cannot clear the kept copies"
   [ "$(remote "cat $homeDir/.ssh/authorized_keys")" = "$keysBefore" ] || fail "the hub authorized_keys is not as it was before the computer was added"
-  echo "  none of the three tools were on the client; Keep Them gave claude+ and codex+ and the Claude+ and Codex+ entries; Replace set apiKeyHelper and the Codex provider, the real helper answered '$headersResult' (both headers, x-api-key only, bearer only, none, wrong), and Remove put every login and settings file back byte for byte, or kept later changes and the old copies"
+  echo "  none of the four tools were on the client; Keep Them gave claude+, codex+ and agy+ and the Claude+, Codex+ and Antigravity+ entries; Replace set apiKeyHelper and the Codex provider and added agy+ with only the Antigravity+ entry, the real helper answered '$headersResult' (both headers, x-api-key only, bearer only, none, wrong), and Remove put every login and settings file back byte for byte, or kept later changes and the old copies"
 }

@@ -224,7 +224,10 @@ struct PoolJoinTests {
         let plist = try String(contentsOf: harness.paths.agent(Pool.tunnelLabel), encoding: .utf8)
         #expect(plist.contains("<string>192.168.1.20</string>"))
         let settings = try harness.home.json(".t3/userdata/settings.json")
-        #expect((settings["providerInstances"] as? [String: Any])?.keys.sorted() == ["claudeAgent_all_accounts", "codex_all_accounts"])
+        #expect(
+            (settings["providerInstances"] as? [String: Any])?.keys.sorted() == [
+                "antigravity_all_accounts", "claudeAgent_all_accounts", "codex_all_accounts",
+            ])
         await #expect(throws: PoolInputError.startsWithDash) { try await PoolSetup(env: harness.env()).join(host: "-oBad") }
         up.on = true
         await #expect(throws: PoolSetupError.conflict(.portInUse(8317))) {
@@ -569,7 +572,8 @@ struct PoolJoinTests {
         #expect(backup.lowerBound < move.lowerBound)
         let pushed = try #require(try JSONSerialization.jsonObject(with: settingsPush.stdin ?? Data()) as? [String: Any])
         let instances = try #require(pushed["providerInstances"] as? [String: [String: Any]])
-        #expect(instances.keys.sorted() == ["claudeAgent_all_accounts", "codex_all_accounts"])
+        #expect(instances.keys.sorted() == ["antigravity_all_accounts", "claudeAgent_all_accounts", "codex_all_accounts"])
+        #expect((instances["antigravity_all_accounts"]?["config"] as? [String: String]) == ["binaryPath": "/home/sam/.local/bin/agy+"])
         #expect((instances["claudeAgent_all_accounts"]?["config"] as? [String: String])?["homePath"] == nil)
         #expect((instances["codex_all_accounts"]?["config"] as? [String: String]) == ["binaryPath": "/home/sam/.local/bin/codex+"])
         #expect(instances["claudeAgent_all_accounts"]?["displayName"] as? String == "Claude+")

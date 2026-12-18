@@ -109,6 +109,36 @@ extension T3SettingsTests {
         #expect(secretNames(home).isEmpty)
     }
 
+    @Test func poolEntriesIncludeAntigravityPlus() throws {
+        let (home, settings) = try seeded()
+        try settings.addPoolEntries(
+            accessKey: "k-123", hex: "#32ade6", codexBinary: "/h/.local/bin/codex+", antigravityBinary: "/h/.local/bin/agy+")
+        var instances = try #require(try home.json(settingsPath)["providerInstances"] as? [String: [String: Any]])
+        let entry = try #require(instances["antigravity_all_accounts"])
+        #expect(entry["driver"] as? String == "antigravity")
+        #expect(entry["displayName"] as? String == "Antigravity+")
+        #expect(entry["accentColor"] as? String == "#32ade6")
+        #expect(entry["enabled"] as? Bool == true)
+        #expect((entry["config"] as? [String: String]) == ["binaryPath": "/h/.local/bin/agy+"])
+        #expect(entry["environment"] == nil)
+        #expect(secretNames(home).count == 1)
+        try settings.removePoolEntries()
+        instances = try #require(try home.json(settingsPath)["providerInstances"] as? [String: [String: Any]])
+        #expect(instances.keys.sorted() == ["claudeAgent_keep", "claudeAgent_old"])
+
+        try settings.addAntigravityEntry(hex: "#32ade6", binary: "/h/.local/bin/agy+")
+        var off = try home.json(settingsPath)
+        var offInstances = try #require(off["providerInstances"] as? [String: [String: Any]])
+        #expect(offInstances.keys.sorted() == ["antigravity_all_accounts", "claudeAgent_keep", "claudeAgent_old"])
+        offInstances["antigravity_all_accounts"]?["enabled"] = false
+        off["providerInstances"] = offInstances
+        try JSONSerialization.data(withJSONObject: off).write(to: home.root.appendingPathComponent(settingsPath))
+        try settings.addAntigravityEntry(hex: "#000000", binary: "/other/agy+")
+        let kept = try #require((try home.json(settingsPath)["providerInstances"] as? [String: [String: Any]])?["antigravity_all_accounts"])
+        #expect(kept["enabled"] as? Bool == false)
+        #expect((kept["config"] as? [String: String]) == ["binaryPath": "/h/.local/bin/agy+"])
+    }
+
     @Test func backupHasNoPoolKey() throws {
         let (home, settings) = try seeded()
         try settings.addPoolEntries(accessKey: "plain-key-xyz", hex: "#32ade6", codexBinary: "/h/.local/bin/codex+")
