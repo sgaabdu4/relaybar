@@ -159,7 +159,9 @@ public enum PoolTeardown {
             }
             PoolFile.remove(paths.codexModels)
             PoolFile.remove(paths.antigravityLauncher.deletingLastPathComponent())
-        case .t3Entries: try env.t3.removePoolEntries()
+        case .t3Entries:
+            try env.t3.removePoolEntries()
+            if state.t3SettingsCreated { env.t3.removeIfEmpty() }
         case .t3UsageSource: try env.t3.removeUsageSource()
         case .t3Default:
             try env.t3.restoreDefault(to: state.previousSelection)

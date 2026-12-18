@@ -287,14 +287,17 @@ public struct PoolSetup: Sendable {
         guard var state = PoolState.load(env.paths), state.steps.contains(.terminalCommands) else { return }
         let paths = env.paths
         for (url, text) in Self.launchers(paths) {
-            let refreshed = [paths.codexPlus, paths.agyPlus].contains(url) && PoolFile.isOwned(url) && PoolFile.contents(url) != text
+            let refreshed =
+                [paths.codexPlus, paths.agyPlus].contains(url) && !PoolFile.isLink(url) && PoolFile.isOwned(url)
+                && PoolFile.contents(url) != text
             let missing = url == paths.agyPlus && !FileManager.default.fileExists(atPath: url.path)
             if refreshed || missing { try PoolFile.writeOwned(text, to: url, executable: true) }
         }
         guard env.t3Installed, FileManager.default.fileExists(atPath: paths.agyPlus.path) else { return }
-        try env.t3.validate()
         if !state.steps.contains(.t3Entries) {
+            try env.t3.validate()
             state.record(.t3Entries)
+            state.t3SettingsCreated = !FileManager.default.fileExists(atPath: env.t3.settings.path)
             try state.save(paths)
         }
         try Self.linkAntigravity(paths)
@@ -391,6 +394,7 @@ public struct PoolSetup: Sendable {
         let t3 = env.t3
         try t3.validate()
         state.record(.t3Entries)
+        state.t3SettingsCreated = !FileManager.default.fileExists(atPath: t3.settings.path)
         try state.save(paths)
         try Self.linkAntigravity(paths)
         try t3.addPoolEntries(

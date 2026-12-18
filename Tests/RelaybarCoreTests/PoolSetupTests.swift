@@ -154,7 +154,11 @@ struct PoolSetupTests {
         let state = try #require(PoolState.load(harness.paths))
         #expect(!state.steps.contains(.t3Entries))
         #expect((try harness.home.json(t3Path)["providerInstances"] as? [String: Any])?.isEmpty == true)
-        try Data("mine\n".utf8).write(to: harness.paths.agyPlus)
+        let mine = "#!/bin/sh\n# \(PoolFile.marker).\necho mine\n"
+        try harness.home.write("dotfiles/agy+", mine)
+        PoolFile.remove(harness.paths.agyPlus)
+        try FileManager.default.createSymbolicLink(
+            at: harness.paths.agyPlus, withDestinationURL: harness.home.root.appendingPathComponent("dotfiles/agy+"))
         try PoolSetup(env: harness.env(t3: false)).refreshLaunchers()
         #expect(PoolState.load(harness.paths)?.steps.contains(.t3Entries) == false)
         #expect(!FileManager.default.fileExists(atPath: harness.paths.antigravityLauncher.deletingLastPathComponent().path))
@@ -167,9 +171,26 @@ struct PoolSetupTests {
         try PoolSetup(env: harness.env()).refreshLaunchers()
         #expect(PoolState.load(harness.paths)?.steps.contains(.t3Entries) == true)
         #expect((try harness.home.json(t3Path)["providerInstances"] as? [String: Any])?.keys.sorted() == ["antigravity_all_accounts"])
-        #expect(try String(contentsOf: harness.paths.agyPlus, encoding: .utf8) == "mine\n")
+        #expect(try String(contentsOf: harness.paths.agyPlus, encoding: .utf8) == mine)
+        #expect(PoolFile.isLink(harness.paths.agyPlus))
         #expect(
             try FileManager.default.destinationOfSymbolicLink(atPath: harness.paths.antigravityLauncher.path) == harness.paths.agyPlus.path)
+        #expect(PoolState.load(harness.paths)?.t3SettingsCreated == false)
+    }
+
+    @Test func stopRemovesT3SettingsThatRefreshMade() async throws {
+        let harness = try seeded()
+        helperLifecycle(harness)
+        try await PoolSetup(env: harness.env(t3: false)).combineOnThisMac()
+        let settingsFile = harness.home.root.appendingPathComponent(t3Path)
+        PoolFile.remove(settingsFile)
+        try PoolSetup(env: harness.env()).refreshLaunchers()
+        #expect(PoolState.load(harness.paths)?.t3SettingsCreated == true)
+        #expect((try harness.home.json(t3Path)["providerInstances"] as? [String: Any])?.keys.sorted() == ["antigravity_all_accounts"])
+        let report = PoolSetup(env: harness.env()).stop()
+        #expect(report.finished)
+        #expect(!FileManager.default.fileExists(atPath: settingsFile.path))
+        #expect(!FileManager.default.fileExists(atPath: settingsFile.appendingPathExtension("relaybar-backup").path))
     }
 
     @Test func rollsBackWhenTheDownloadFails() async throws {
