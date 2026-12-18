@@ -65,6 +65,7 @@ Mock approval: Human-loop — "yes this is the one, build it" (chat 2026-12-17, 
 Controls: Computers… menu item — reuses `Sources/Relaybar/PoolController.swift`; Computers window with its cards, right-click menus and Add a computer… card — new `Sources/Relaybar/ComputersWindow.swift` — mockup ![After](features/computers-window/ui-after.png)
 Capture: The built app run with a fixture home and sample names, the window screenshotted with `screencapture` in dark and light.
 Review: Inspected both captures: the cloud sits in the middle with left-aligned text, each card shows a status line and an expired link says "Click for Re-link", the two routes use different dot patterns and a legend, and no text is cut off.
+Decision: An expired T3 Code link shows "Click for Re-link" under its red status, so the next step is visible without opening a menu; the click opens the card menu whose first item is Re-link T3 Code, as DESIGN.md says. The "Add a computer…" tile stays a dashed card in the place the owner approved in the picture, because it is the empty slot of the map.
 Rules:
 
 - Mistake-proof: Pass — every destructive action keeps its old double confirmation; the window only opens the same flows.
