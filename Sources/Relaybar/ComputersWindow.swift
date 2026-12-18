@@ -216,14 +216,12 @@ final class ComputersMap: NSView {
         switch entry {
         case .add:
             let card = CardView(frame: frame, symbol: "plus", ghost: true)
-            card.add(title: "Add a computer…", status: nil, problem: false, hint: nil)
+            card.add(title: "Add a computer…", status: nil, problem: false)
             card.onClick = { [weak pool] in pool?.addComputer() }
             return card
         case .card(let info, let name):
             let card = CardView(frame: frame, symbol: info.host == nil ? "laptopcomputer" : "server.rack", ghost: false)
-            card.add(
-                title: name, status: info.status.text, problem: info.status.isProblem,
-                hint: info.status == .t3LinkExpired && info.canLinkT3 ? "Click for Re-link" : nil)
+            card.add(title: name, status: info.status.text, problem: info.status.isProblem)
             if let host = info.host {
                 var items: [(String, Selector, String?)] = []
                 if info.canLinkT3 {
@@ -309,18 +307,13 @@ private final class CardView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    func add(title: String, status: String?, problem: Bool, hint: String?) {
+    func add(title: String, status: String?, problem: Bool) {
         let name = ComputersMap.text(title, size: 13, color: .labelColor, weight: ghost ? .medium : .semibold)
         name.frame = NSRect(x: 44, y: status == nil ? (bounds.height - 17) / 2 : 12, width: bounds.width - 52, height: 17)
         addSubview(name)
         if let status {
             let line = ComputersMap.text(status, size: 11, color: problem ? .systemRed : .labelColor)
             line.frame = NSRect(x: 44, y: 31, width: bounds.width - 52, height: 15)
-            addSubview(line)
-        }
-        if let hint {
-            let line = ComputersMap.text(hint, size: 11, color: .labelColor)
-            line.frame = NSRect(x: 44, y: 47, width: bounds.width - 52, height: 15)
             addSubview(line)
         }
     }
