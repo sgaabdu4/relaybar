@@ -15,6 +15,10 @@ GEOMETRY_RULES = (
         "off-scale-radius": "Design system",
         "nested-radius": "Design system",
         "radius-mix": "Design system",
+        "flush-content": "Spacing",
+        "tab-bar-edge": "Alignment",
+        "failure-not-shown": "States",
+        "empty-not-shown": "States",
     }
     | SPACING_RULES
     | ALIGNMENT_RULES
@@ -57,17 +61,44 @@ const tapBox = (el) => {
     height = Math.max(height, parseFloat(s.height) || 0);
   }
   return { width, height };
-};"""
+};
+const spotsSeen = new Map();
+const FRAME = "header,nav,footer,[role=banner],[role=navigation],[role=contentinfo]";
+const PAGE_OWN = "main,article,aside,section,dialog,[role=main],[role=article],[role=complementary],[role=region],[role=dialog],[aria-modal=true]";
+const partOf = memo((el) => {
+  let part = null;
+  for (let n = el.closest(FRAME); n; n = n.parentElement && n.parentElement.closest(FRAME)) part = n;
+  return part && !part.closest(PAGE_OWN) ? part : null;
+});
+const kindOf = (part) => part.matches("footer,[role=contentinfo]") ? "footer" : part.matches("nav,[role=navigation]") ? "nav" : "header";
+const frameRegion = (el) => { const part = partOf(el); return part ? kindOf(part) : ""; };
+const partBoxes = () => {
+  const held = new Map();
+  for (const el of els) {
+    const part = partOf(el);
+    if (!part) continue;
+    const b = info.get(el).b, u = held.get(part) || b;
+    held.set(part, { left: Math.min(u.left, b.left), top: Math.min(u.top, b.top), right: Math.max(u.right, b.right), bottom: Math.max(u.bottom, b.bottom) });
+  }
+  return [...held].map(([part, u]) => [kindOf(part), Math.floor(u.left), Math.floor(u.top), Math.ceil(u.right) - Math.floor(u.left), Math.ceil(u.bottom) - Math.floor(u.top)]);
+};
+const spotEls = new Map();
+const markSpot = (el, item) => { const key = JSON.stringify(item); spotEls.set(key, (spotEls.get(key) || new Set()).add(el)); spotsSeen.set(item.at, (spotsSeen.get(item.at) || new Set()).add(frameRegion(el))); return item; };
+const spotCounts = () => Object.fromEntries([...spotEls].filter(([, seen]) => seen.size > 1).map(([key, seen]) => [key, seen.size]));
+const sharedParts = () => Object.fromEntries([...spotsSeen].filter(([, kinds]) => kinds.size === 1 && !kinds.has("")).map(([at, kinds]) => [at, [...kinds][0]]));"""
 BASE_JS = r"""const SCALE = SCALE_JSON;
-const gist = (el) => {
+const firstText = (el, pick) => {
   const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
   let n = walker.nextNode();
   for (let i = 0; n && i < 20; i++, n = walker.nextNode()) {
-    const t = framed.has(n.parentElement) ? "" : n.nodeValue.trim();
-    if (t) return firstChars(hide(t.replace(/\s+/g, " ")));
+    const found = pick(n);
+    if (found !== undefined) return found;
   }
-  return frameTops.has(el) && frameBox(el) ? "iframe" : el.tagName.toLowerCase();
 };
+const gist = (el) => firstText(el, (n) => {
+  const t = framed.has(n.parentElement) ? "" : n.nodeValue.trim();
+  if (t) return firstChars(hide(t.replace(/\s+/g, " ")));
+}) ?? (frameTops.has(el) && frameBox(el) ? "iframe" : el.tagName.toLowerCase());
 const NON_BOX = new Set(["SCRIPT", "STYLE", "LINK", "META", "TEMPLATE", "NOSCRIPT", "BR", "WBR", "OPTION", "OPTGROUP", "COL", "COLGROUP", "SOURCE", "TRACK", "PARAM", "AREA", "DEFS", "TITLE", "DESC", "METADATA", "LINEARGRADIENT", "RADIALGRADIENT", "STOP", "PATTERN", "CLIPPATH", "MASK", "FILTER", "SYMBOL", "MARKER", "ANIMATE", "ANIMATETRANSFORM", "SET", "VIEW"]);
 const els = [], skipped = [], skippedByEl = new Map();
 const pairPx = (a, b, limit) => {
@@ -141,6 +172,7 @@ const cornerPx = (s, b) => {
 };
 const box = new Map(), anc = new Map(), shapes = [], seenShapes = new Set(), screenParts = [], lineRows = [];
 let emptyShare = null;
+const motions = new Set();
 for (const el of els) {
   const { s, b } = info.get(el);
   const parent = el.parentElement;
@@ -164,19 +196,14 @@ for (const [parent, own] of kids) {
   }
   for (const group of bySign.values()) if (group.length > 1) repeated.push(group);
 }
-const firstTextOf = memo((el) => {
-  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-  let n = walker.nextNode();
-  for (let i = 0; n && i < 20; i++, n = walker.nextNode()) {
-    const at = n.nodeValue.trim() && n.parentElement && info.get(n.parentElement);
-    if (!at) continue;
-    const range = document.createRange();
-    range.selectNodeContents(n);
-    const r = [...range.getClientRects()].find((q) => q.width > 0);
-    if (r) return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, s: at.s, el: n.parentElement };
-  }
-  return null;
-});
+const firstTextOf = memo((el) => firstText(el, (n) => {
+  const at = n.nodeValue.trim() && n.parentElement && info.get(n.parentElement);
+  if (!at) return undefined;
+  const range = document.createRange();
+  range.selectNodeContents(n);
+  const r = [...range.getClientRects()].find((q) => q.width > 0);
+  if (r) return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, s: at.s, el: n.parentElement };
+}) ?? null);
 const autoSide = (el, side) => String(el.computedStyleMap().get("margin-" + side)) === "auto";
 const hasText = memo((el) => { for (const n of el.childNodes) if (n.nodeType === 3 && n.nodeValue.trim()) return true; return false; });
 const inlineOf = (el) => !!info.get(el) && info.get(el).s.display === "inline";
@@ -258,7 +285,7 @@ const report = (item, keyItem = item) => {
 SHAPE_JS = r"""if (SCALE.rounded.length) {
   for (const [el, e] of box) {
     const off = e.c.filter((k) => k.px > 0 && !k.clamped && !near(SCALE.rounded, k.px));
-    if (off.length) report({ rule: "off-scale-radius", at: gist(el), px: Math.max(...off.map((k) => k.px)), scale: SCALE.rounded });
+    if (off.length) report(markSpot(el, { rule: "off-scale-radius", at: gist(el), px: Math.max(...off.map((k) => k.px)), scale: SCALE.rounded }));
   }
 }
 const CORNER_SIDES = [["left", "top"], ["right", "top"], ["right", "bottom"], ["left", "bottom"]];
@@ -275,7 +302,7 @@ for (const [el, e] of box) {
     const over = r.px - (R - Math.min(ix, iy)) - LIMITS.scale_px;
     if (over > 0 && (!worst || over > worst.over)) worst = { over, px: r.px, outer: R, inset: Math.round(Math.min(ix, iy)) };
   });
-  if (worst) report({ rule: "nested-radius", at: gist(el), px: worst.px, outer: worst.outer, inset: worst.inset });
+  if (worst) report(markSpot(el, { rule: "nested-radius", at: gist(el), px: worst.px, outer: worst.outer, inset: worst.inset }));
 }
 const radiiIn = new Map();
 for (let i = els.length - 1; i >= 0; i--) {
@@ -303,6 +330,8 @@ for (const group of repeated) {
 
 def geometry_script(scale: dict[str, list[float]]) -> str:
     """The geometry rules of a page: the shared element pass, then each rule family."""
+    from ui_flush import flush_script
+
     wanted = {
         group: scale.get(group, [])
         for group in (
@@ -322,4 +351,5 @@ def geometry_script(scale: dict[str, list[float]]) -> str:
         + motion_script()
         + sprawl_script()
         + faults_script()
+        + flush_script()
     )

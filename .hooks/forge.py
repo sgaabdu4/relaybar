@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -105,7 +106,132 @@ def is_gitlab_only() -> bool:
     return is_gitlab_ci() and os.environ.get("GITHUB_ACTIONS") != "true"
 
 
-def remote_origin_url(root: Path) -> str:
+def is_ci_host(host: str) -> bool:
+    """Whether a remote's host is the forge of this CI run: GitHub on GitHub Actions, else the GitLab host that the run names, a self-hosted one too."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return is_github_host(host)
+    server = os.environ.get("CI_SERVER_HOST", "").lower()
+    return is_gitlab_ci() and host.lower().split(":", 1)[0] == server
+
+
+def ci_job_repository(root: Path, workspace_var: str, repo_var: str) -> bool:
+    """Whether root belongs to the CI job's checked-out project."""
+    workspace = os.environ.get(workspace_var, "")
+    top = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    if not workspace or not top:
+        return False
+    top_path, base = Path(top).resolve(), Path(workspace).resolve()
+    if top_path == base:
+        return True
+    name = os.environ.get(repo_var, "").lower()
+    origin = (
+        subprocess.run(
+            ["git", "config", "--get", "remote.origin.url"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        .stdout.strip()
+        .lower()
+    )
+    return bool(
+        name
+        and base in top_path.parents
+        and origin.removesuffix(".git").endswith(("/" + name, ":" + name))
+    )
+
+
+def require_ci_checkout(
+    root: Path, sha_var: str, workspace_var: str, repo_var: str, fix_hint: str
+) -> None:
+    sha = os.environ.get(sha_var, "")
+    if not sha or not ci_job_repository(root, workspace_var, repo_var):
+        return
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    if head != sha:
+        raise ValueError(
+            f"The checkout is at {head or 'no commit'}, not at {sha_var} {sha}, "
+            f"so the check would judge another tree; {fix_hint}"
+        )
+
+
+def request_merge(root: Path) -> list[str]:
+    """HEAD, its base tip and the request's head, when HEAD is the merge commit that a GitHub pull_request run or a GitLab merged-results pipeline checks out; else empty. Outside such a run a merge at a branch tip has the branch's own work as its first parent."""
+    merged = os.environ.get("CI_MERGE_REQUEST_EVENT_TYPE") == "merged_result" or (
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+    )
+    if not merged:
+        return []
+    listed = subprocess.run(
+        ["git", "rev-list", "--parents", "-n1", "HEAD"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.split()
+    return listed if len(listed) == 3 else []
+
+
+def request_base(root: Path, base: str | None) -> str | None:
+    """The base tip that the request's merge commit holds, when the given base is an older commit of it: the event can name an old base, and GitLab names the fork point. Every other base stays as given (#1256)."""
+    if not base or not (merge := request_merge(root)):
+        return base
+    head, tip, _ = merge
+    named = "CI_COMMIT_SHA" if is_gitlab_only() else "GITHUB_SHA"
+    given = subprocess.run(
+        [
+            "git",
+            "rev-parse",
+            "-q",
+            "--verify",
+            "--end-of-options",
+            base + "^{commit}",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    if os.environ.get(named) != head or given in ("", tip):
+        return base
+    older = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", given, tip],
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    if older.returncode:
+        return base
+    print(
+        f"Request base {given[:12]} is older than the base tip {tip[:12]} in the "
+        "merge commit that this run checks; checking changes since that tip.",
+        file=sys.stderr,
+    )
+    return tip
+
+
+def remote_origin_url(root: Path, env: dict[str, str] | None = None) -> str:
+    if env is not None:
+        from worktree_guard import guarded_run
+
+        code, url, _ = guarded_run(
+            ["git", "config", "--get", "remote.origin.url"], root, env
+        )
+        return url.strip() if code == 0 else ""
     done = subprocess.run(
         ["git", "config", "--get", "remote.origin.url"],
         cwd=root,
@@ -163,11 +289,11 @@ def repo_root_for(cwd: Path) -> Path:
     return Path(top) if done.returncode == 0 and top else cwd
 
 
-def detect_forge(root: Path) -> str:
+def detect_forge(root: Path, env: dict[str, str] | None = None) -> str:
     """Return 'gitlab' only when GitLab signals apply; default to 'github'."""
     if explicit := configured_forge(root):
         return explicit
-    parsed = parse_remote_url(remote_origin_url(root))
+    parsed = parse_remote_url(remote_origin_url(root, env))
     if parsed is not None:
         _, host, _ = parsed
         if is_github_host(host):
@@ -183,6 +309,10 @@ def detect_forge(root: Path) -> str:
     ):
         return "gitlab"
     return "github"
+
+
+def request_word(root: Path) -> str:
+    return "merge request" if detect_forge(root) == "gitlab" else "pull request"
 
 
 def parse_gitlab_mr_url(url: str) -> tuple[str, str, int] | None:
@@ -522,7 +652,7 @@ def glab_api_items(
     return parse_paginated_json(text, description)
 
 
-def release_branch(root: Path) -> str:
+def release_branch(root: Path, env: dict[str, str] | None = None) -> str:
     """The remote's default branch as this clone's origin/HEAD file records it, else as CI records it, since a CI checkout has no origin/HEAD, else as git reads it from a reftable clone, which keeps no such file; no network call."""
     if name := seen_default(root):
         return name
@@ -536,7 +666,7 @@ def release_branch(root: Path) -> str:
             return ""
         from plans import origin_default
 
-        return origin_default(root)
+        return origin_default(root, env)
     return name if isinstance(name, str) else ""
 
 

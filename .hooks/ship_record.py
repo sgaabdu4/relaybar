@@ -12,6 +12,19 @@ if TYPE_CHECKING:
 
     from challenge_tree import JoinComparison, MergePatch
 
+# The GitLab run facts that the shipped scope reads; gitlab_ci refuses a project file that sets one.
+GITLAB_RUN_FACTS = frozenset(
+    (
+        "GITLAB_CI",
+        "CI_MERGE_REQUEST_IID",
+        "CI_MERGE_REQUEST_TARGET_BRANCH_NAME",
+        "CI_MERGE_REQUEST_PROJECT_PATH",
+        "CI_COMMIT_BRANCH",
+        "CI_PROJECT_PATH",
+        "CI_COMMIT_BEFORE_SHA",
+        "CI_SERVER_HOST",
+    )
+)
 METHODS = (("squashMergeAllowed", "squash"), ("mergeCommitAllowed", "merge"))
 SETTING_NAMES = ("rebaseMergeAllowed", *(name for name, _ in METHODS))
 
@@ -56,6 +69,42 @@ def _remote_tip(root: Path, branch: str) -> str | None:
         check=False,
     )
     return done.stdout.strip() if done.returncode == 0 else None
+
+
+def skips_local_proof(root: Path, base: str | None) -> bool:
+    """Whether this checkout is a release head, for which `ship` and CI ask no local plan proof; says so one time. `_release_base` also accepts a feature branch, so HEAD must be on the remote shipping base, or hold the same files as its tip, with nothing uncommitted. The policy at `base` must name the same shipping base, so a branch cannot move it for itself. Ask only when a proof was found missing, so a check that passes does no more work."""
+    if base is None:
+        return False
+    from debt_change import committed_base
+    from pr_text import _release_base, load_pr_policy
+    from project_files import git_stdout, tell_once
+    from shipping import ShippingError
+
+    try:
+        policy = load_pr_policy(root, guarded=False)
+    except ShippingError:
+        return False
+    if policy is None or not _release_base(root, base, policy["base"]):
+        return False
+    tip = _remote_tip(root, policy["base"])
+    if tip is None or committed_base(root, base) != policy["base"]:
+        return False
+    ref = f"origin/{policy['base']}"
+    if _is_ancestor(root, "HEAD", tip):
+        reason = f"{ref} holds each of its commits"
+    elif (tree := tree_of(root, "HEAD")) and tree == tree_of(root, tip):
+        reason = f"it has the same files as {ref}"
+    else:
+        return False
+    if git_stdout(root, "status", "--porcelain", "--untracked-files=all") != "":
+        return False
+    head = (git_stdout(root, "rev-parse", "HEAD") or "").strip()[:12]
+    tell_once(
+        "Hard Eng: skipped the local plan proof (captures, `look` records, mock pictures and "
+        f"Real service records), because {head} is a release into {base}: {reason}, "
+        "and `ship` and CI ask no such proof of a release.\n"
+    )
+    return True
 
 
 def _carries_own_work(root: Path, head: str, tip: str, base_tip: str) -> bool:
@@ -105,30 +154,51 @@ def _adds_only(root: Path, head: str, tip: str, base_tip: str) -> bool:
     )
 
 
-def ci_target_branch() -> str:
-    if os.environ.get("GITHUB_ACTIONS") == "true":
-        event = os.environ.get("GITHUB_EVENT_NAME", "")
-        if event == "pull_request":
-            return os.environ.get("GITHUB_BASE_REF", "")
-        if event == "push":
-            return os.environ.get("GITHUB_REF_NAME") or os.environ.get(
-                "GITHUB_REF", ""
-            ).removeprefix("refs/heads/")
-    if os.environ.get("CI_MERGE_REQUEST_IID"):
+def _github_event() -> str:
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return ""
+    return os.environ.get("GITHUB_EVENT_NAME", "")
+
+
+def ci_request_target() -> str | None:
+    """The target branch of the pull or merge request that this CI run checks; None when the run checks no request."""
+    event = _github_event()
+    if event == "pull_request":
+        return os.environ.get("GITHUB_BASE_REF", "")
+    if event != "push" and os.environ.get("CI_MERGE_REQUEST_IID"):
         return os.environ.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "")
+    return None
+
+
+def ci_target_branch() -> str:
+    if (target := ci_request_target()) is not None:
+        return target
+    if _github_event() == "push":
+        return os.environ.get("GITHUB_REF_NAME") or os.environ.get(
+            "GITHUB_REF", ""
+        ).removeprefix("refs/heads/")
     if os.environ.get("GITLAB_CI") == "true":
         return os.environ.get("CI_COMMIT_BRANCH", "")
     return ""
 
 
 def _ci_repository() -> str:
+    """The project that this run names: for a GitLab merge request only its own project, so a fork's pipeline never names its fork."""
     if os.environ.get("GITHUB_ACTIONS") == "true":
         return os.environ.get("GITHUB_REPOSITORY", "")
-    return ""
+    if os.environ.get("GITLAB_CI") != "true":
+        return ""
+    if os.environ.get("CI_MERGE_REQUEST_IID"):
+        return os.environ.get("CI_MERGE_REQUEST_PROJECT_PATH", "")
+    return os.environ.get("CI_PROJECT_PATH", "")
 
 
 def _policy_commit(target: str) -> str:
-    """The commit whose policy is in force for this GitHub Actions event: the target's tip for a PR, the commit before the push for a push; empty when the run names none."""
+    """The commit whose policy is in force for this CI event: the target's tip for a PR or merge request, the commit before the push for a push; empty when the run names none."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        if os.environ.get("CI_MERGE_REQUEST_IID"):
+            return "refs/remotes/origin/" + target
+        return os.environ.get("CI_COMMIT_BEFORE_SHA", "")
     if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
         return "refs/remotes/origin/" + target
     try:
@@ -139,7 +209,7 @@ def _policy_commit(target: str) -> str:
 
 
 def shipped_scope(root: Path) -> tuple[str, str] | None:
-    """The CI target and the commit of the base repository's shipping-base ref, named by the policy in force for the CI event, so neither the head nor a push picks it; None, so the whole range is judged, outside GitHub Actions, when origin is not the run's base repository, when the target is the shipping base, or when a ref or the policy is missing."""
+    """The CI target and the commit of the base repository's shipping-base ref, named by the policy in force for the CI event, so neither the head nor a push picks it; None, so the whole range is judged, outside GitHub Actions and GitLab CI, when origin is not the run's base repository, when the target is the shipping base, or when a ref or the policy is missing."""
     from project_files import keep
 
     return keep("references", ("shipped scope", str(root)), lambda: _scope(root))
@@ -147,7 +217,7 @@ def shipped_scope(root: Path) -> tuple[str, str] | None:
 
 def _scope(root: Path) -> tuple[str, str] | None:
     from debt_change import committed_base
-    from forge import is_github_host, parse_remote_url, remote_origin_url
+    from forge import is_ci_host, parse_remote_url, remote_origin_url
 
     target, named = ci_target_branch(), _ci_repository()
     if not target or not named:
@@ -155,7 +225,7 @@ def _scope(root: Path) -> tuple[str, str] | None:
     parsed = parse_remote_url(remote_origin_url(root))
     if (
         parsed is None
-        or not is_github_host(parsed[1])
+        or not is_ci_host(parsed[1])
         or parsed[2].lower() != named.lower()
     ):
         return None
@@ -165,6 +235,20 @@ def _scope(root: Path) -> tuple[str, str] | None:
         return None
     tip = _remote_tip(root, base)
     return (target, tip) if tip else None
+
+
+def unshipped_commits(
+    root: Path, point: str, shipped: str, head: str = "HEAD"
+) -> frozenset[str] | None:
+    """The commits from `point` to `head` that the `shipped` commit lacks; None, so every commit is judged, when git cannot list them."""
+    done = subprocess.run(
+        ["git", "rev-list", head, "--not", point, shipped, "--"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return frozenset(done.stdout.split()) if done.returncode == 0 else None
 
 
 def _joins_other_base(root: Path, head: str, base: str, default: str, tip: str) -> bool:

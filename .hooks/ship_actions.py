@@ -14,12 +14,12 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext, suppress
 from functools import partial
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from xml.parsers.expat import ExpatError
 
 from challenge import known, shipping_note
 from gate_config import Group
-from generated_marks import GENERATOR_SUFFIXES, ONE_COMMIT
+from generated_marks import ONE_COMMIT, LocalizationOutput, written_by_generator
 from merge_landing import (
     SENT,
     authorize_merge,
@@ -38,6 +38,7 @@ from process_group import (
 from project_files import keeping
 from push_text import (
     PUSH_REF,
+    PUSH_REMOTE_REF,
     PUSH_TARGET,
     enforce_push_challenge,
     package_in_submodule,
@@ -77,6 +78,12 @@ from update import freshness_notice
 OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 DERIVED_DATA = Path.home() / "Library/Developer/Xcode/DerivedData"
+TIDY_PROGRAM = (
+    "import shutil, sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\n"
+    "try:\n    from stale_updates import tidy\n"
+    "    tidy(Path.cwd(), forced=True, session=Path(sys.argv[2]))\n"
+    "finally:\n    shutil.rmtree(sys.argv[1], ignore_errors=True)\n"
+)
 
 
 def remote_base(root: Path, branch: str | None) -> str | None:
@@ -193,49 +200,6 @@ def local_files(root: Path) -> list[tuple[str, bool]]:
 DIRECTIVE = re.compile(r"^[ \t]*(?:import|export|part)\s+([^;]*);", re.MULTILINE)
 QUOTED = re.compile(r"""['"]([^'"]+)['"]""")
 PACKAGE_NAME = re.compile(r"""^name:\s*["']?([^\s"']+)""", re.MULTILINE)
-
-
-type LocalizationOutput = tuple[PurePosixPath | None, str] | None
-
-
-def written_by_generator(
-    checkout: Path, name: str, mains: dict[Path, LocalizationOutput]
-) -> bool:
-    """A file that a tool of the project writes again; a link would let that tool write into the main checkout. `mains` holds each package's main gen-l10n file, read once."""
-    path = PurePosixPath(name)
-    if path.name.count(".") > 1 and not (
-        path.name.startswith(".env") and not path.name.endswith(GENERATOR_SUFFIXES)
-    ):
-        return True
-    for folder in path.parents:
-        package = checkout / folder
-        if (package / "l10n.yaml").is_file():
-            if package not in mains:
-                mains[package] = main_localization_file(package)
-            main = mains[package]
-            if main is None:
-                return False
-            output, file = main
-            relative = path.relative_to(folder)
-            stem, _, extension = file.partition(".")
-            # gen-l10n writes `<stem>_<language>.<extension>` only for each bare language code.
-            pat = rf"{re.escape(stem)}_[a-z]{{2,3}}\.{re.escape(extension)}"
-            return output in (None, relative.parent) and (
-                relative.name == file or re.fullmatch(pat, relative.name) is not None
-            )
-    return False
-
-
-def main_localization_file(package: Path) -> LocalizationOutput:
-    """The output folder and main file of gen-l10n; a python3 without PyYAML cannot read l10n.yaml, so the default name stands in any folder (None)."""
-    from dart_boundaries import localization_file, localization_main
-
-    try:
-        main = localization_main(package)
-    except ImportError:
-        default = localization_file({})
-        return None if default is None else (None, default.name)
-    return None if main is None else (main.parent, main.name)
 
 
 def dart_target(uri: str, folder: str, package: tuple[str, str] | None) -> str | None:
@@ -715,7 +679,7 @@ def check_pushes(root: Path) -> int:
         if base_environment is None:
             warn_ssh(root)
             base_environment = snapshot_environment(root)
-        environment = base_environment.copy()
+        environment = base_environment | {PUSH_REMOTE_REF: fields[2]}
         scan_only = ci and not package_in_submodule(root, revision)
         with snapshot(
             root, revision, environment, not scan_only, fields[0]
@@ -920,6 +884,53 @@ def pass_review(shipment: Shipment) -> None:
     record_ship(s.root, number, s.head_sha, s.method, s.delivery_target)
 
 
+def start_tidy(task: Path) -> None:
+    """Start the tidy of merged worktrees detached, so the command that asks for it never waits on it; it runs in the main checkout from a copy of this code, with the base interpreter behind any virtual environment, no site packages and a temporary folder outside `task`, and keeps `task`, so cleanup can remove `task` while it runs. A base interpreter inside `task` starts nothing; the daily tidy comes later."""
+    from dart_pubspec import _dir_identity, _is_under_dir, safe_temp_base
+    from update_runner import TIDY_LOG, lock_file
+
+    python = os.path.realpath(getattr(sys, "_base_executable", "") or sys.executable)
+    task_root = task.resolve()
+    if _is_under_dir(Path(python), task_root, _dir_identity(task_root)):
+        return
+    outside = safe_temp_base(task)
+    code = tempfile.mkdtemp(prefix="hard-eng-tidy-code-", dir=outside)
+    shutil.copytree(
+        Path(__file__).parent,
+        code,
+        ignore=shutil.ignore_patterns("__pycache__"),
+        dirs_exist_ok=True,
+    )
+    # The copy takes the age of its source, and a sweep removes an old folder.
+    os.utime(code)
+    log = lock_file(task).with_name(TIDY_LOG)
+    with log.open("a") as output:
+        subprocess.Popen(
+            [python, "-I", "-S", "-c", TIDY_PROGRAM, code, str(task)],
+            cwd=worktrees(task)[0]["worktree"],
+            env={**os.environ, "TMPDIR": outside},
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+
+def print_next_steps(stage: str) -> None:
+    if stage in {"merge", "delivered"}:
+        print(
+            "Put later delivery facts, such as a deploy ID, a phone check or a store "
+            "review, in a comment on the merged PR. Do not change the merged plan "
+            "for them."
+        )
+    if stage == "merge":
+        print(
+            "Run later steps from the main checkout, because a host app can remove "
+            "the task worktree after the merge. Copy the ignored files you need out "
+            "of the task worktree first."
+        )
+
+
 @keeping("records")
 def run(
     coordinator: Path,
@@ -949,8 +960,6 @@ def run(
         print(shipment.rule_note)
     bypassed = shipment.review_bypass
     if stage == "merge" and not landed:
-        from update_runner import start_tidy
-
         try:
             shipment = merge(target, shipment.plan, shipment, shipment.method)
         finally:
@@ -963,6 +972,7 @@ def run(
             "merge uses admin rights once every other requirement passes."
         )
     print(f"PASS ship {stage}: {pr_url} at {shipment.merged_sha or shipment.head_sha}")
+    print_next_steps(stage)
     return 0
 
 

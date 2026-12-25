@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import urllib.parse
 from collections.abc import Callable
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import cast
 
 from gate_config import Gate, JsonObject
-from project_files import KEPT, keep, keeping, parallel_map
+from project_files import KEPT, SOURCE_FILE, keep, keeping, parallel_map
 from tool_setup import RELEASE_AGE_SECONDS, release_cutoff
 
 VERSION_LINE = re.compile(r"\S+(?: v\S+|(?=\n[├└]──))")
@@ -351,6 +352,9 @@ def poetry_rows(text: str) -> list[Stale]:
 
 
 PUB_UPGRADE = ("pub", "upgrade", "--major-versions", "--unlock-transitive")
+IOS_COMMAND = "flutter build ios --config-only"
+MAC_STEP = f" Then, on a Mac, run `{IOS_COMMAND}` to refresh the iOS lock files."
+IOS_UNREFRESHED = f"the iOS lock files are not refreshed; on a Mac, run `{IOS_COMMAND}`"
 BUMP_HINT = " To apply these steps here, run `uv run --no-project --with pyyaml python .hooks/dependency_bump.py bump <steps file>`."
 HOLD_HINT = (
     " Or, while a release cannot be taken yet, add a hold to this freshness check's "
@@ -646,7 +650,11 @@ def repair_text(
         .format(recursive=recursive, names=names, age=RELEASE_AGE_SECONDS)
         .rstrip()
     )
-    return repair_step(f"Run `{step}`", on_base)
+    if tool != "flutter" or not (directory / "ios").is_dir():
+        return repair_step(f"Run `{step}`", on_base)
+    if sys.platform == "darwin":
+        return repair_step(f"Run `{step}`, then `{IOS_COMMAND}`", on_base)
+    return repair_step(f"Run `{step}`", on_base) + MAC_STEP
 
 
 def failure_text(
@@ -728,3 +736,36 @@ def validate_freshness(
         hint = BUMP_HINT if repair_commands(message) else ""
         raise ValueError(message + HOLD_HINT + hint)
     print(f"Every direct dependency is on its newest release {words[1]}")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        tell_action_pins(fetch, today)
+
+
+def tell_action_pins(fetch: Fetch, now: datetime) -> None:
+    """The action notice of an installed project, one time for each check; only a CI run calls it, never a hook. An error in it changes no result, and the lint refuses `except Exception`, so each class that a lookup, a file, a hold or a thread can raise is named."""
+    from http.client import HTTPException
+
+    root, _ = keep("references", ("freshness base",), lambda: (Path(), ""))
+
+    def tell() -> None:
+        try:
+            if (root / SOURCE_FILE).exists():
+                from tool_pins import action_notice
+
+                action_notice(root, fetch, now)
+        except (
+            ArithmeticError,
+            AttributeError,
+            HTTPException,
+            ImportError,
+            LookupError,
+            OSError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ) as error:
+            print(
+                f"The action pin notice stopped: {error!r}. "
+                "It changes no result of this check."
+            )
+
+    keep("references", ("action notice",), tell)

@@ -15,9 +15,19 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO
 
-from bun_reach import bun_node, link_bun_outside_mise
+from bun_reach import (
+    bun_node,
+    bun_tests_batch,
+    install_launcher,
+    link_bun_outside_mise,
+    report_start,
+    restart_from_cache,
+    shared_lock,
+    unmark_tools,
+    without_store_bun,
+)
 from fallow_report import native_scanner_command, partial_required_scan
-from gate_config import Gate, Group, JsonObject
+from gate_config import Gate, Group
 from project_files import SANDBOX_UV_TOOLS, parallel_map, shared_tool_folder
 from project_setup import package_script_invocation
 
@@ -60,51 +70,43 @@ MANAGED_PYTHON_SCANNERS = {"ruff", "pyrefly", "vulture", "semgrep", "zizmor", "p
 UVX_TOOLS = MANAGED_PYTHON_SCANNERS | {"skylos"}
 TOOL_VERSIONS: dict[str, str] = {
     "actionlint": "1.7.12",
-    "agent-browser": "0.45.0",
-    "appwrite-cli": "29.0.0",
+    "agent-browser": "0.45.1",
+    "appwrite-cli": "29.0.1",
     "biome": "2.6.11",
-    "bun": "1.4.5",
+    "bun": "1.5.0",
     "dart-decimate": "0.0.82",
     "deno": "2.9.9",
-    "fallow": "3.58.0",
+    "fallow": "3.59.1",
     "gitleaks": "8.30.1",
-    "jscpd": "5.4.3",
+    "jscpd": "5.4.4",
     "k6": "2.4.0",
-    "lhci": "0.17.0",
-    "mcp-server-appwrite": "3.0.1",
-    "mise": "2026.12.7",
-    "osv-scanner": "2.7.1",
+    "lhci": "0.18.0",
+    "mcp-server-appwrite": "3.2.1",
+    "mise": "2026.12.15",
+    "osv-scanner": "2.8.1",
     "poetry": "2.5.3",
     "pyrefly": "1.5.3",
     "react-doctor": "0.9.23",
-    "ruff": "0.17.7",
+    "ruff": "0.17.8",
     "semgrep": "1.187.0",
     "shellcheck": "0.12.0",
-    "skylos": "5.12.0",
-    "stryker": "10.1.1",
-    "supabase": "3.6.0",
+    "skylos": "5.13.0",
+    "stryker": "10.2.0",
+    "supabase": "3.7.0",
     "trivy": "0.77.0",
-    "tsc": "7.0.2",
+    "tsc": "7.1.2",
     "tsgo": "7.0.0-dev.20260707.2",
-    "uv": "0.13.15",
+    "uv": "0.14.0",
     "vulture": "2.16",
     "zizmor": "1.33.1",
 }
-SHELL_VERSION = "158.0.8127.107"
+SHELL_VERSION = "159.0.8154.112"
 SHELL_SHA256 = {
-    "linux64": "a471489f6d63a8bf235009d2a74f4465e9adff3c79eb8620602775a284b999af",
-    "linux-arm64": "efa5fb5763113b9ef27ca815ec53550e20626c033681a59a7f00bbbde7a59bcd",
-    "mac-arm64": "9ab7c86e4bee7ad5d0d6ae4eb7f23ebf82392cb404ed1e92664095bd152265e7",
-    "mac-x64": "342b6f94805bc36cfd19118e34991d8416956d79189cf027c6c1fd74d75b91b7",
+    "linux64": "698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802",
+    "linux-arm64": "c9133d3f2ab193c266b6b5611e65d30813c8168896e15d00440df4030757bd00",
+    "mac-arm64": "8f64b835cbc04ab0a6f6cf014fcf5b1acd97bc386045e96d5e3d8fddc9714a54",
+    "mac-x64": "07deeee4d25bd2e561f7c5c215dd777e0d691f2088956f73d473323a8d3075a8",
 }
-TOOL_HOLDS: list[JsonObject] = [
-    {
-        "package": "semgrep",
-        "version": "1.189.0",
-        "reason": "Semgrep 1.188.0 and 1.189.0 miss 22 await-in-loop findings that 1.187.0 reports (semgrep/semgrep#12131); the pin moves when a release passes the hot-path tests",
-        "until": "2026-12-26",
-    }
-]
 ROLE_TOOLS: dict[str, dict[str, tuple[str, ...]]] = {
     "python": {
         "format": ("ruff", "format"),
@@ -162,18 +164,24 @@ def quick_mode() -> bool:
     return "--quick" in sys.argv
 
 
-def yaml_python(*arguments: str, options: tuple[str, ...] = ()) -> list[str]:
-    command = ["uv", "run", *options, "--no-project", "--with", "pyyaml", "--python"]
+def yaml_python(
+    *arguments: str, options: tuple[str, ...] = (), requirement: str = "pyyaml"
+) -> list[str]:
+    command = ["uv", "run", *options, "--no-project", "--with", requirement, "--python"]
     return [*command, sys.executable, "python", *arguments]
 
 
 def ensure_python_runtime(*, options: tuple[str, ...] = ()) -> None:
-    if os.environ.pop(RESTARTED, None):
+    if restarted := os.environ.pop(RESTARTED, None):
+        report_start(restarted)
         # uv run set VIRTUAL_ENV to its throwaway; Poetry would sync and run gates there.
         os.environ.pop("VIRTUAL_ENV", None)
     if importlib.util.find_spec("yaml") is None:
-        os.environ[RESTARTED] = "1"
         try:
+            if "--offline" not in options:
+                # Returns when uv could not start the program; then ask the index.
+                restart_from_cache(options, RESTARTED)
+            os.environ[RESTARTED] = "1"
             os.execvp("uv", yaml_python(*sys.argv, options=options))
         except FileNotFoundError as error:
             raise FileNotFoundError(
@@ -268,6 +276,10 @@ def managed_command(command: list[str], directory: Path | None = None) -> list[s
     if command[0] in UVX_TOOLS:
         offline = ["--offline"] if quick_mode() else []
         tool = f"{command[0]}@{TOOL_VERSIONS[command[0]]}"
+        if command[0] == "poetry" and SANDBOX_UV_TOOLS in os.environ:
+            from sandbox_uv_cache import uvx_cache_options
+
+            offline += uvx_cache_options(os.environ)
         return ["uvx", *offline, tool, *command[1:]]
     if command[:2] == ["dart", "analyze"] and not any(
         argument == "--cache" or argument.startswith("--cache=")
@@ -367,7 +379,8 @@ def _group_executables(root: Path, groups: list[Group]) -> tuple[set[str], set[s
 def required_native_packages(root: Path, groups: list[Group]) -> list[str]:
     _, executables = _group_executables(root, groups)
     executables.discard("uv")
-    return sorted(package_spec(name) for name in executables & PACKAGES.keys())
+    native = sorted(package_spec(name) for name in executables & PACKAGES.keys())
+    return native + bun_tests_batch(groups)
 
 
 def provision_tools(
@@ -388,6 +401,7 @@ def provision_tools(
     if "uv" in executables and _uv_from_mise():
         executables.discard("uv")
     selected = sorted(package_spec(name) for name in executables & PACKAGES.keys())
+    selected += bun_tests_batch(groups)
     if selected and offline is not None:
         provision_batch(selected, timeout, offline=offline)
     elif selected:
@@ -454,12 +468,9 @@ def persistent_tool_folder() -> Path:
     return shared_tool_folder()
 
 
-def lost_scanner_note(output: str) -> str:
-    """The step for a failed quick gate whose pinned scanner left uv's cache."""
-    before, lost, _ = output.partition(UV_LOST_SCANNER)
-    if not (lost and before.split() and quick_mode()):
-        return ""
-    return NOT_INSTALLED.format(error=f"{before.split()[-1]} is not in uv's cache")
+def install_folder(package: str) -> str:
+    """The folder that mise installs a tool in, below `installs`."""
+    return package.replace(":", "-").replace("/", "-").replace("@", "")
 
 
 def tool_name(tool: str) -> str:
@@ -492,6 +503,8 @@ def provision_batch(
     environment.setdefault("MISE_STATE_DIR", str(storage / "mise/state"))
     environment.setdefault("BUN_INSTALL_CACHE_DIR", str(shared / "bun/cache"))
     environment["MISE_DATA_DIR"] = str(native_data_dir(shared))
+    used = (install_folder(tool_name(spec)) for spec in batch)
+    unmark_tools(environment["MISE_DATA_DIR"], used)
     bun_node(storage, environment)
     if shutil.which("gh"):
         cmd = 'gh auth token --hostname "$MISE_CREDENTIAL_HOST"'
@@ -509,6 +522,15 @@ def provision_batch(
         return
     print("Prepare native tools: " + ", ".join(batch), flush=True)
     provision_pinned(batch, storage, environment, timeout, launchers)
+    print_started(batch)
+
+
+def print_started(batch: list[str]) -> None:
+    """The version and the path of each native tool that the check just prepared; the setup proved that the path holds this version."""
+    names = {f"{pack}@{TOOL_VERSIONS[name]}": name for name, pack in PACKAGES.items()}
+    for spec in batch:
+        if (name := names.get(spec)) and (path := shutil.which(name)):
+            print(f"Tool: {name} {TOOL_VERSIONS[name]} at {path}", flush=True)
 
 
 def _flock(handle: IO[str], exclusive: bool = False, nonblock: bool = False) -> bool:
@@ -529,7 +551,10 @@ def _hold_storage(shared: Path, storage: Path) -> None:
         storage.mkdir(parents=True, exist_ok=True)
         prune_tool_versions(storage)
         lock = (storage / "use.lock").open("a")
-        _flock(lock)
+        if not _flock(lock, nonblock=True):
+            wait = "Waiting for a prune of the shared tool folder to end."
+            print(wait, file=sys.stderr, flush=True)
+            _flock(lock)
         HELD.append(lock)
         prune_checkouts(shared / "checkouts", checkout)
 
@@ -541,9 +566,17 @@ def checkout_storage(shared: Path) -> Path:
     return storage
 
 
-def prune_tool_versions(storage: Path) -> None:
+def _ours(tool: Path, storage: Path | None) -> bool:
+    """A link out of the store leads to files that are not Hard Eng's; a caller that names the folder has checked it."""
+    return not tool.is_symlink() and (
+        storage is None or tool.resolve().is_relative_to(storage.resolve())
+    )
+
+
+def prune_tool_versions(storage: Path, installs: Path | None = None) -> None:
     """Drop installed tool versions that the table no longer names when no check holds the shared store."""
-    installs = storage / "mise/data/installs"
+    bound = storage if installs is None else None
+    installs = installs or storage / "mise/data/installs"
     if not installs.is_dir():
         return
     pinned = set(TOOL_VERSIONS.values())
@@ -559,10 +592,11 @@ def prune_tool_versions(storage: Path) -> None:
             installed = [
                 entry for entry in entries if entry.is_dir() and not entry.is_symlink()
             ]
-            for entry in unneeded_versions(installed, pinned):
+            old = unneeded_versions(installed, pinned)
+            for entry in old if old and _ours(tool, bound) else ():
                 shutil.rmtree(entry, ignore_errors=True)
             for entry in entries:
-                if entry.is_symlink() and not entry.exists():
+                if entry.is_symlink() and not entry.exists() and _ours(tool, bound):
                     entry.unlink()
 
 
@@ -613,8 +647,7 @@ def held_launcher(launchers: Path) -> Generator[Path | None]:
             yield None
             return
         launchers.mkdir(parents=True, exist_ok=True)
-        with (launchers / f"{launcher.name}.lock").open("a") as lock:
-            _flock(lock)
+        with shared_lock(launchers / f"{launcher.name}.lock"):
             if (launcher / MISE_BINARY).is_file():
                 yield launcher
                 return
@@ -624,17 +657,12 @@ def held_launcher(launchers: Path) -> Generator[Path | None]:
 VERSION_ARGS = {"k6": "version"}
 
 
-def _all_pinned_dirs_present(installs: Path, batch: list[str]) -> bool:
-    if not batch or not installs.is_dir():
-        return False
-    for spec in batch:
-        name, sep, version = spec.rpartition("@")
-        if not sep or not version or version == "latest":
-            return False
-        slug = name.replace(":", "-").replace("/", "-").replace("@", "")
-        if not (installs / slug / version).is_dir():
-            return False
-    return True
+def pinned_folder(installs: Path, spec: str) -> Path | None:
+    name, sep, version = spec.rpartition("@")
+    if not sep or not version or version == "latest":
+        return None
+    folder = installs / install_folder(name) / version
+    return folder if folder.is_dir() else None
 
 
 def _resolve_offline(
@@ -647,7 +675,8 @@ def _resolve_offline(
     all_tools: bool = False,
 ) -> bool:
     data_directory = Path(environment["MISE_DATA_DIR"])
-    if all_tools and not _all_pinned_dirs_present(data_directory / "installs", batch):
+    installs = data_directory / "installs"
+    if all_tools and not (batch and all(pinned_folder(installs, s) for s in batch)):
         return False
     prefix = (
         ["env", "MISE_NPM_PACKAGE_MANAGER=bun", "MISE_OFFLINE=1", "mise"]
@@ -679,7 +708,7 @@ def _resolve_offline(
     ):
         return False
     previous_path = os.environ["PATH"]
-    os.environ["PATH"] = os.pathsep.join([*paths, previous_path])
+    os.environ["PATH"] = os.pathsep.join([*without_store_bun(paths), previous_path])
     if not broken_tools(
         batch, data_directory, timeout, all_tools=all_tools or bool(paths)
     ):
@@ -750,8 +779,10 @@ def broken_tools(
         try:
             _, error = probe.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
+            from gate_times import drained
+
             probe.kill()
-            error = probe.communicate()[1] + "\nno answer to --version"
+            error = drained(probe)[1] + "\nno answer to --version"
         if probe.returncode == 0:
             continue
         reason = (
@@ -921,7 +952,8 @@ def parsed_tool_paths(output: str, data_directory: Path) -> list[str]:
 
 def export_tool_paths(output: str, data_directory: Path) -> list[str]:
     tool_paths = parsed_tool_paths(output, data_directory)
-    os.environ["PATH"] = os.pathsep.join([*tool_paths, os.environ["PATH"]])
+    added = without_store_bun(tool_paths)
+    os.environ["PATH"] = os.pathsep.join([*added, os.environ["PATH"]])
     return tool_paths
 
 
@@ -938,8 +970,7 @@ def mise_launcher(
     launchers.mkdir(parents=True, exist_ok=True)
     version = TOOL_VERSIONS["mise"]
     installation = launchers / version
-    with (launchers / f"{version}.lock").open("a") as use:
-        _flock(use)
+    with shared_lock(launchers / f"{version}.lock"):
         with (launchers / "install.lock").open("a") as install:
             if _flock(install, True, (installation / MISE_BINARY).is_file()):
                 if not (installation / MISE_BINARY).is_file():
@@ -947,39 +978,6 @@ def mise_launcher(
                     install_launcher(installation, environment, timeout)
                 prune_launchers(launchers, version)
         yield installation / MISE_BINARY
-
-
-def install_launcher(
-    installation: Path, environment: dict[str, str], timeout: float
-) -> None:
-    staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=installation.parent))
-    try:
-        (staging / "package.json").write_text('{"private": true}\n')
-        package = f"{MISE_PACKAGE}@{installation.name}"
-        result = subprocess.run(
-            ["bun", "add", "--minimum-release-age=0", package],
-            cwd=staging,
-            env=environment,
-            text=True,
-            timeout=timeout,
-            capture_output=True,
-            check=False,
-        )
-        print(result.stderr, file=sys.stderr, end="")
-        result.check_returncode()
-        reported = subprocess.run(
-            [str(staging / MISE_BINARY), "--version"],
-            text=True,
-            timeout=timeout,
-            capture_output=True,
-            check=False,
-        ).stdout.split()
-        if reported[:1] != [installation.name]:
-            raise ValueError(f"mise {installation.name} failed its installation check")
-        staging.rename(installation)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
 
 
 def prune_launchers(launchers: Path, current: str) -> None:
@@ -995,3 +993,4 @@ def prune_launchers(launchers: Path, current: str) -> None:
             if not _flock(lock, exclusive=True, nonblock=True):
                 continue
             shutil.rmtree(path, ignore_errors=True)
+            (launchers / f"{path.name}.lock").unlink()

@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 
 from gate_config import SOURCE_FILE, regular_file
 from plans import _git_output, _is_test
-from project_files import GIT_LISTING, scan_exclusions
+from project_files import GIT_LISTING, left_out, scan_exclusions
 from source_scan import (
     NOT_LINE_BREAK,
     blank_spans,
@@ -132,6 +132,10 @@ RULE_PROOFS = {
         ".hooks/temp_budget.py::space_problem",
         "tests/test_rule_proofs.py::full_temp_folder",
     ),
+    "HE-TEST-RUNS": (
+        ".hooks/whole_project.py::validate_whole_project",
+        "tests/test_rule_proofs.py::unrun_test",
+    ),
     "HE-ENV-CONFIG": (
         ".hooks/env_config.py::env_config_findings",
         "tests/test_rule_proofs.py::undeclared_environment",
@@ -206,6 +210,7 @@ def requirement_references(root: Path) -> list[tuple[str, int, str]]:
             r"(HE|REQ)-[A-Z0-9]",
             "--",
             *project_pathspec(root),
+            *left_out(),
         )
     except subprocess.CalledProcessError as error:
         if error.returncode == 1:
@@ -471,6 +476,7 @@ def copied_requirements(root: Path, entries: dict[str, tuple[str, str]]) -> list
         "--",
         ":(icase)*.md",
         *project_pathspec(root),
+        *left_out(),
     ).split("\0")
     errors: list[str] = []
     for name in sorted(set(listed) - {""}):
@@ -504,10 +510,16 @@ def validate_requirements(root: Path) -> None:
             # A one-part token such as a codec name is an ID only when the registry holds it.
             if proof == "retired" or proof == "unknown" and requirement.count("-") > 1:
                 errors.append(f"{path}:{line} names {proof} {requirement}")
+    newer = any(" names unknown HE-" in error for error in errors)
     errors += unproven_requirements(root, entries, references, bodies)
     errors += copied_requirements(root, entries)
     if errors:
         raise ValueError(
             "HE-REQUIREMENT-REGISTRY: Requirement registry is out of date: "
             + "; ".join(errors)
+            + (
+                ". If an unknown ID is a rule of a newer Hard Eng release that is not "
+                "installed yet, describe the rule in words until the update lands"
+            )
+            * newer
         )

@@ -7,6 +7,7 @@ import re
 import sys
 from pathlib import Path
 
+from appwrite_mcp_start import MCP_KEY, MCP_LAUNCH, installed_lines, moved_start
 from gate_config import GateConfig, JsonObject
 from local_stack import (
     CI_RUN,
@@ -14,11 +15,18 @@ from local_stack import (
     CLI_PINS,
     E2E_STEP,
     EXACT,
+    FLUTTER_REPORT,
     JOB,
+    KEEP_TITLE,
+    OUTPUT,
+    SECRET_FIX,
+    TRACE_FLAGS,
     Suite,
-    code_lines,
     e2e_suite,
+    one_playwright_run,
+    output_folder,
     project_backends,
+    runs_command,
     runs_local_e2e,
 )
 from local_stack_layout import SCRIPT
@@ -59,9 +67,19 @@ RUN_E2E = (
     '          bun x --package="$MISE_PACKAGE" mise --no-config install "${tools[@]}" &&\n'
     '          bun x --package="$MISE_PACKAGE" mise --no-config exec "${tools[@]}" -- %s\n'
 )
+KEEP_NAME = f"      - name: {KEEP_TITLE}\n"
+KEEP = (
+    KEEP_NAME + "        if: failure()\n"
+    "        uses: %s\n"
+    "        with:\n"
+    "          name: e2e-recording-${{ github.run_attempt }}\n"
+    "          path: %s\n"
+)
+STOP_TITLE = "Stop the local stack and remove its volumes"
+STOP_NAME = f"      - name: {STOP_TITLE}\n"
 STOP = (
-    "      - name: Stop the local stack and remove its volumes\n"
-    "        if: always() && steps.impact.outputs.proven != 'true' && steps.changed.outputs.run == 'true'\n"
+    STOP_NAME
+    + "        if: always() && steps.impact.outputs.proven != 'true' && steps.changed.outputs.run == 'true'\n"
     "        env:\n" + STACK_NAME + f"        run: {CI_STOP}\n"
 )
 CHANGED = (
@@ -194,7 +212,7 @@ def add_local_stack_job(
     """Add the job once to the generated workflow, as a required check."""
     if not local_stack_backends(root):
         return content
-    if CI_RUN not in content:
+    if not runs_command(content, CI_RUN):
         if not _job_wanted(root, changes)[0]:
             return content
         job = local_stack_job(root, template)
@@ -209,8 +227,105 @@ def add_local_stack_job(
         end = after.start() if after else len(content)
         tail = "\n" + content[end:] if after else ""
         content = content[:end].rstrip("\n") + "\n\n" + job + tail
+    if KEEP_NAME not in content:
+        content = _with_keep(root, content)
     _require_job(config)
     return content
+
+
+def _with_keep(root: Path, content: str) -> str:
+    """Add the recording step before the stop step of the generated job, only when that job reads no secret (CI secret upload rule); else print the step for the owner."""
+    from ci_cache import workflow_parts
+    from ci_secret_upload import github_secret_names
+    from local_stack import upload_step
+
+    data, jobs = workflow_parts(content)
+    if not jobs:
+        print(
+            "Local stack: recording step not added: Hard Eng cannot read the workflow as YAML, "
+            "so it cannot check the secret reads; correct the YAML, then run "
+            "`python3 .hooks/hard-eng.py local-stack write` again.",
+            file=sys.stderr,
+        )
+        return content
+    job = jobs.get(JOB)
+    steps = job.get("steps") if isinstance(job, dict) else None
+    steps = steps if isinstance(steps, list) else []
+    run = _step_number(steps, "run", CI_RUN)
+    runner = job if run else _e2e_job(jobs)
+    if secrets := github_secret_names(data.get("env"), runner):
+        print(
+            f"Local stack: recording step not added: the job that runs `{CI_RUN}` reads "
+            f"{', '.join(secrets)}; {SECRET_FIX}.",
+            file=sys.stderr,
+        )
+        return content
+    suite, _ = e2e_suite(*project_files(root))
+    folder = output_folder(suite)
+    from ci_cache import step_spans
+
+    stop = _step_number(steps, "name", STOP_TITLE)
+    span = step_spans(content).get((JOB, stop)) if run and stop > run else None
+    line = content.rfind("\n", 0, span[0]) + 1 if span else -1
+    if line < 0 or not content.startswith(STOP_NAME, line):
+        print(
+            f"Local stack: recording step not added: no `{JOB}` job with the generated stop step; "
+            f"add {upload_step(folder)} after the step that runs `{CI_RUN}`.",
+            file=sys.stderr,
+        )
+        return content
+    from shards import UPLOAD
+
+    added = content[:line] + KEEP % (UPLOAD, folder) + content[line:]
+    shared = [
+        f"`{name}`"
+        for name, other in workflow_parts(added)[1].items()
+        if name != JOB
+        and isinstance(other, dict)
+        and isinstance(other.get("steps"), list)
+        and _step_number(other["steps"], "name", KEEP_TITLE)
+    ]
+    if shared:
+        print(
+            f"Local stack: recording step not added: the `{JOB}` job shares its steps with "
+            f"{', '.join(shared)} through a YAML anchor, so an added step runs there too; "
+            f"give `{JOB}` its own steps, then run "
+            "`python3 .hooks/hard-eng.py local-stack write` again.",
+            file=sys.stderr,
+        )
+        return content
+    return added
+
+
+def _step_number(steps: list[object], field: str, text: str) -> int:
+    """The 1-based number of the first step whose `run` lines hold `text`, or whose `name` is `text`; 0 when none."""
+    return next(
+        (
+            number
+            for number, step in enumerate(steps, 1)
+            if isinstance(step, dict)
+            and (
+                runs_command(str(step.get(field, "")), text)
+                if field == "run"
+                else step.get(field) == text
+            )
+        ),
+        0,
+    )
+
+
+def _e2e_job(jobs: dict[object, object]) -> object:
+    """The first job with a step that runs the local stack's E2E mode, or None."""
+    return next(
+        (
+            job
+            for job in jobs.values()
+            if isinstance(job, dict)
+            and isinstance(steps := job.get("steps"), list)
+            and _step_number(steps, "run", CI_RUN)
+        ),
+        None,
+    )
 
 
 def _job_wanted(
@@ -224,7 +339,7 @@ def _job_wanted(
     if runs_local_e2e(list(texts), texts):
         return False, None
     suite, _ = e2e_suite(*project_files(root))
-    if suite and any(suite.command in code_lines(text) for text in texts.values()):
+    if suite and any(runs_command(text, suite.command) for text in texts.values()):
         print(
             f"Local stack: a CI job already runs `{suite.command}`; make it run `{CI_RUN}` instead of adding a second E2E job.",
             file=sys.stderr,
@@ -270,6 +385,7 @@ def playwright_version(root: Path, suite: Suite) -> str:
 
 NAME_LINES = """#!/bin/sh
 set -eu
+unset CDPATH
 cd "$(dirname "$0")/.."
 mkdir -p .local-stack
 [ -n "${{LOCAL_STACK_NAME:-}}" ] || LOCAL_STACK_NAME=$(cat .local-stack/name 2>/dev/null || echo "ls$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')")
@@ -294,8 +410,34 @@ supabase migration up
 {serve}
 """
 )
-MCP_LAUNCH = 'APPWRITE_ENDPOINT="$endpoint" APPWRITE_PROJECT_ID="$project" APPWRITE_API_KEY="$(cat .local-stack/appwrite-key)" exec uvx mcp-server-appwrite@'
-MCP_PIN = re.compile(rf"(?m)^([ \t]*{re.escape(MCP_LAUNCH)}){EXACT}$")
+CALL_REASON = """
+import json, os, pathlib, sys
+name, status, jar = sys.argv[1:]
+body = sys.stdin.buffer.read().decode(errors="replace")
+try:
+    text, limit = str(json.loads(body)["message"]), None
+except (ValueError, KeyError, TypeError):
+    text, limit = body, 200
+hidden = [os.environ["console_secret"]]
+if pathlib.Path(jar).is_file():
+    hidden += [line.split("\\t")[-1] for line in pathlib.Path(jar).read_text().splitlines() if "\\t" in line]
+for value in filter(None, hidden):
+    text = text.replace(value, "***")
+text = " ".join(text.split())[:limit] or "no message"
+sys.stdout.buffer.write(f"{name}: HTTP {status}: {text}".encode(errors="replace"))
+"""
+KEY_SECRET = """
+import json, sys
+try:
+    answer = json.load(sys.stdin)
+except ValueError:
+    answer = {}
+answer = answer if isinstance(answer, dict) else {}
+if not answer.get("secret"):
+    fields = " ".join(", ".join(answer).split()) or "none"
+    sys.exit(f"key: a good answer with no secret; its fields: {fields}")
+print(answer["secret"])
+"""
 APPWRITE_START = (
     NAME_LINES
     + """export COMPOSE_PROJECT_NAME="$LOCAL_STACK_NAME"
@@ -307,8 +449,7 @@ fi
 endpoint=http://localhost:{port}/v1
 project=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["projectId"])' {config})
 if [ "${{1:-}}" = mcp ]; then
-  [ -s .local-stack/appwrite-key ] || {{ echo "Start the local stack first: sh scripts/local-stack.sh" >&2; exit 1; }}
-  {launch}{mcp}
+{key}{installed}  {launch}{mcp}
 fi
 if [ ! -f "$settings" ]; then
   sed "s/=local-stack-secret$/=$(openssl rand -hex 32)/" appwrite/.env.example > "$settings"
@@ -324,11 +465,37 @@ until curl -fsS "$endpoint/health/version" > /dev/null 2>&1; do
 done
 jar=.local-stack/console-session
 console() {{ curl -sS -b "$jar" -c "$jar" -H "X-Appwrite-Project: console" -H "content-type: application/json" "$@"; }}
-console -o /dev/null -d "{{\\"userId\\":\\"unique()\\",\\"email\\":\\"local@example.com\\",\\"password\\":\\"$console_secret\\"}}" "$endpoint/account"
-console -o /dev/null -d "{{\\"email\\":\\"local@example.com\\",\\"password\\":\\"$console_secret\\"}}" "$endpoint/account/sessions/email"
-console -o /dev/null -d '{{"teamId":"local","name":"Local"}}' "$endpoint/teams"
-console -o /dev/null -d "{{\\"projectId\\":\\"$project\\",\\"name\\":\\"$project\\",\\"teamId\\":\\"local\\",\\"region\\":\\"default\\"}}" "$endpoint/projects"
-key=$(console -d '{{"keyId":"unique()","name":"local-stack","scopes":{scopes}}}' "$endpoint/projects/$project/keys" | python3 -c 'import json, sys; print(json.load(sys.stdin)["secret"])')
+rm -f "$jar"
+failed=
+setup_call() {{
+  reply=$(console -w '\\n%{{http_code}}' -d "$3" "$endpoint/$2") || :
+  status=$(printf '%s\\n' "$reply" | tail -n 1)
+  reply=${{reply%"$status"}}
+  case "$status" in 2[0-9][0-9]) return 0 ;; esac
+  failed="$failed$(printf '%s' "$reply" | console_secret="$console_secret" python3 -c '{reason}' "$1" "$status" "$jar")
+"
+  return 1
+}}
+refuse() {{
+  printf '%s' "$failed" >&2
+  exit 1
+}}
+for wait in 2 4 8 16 30 30 30 none; do
+  before=$failed
+  failed=
+  setup_call account account "{{\\"userId\\":\\"unique()\\",\\"email\\":\\"local@example.com\\",\\"password\\":\\"$console_secret\\"}}" || :
+  if setup_call session account/sessions/email "{{\\"email\\":\\"local@example.com\\",\\"password\\":\\"$console_secret\\"}}"; then break; fi
+  if [ "$status" = 429 ]; then
+    failed=$before$failed
+    refuse
+  fi
+  [ "$wait" != none ] || refuse
+  sleep "$wait"
+done
+setup_call team teams '{{"teamId":"local","name":"Local"}}' || :
+setup_call project projects "{{\\"projectId\\":\\"$project\\",\\"name\\":\\"$project\\",\\"teamId\\":\\"local\\",\\"region\\":\\"default\\"}}" || :
+setup_call key "projects/$project/keys" '{{"keyId":"unique()","name":"local-stack","scopes":{scopes}}}' || refuse
+key=$(printf '%s' "$reply" | python3 -c '{secret}') || refuse
 rm -f .local-stack/appwrite-key
 (umask 077 && printf '%s\\n' "$key" > .local-stack/appwrite-key)
 appwrite() {{ HOME="$PWD/.local-stack" bun x appwrite-cli@{cli} "$@"; }}
@@ -375,8 +542,8 @@ APPWRITE_SCOPES = [
 HTTP_PORT = re.compile(r"(?m)^_APP_HTTP_PORT=\"?(\d+)\"?\s*$")
 FILE_VARIABLE = "APP_ENVIRONMENT_FILE=environments/local.json"
 IGNORED = {
-    "Supabase": (".local-stack/",),
-    "Appwrite": (".local-stack/", ".local-stack.appwrite.json"),
+    "Supabase": (".local-stack/", f"{OUTPUT}/"),
+    "Appwrite": (".local-stack/", ".local-stack.appwrite.json", f"{OUTPUT}/"),
 }
 
 
@@ -442,10 +609,8 @@ def e2e_line(root: Path) -> tuple[str | None, str]:
             for driver, target in pairs
         ) + "\n  exit 0", ""
     if suite.kind == "flutter":
-        return (
-            f"{enter}exec {suite.command} -d flutter-tester --dart-define={defined}",
-            "",
-        )
+        line = f"exec {suite.command} {FLUTTER_REPORT} -d flutter-tester"
+        return f"{enter}{line} --dart-define={defined}", ""
     manifest = json.loads(
         texts.get(
             f"{suite.package}/package.json" if suite.package else "package.json", "{}"
@@ -457,8 +622,10 @@ def e2e_line(root: Path) -> tuple[str | None, str]:
     )
     install = "\n  bun x playwright install ${CI:+--with-deps}" if browsers else ""
     variable = 'APP_ENVIRONMENT_FILE="$file"' if suite.package else FILE_VARIABLE
+    script = str(manifest.get("scripts", {}).get(suite.command.split()[-1], ""))
+    trace = TRACE_FLAGS if browsers and one_playwright_run(script) else ""
     return (
-        f"{enter}bun install --frozen-lockfile{install}\n  {variable} exec {suite.command}",
+        f"{enter}bun install --frozen-lockfile{install}\n  {variable} exec {suite.command}{trace}",
         "",
     )
 
@@ -514,6 +681,10 @@ def start_script(root: Path, backends: list[str]) -> tuple[str | None, str]:
             config=config,
             scopes=json.dumps(APPWRITE_SCOPES, separators=(",", ":")),
             cli=cli_version(root, "Appwrite"),
+            reason=CALL_REASON,
+            secret=KEY_SECRET,
+            key=MCP_KEY,
+            installed=installed_lines(TOOL_VERSIONS["mcp-server-appwrite"]),
             launch=MCP_LAUNCH,
             mcp=TOOL_VERSIONS["mcp-server-appwrite"],
             serve=serve,
@@ -581,13 +752,37 @@ def cli_version(root: Path, backend: str) -> str:
     return (found[1] or found[2]) if found else TOOL_VERSIONS[package]
 
 
+def update_branch_settles(root: Path) -> bool:
+    """Whether the update branch holds this commit and its files leave no Sentry notice (#1478)."""
+    import subprocess
+    import tempfile
+
+    from env_config import sentry_notice
+    from project_files import GIT_LISTING, UPDATE_BRANCH, UPDATE_REF
+
+    def git(*words: str) -> bool:
+        quiet = [*GIT_LISTING, "-c", "core.hooksPath=/dev/null"]
+        done = subprocess.run(
+            [*quiet, *words], cwd=root, capture_output=True, check=False
+        )
+        return done.returncode == 0
+
+    if not git("merge-base", "--is-ancestor", "HEAD", UPDATE_REF):
+        return False
+    with tempfile.TemporaryDirectory(prefix="hard-eng-update-") as folder:
+        if not git("clone", "-q", "--shared", "--branch", UPDATE_BRANCH, ".", folder):
+            return False
+        return sentry_notice(Path(folder), _ci_texts(Path(folder))) is None
+
+
 def plan_local_stack(root: Path, changes: dict[str, str]) -> None:
-    """Add the start script for the detected backend when the project has none; in one that exists, move only the generated CLI and MCP server pins to their owners."""
+    """Add the start script for the detected backend when the project has none; in one that exists, move only the generated CLI and MCP server pins to their owners and give the generated MCP start its installed-server lines."""
     import sys
 
     from env_config import sentry_notice
 
-    if notice := sentry_notice(root, _ci_texts(root)):
+    notice = sentry_notice(root, _ci_texts(root))
+    if notice and not update_branch_settles(root):
         print(notice, file=sys.stderr)
     backends = local_stack_backends(root)
     if not backends or SCRIPT in changes:
@@ -604,7 +799,7 @@ def plan_local_stack(root: Path, changes: dict[str, str]) -> None:
             from tool_setup import TOOL_VERSIONS
 
             server = TOOL_VERSIONS["mcp-server-appwrite"]
-            new = MCP_PIN.sub(rf"\g<1>{server}", new)
+            new = moved_start(new, server)
         if new != old:
             changes[SCRIPT] = new
         return
@@ -625,7 +820,7 @@ def write_command(root: Path) -> int:
     """`local-stack write`: add the missing start script and CI job in this checkout."""
     import json
 
-    from gate_config import json_file
+    from gates_layout import gates_text
     from gitlab_ci import GITLAB_CI_FILE, GITLAB_MANAGED_MARKER, configure_gitlab_ci
 
     changes: dict[str, str] = {}
@@ -635,7 +830,8 @@ def write_command(root: Path) -> int:
     managed = gitlab.is_file() and gitlab.read_text().startswith(GITLAB_MANAGED_MARKER)
     gates = root / "hard-eng.gates.json"
     if (workflow.is_file() or managed) and gates.is_file():
-        config = json.loads(gates.read_text())
+        text = gates.read_text()
+        config = json.loads(text)
         before = json.dumps(config)
         if managed:
             configure_gitlab_ci(root, config, changes)
@@ -645,7 +841,7 @@ def write_command(root: Path) -> int:
             if updated != content:
                 changes[".github/workflows/hard-eng.yml"] = updated
         if json.dumps(config) != before:
-            changes["hard-eng.gates.json"] = json_file(root, config)
+            changes["hard-eng.gates.json"] = gates_text(root, text, config)
     for name, text in sorted(changes.items()):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text(text)
@@ -666,6 +862,9 @@ def local_stack_command(
     if action == "changed":
         return changed_command(root, base or "")
     if action == "write":
+        from tool_setup import ensure_python_runtime
+
+        ensure_python_runtime()
         return write_command(root)
     from local_stack_smoke import smoke_command
 

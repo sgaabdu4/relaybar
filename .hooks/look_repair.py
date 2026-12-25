@@ -5,10 +5,20 @@ from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 
-from look_answer import FRAME, answer_lines, judge, recheck_lines
-from look_ends import Ends, without_uncounted
+from challenge import common_dir, note_reviewer_failure
+from look_answer import (
+    FRAME,
+    answer_lines,
+    judge,
+    judged_names,
+    part_says,
+    recheck_lines,
+    settled_quotes,
+    stated_lines,
+)
+from look_ends import Ends, without_old_fails, without_uncounted
 from look_facts import item_keys
-from look_records import with_code_decisions, with_earlier_fails
+from look_records import shown_line, with_code_decisions, with_earlier_fails
 from look_reviewer import folder_proof, run_reviewer
 from plans import split_rule_line
 
@@ -36,7 +46,9 @@ def repaired(
     with tempfile.TemporaryDirectory(prefix="hard-eng-look-fix-") as temporary:
         folder = Path(temporary).resolve()
         prompt = PROMPT.format(refusal=first[0], answer=answer)
-        result, _, failed = run_reviewer(reviewer, folder, prompt, root)
+        result, problem, failed = run_reviewer(reviewer, folder, prompt, root)
+        if failed and root is not None:
+            note_reviewer_failure(common_dir(root), root, reviewer, problem)
         text = (
             ""
             if failed or result is None
@@ -52,18 +64,19 @@ def kept_frames(
     frames: dict[str, dict[str, object] | None],
     ends: Ends,
     earlier: list[tuple[str, str]],
-) -> list[str]:
+) -> tuple[list[str], list[dict[str, str]]]:
     """The frames that a refused answer leaves unnamed: none unless the refusal is about one item. Then the answer's rule lines go through the stages that a judged answer goes through, and each frame is kept that neither the refused item nor a Fail line left by them names. A refusal of the whole answer, such as a skipped rule, keeps none."""
     if not refusal.startswith(ITEM_REFUSAL):
-        return []
+        return [], []
     lines = [
         line
         for line in answer_lines(answer.strip().splitlines())
         if split_rule_line(line)[1] in {"Pass", "Fail", "N/A"}
     ]
     _, lines = with_code_decisions("findings", lines, frames)
-    _, lines, _ = without_uncounted("findings", lines, ends)
-    _, lines = with_earlier_fails("findings", lines, earlier)
+    _, lines, moved = without_uncounted("findings", lines, ends)
+    kept, old = without_old_fails(earlier, ends)
+    _, lines = with_earlier_fails("findings", lines, kept)
     refused = refusal.removeprefix(ITEM_REFUSAL).partition("`")[0]
     named = set(FRAME.findall(refused)) | {
         frame
@@ -71,7 +84,13 @@ def kept_frames(
         if split_rule_line(line)[1] == "Fail"
         for frame in FRAME.findall(line)
     }
-    return [name for name in names if name not in named]
+    kept_names = [name for name in names if name not in named]
+    moved += [entry for entry in old if entry not in moved]
+    return kept_names, [
+        entry
+        for entry in moved
+        if entry["item"].partition(":")[0].strip() in kept_names
+    ]
 
 
 def finish(
@@ -94,6 +113,7 @@ def finish(
     keys = {name: item_keys(frame) if frame else {} for name, frame in frames.items()}
     read = {name: name in times for name in names}
     rechecks = [rule for rule, _ in items]
+    cited = {frame: delta.cites for frame, delta in (ends.delta | ends.added).items()}
     answer, (outcome, rule_lines, details) = repaired(
         reviewer,
         root,
@@ -106,16 +126,27 @@ def finish(
             unmeasured=unmeasured,
             rechecks=rechecks,
             keys=keys,
+            cited=cited,
+            shown=[(rule, shown_line(text)) for rule, text in items],
         ),
     )
     if outcome.startswith("not done"):
         record["answer"] = answer
-        if kept := kept_frames(outcome, answer, names, frames, ends, earlier_fails):
+        kept, moved = kept_frames(outcome, answer, names, frames, ends, earlier_fails)
+        if kept:
             record["kept"] = kept
+        if moved:
+            record["not_counted"] = moved
     else:
         outcome, rule_lines = with_code_decisions(outcome, rule_lines, frames)
-        outcome, rule_lines, moved = without_uncounted(outcome, rule_lines, ends)
+        wanted = judged_names(unmeasured)
+        stated = stated_lines(answer, wanted)
+        says = part_says(stated, wanted, cited)
+        outcome, rule_lines, moved = without_uncounted(outcome, rule_lines, ends, says)
+        earlier_fails, old = without_old_fails(earlier_fails, ends)
         outcome, rule_lines = with_earlier_fails(outcome, rule_lines, earlier_fails)
+        rule_lines = settled_quotes(rule_lines, stated, cited, items)
+        moved += [entry for entry in old if entry not in moved]
         if moved:
             record["not_counted"] = moved
     record.update(

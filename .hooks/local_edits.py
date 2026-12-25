@@ -1,11 +1,38 @@
+import os
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
+
+from project_files import UPDATE_BRANCH
 
 MERGED_SKILL = ".agents/skills/trello-coordinator/"
 SHOWN_LINES = 40
 CONFLICT_HEADING = "has local edits on the same lines as this update."
 SETUP_STOPPED = "Setup stopped: "
+WHOSE_EDITS = "A person or an agent made these edits, or a Git hook of the project or a stopped update left them."
+
+
+RERUN = f"then rerun `python3 .hooks/hard-eng.py update`, which leaves that checkout alone. {WHOSE_EDITS}"
+
+
+def _unhooked(holder: Path) -> str:
+    return f"git -C {shlex.quote(str(holder))} -c core.hooksPath={os.devnull}"
+
+
+def leave_step(holder: Path) -> str:
+    """The command that takes the update checkout off its branch with every edit in place. It makes no branch: a new name on that commit would hide a person's commit from the next update."""
+    return f"{_unhooked(holder)} switch --detach"
+
+
+def edits_stay(checkout: Path, holder: Path) -> str:
+    """The refusal for edits in `checkout`, which is the update checkout `holder` or a submodule in it."""
+    return f"The checkout {checkout} has edits that are not committed. Leave {UPDATE_BRANCH} with `{leave_step(holder)}`; the edits stay in {checkout} with no branch checked out, {RERUN}"
+
+
+def edits_back(holder: Path) -> str:
+    """The step after a stash at the commit of a stopped update: a new branch there takes the edits with no conflict, and with the hooks off no hook writes them again."""
+    return f"put the edits back on a new branch of their own with `{_unhooked(holder)} stash branch <branch>`, {RERUN}"
 
 
 def differs(root: Path, name: str) -> ValueError:
@@ -213,8 +240,9 @@ def refuse_untracked_overlap(
     repair: bool,
     *,
     ignored_only: bool,
+    written: frozenset[str] | None = None,
 ) -> None:
-    """The candidate never held this checkout's ignored or untracked files, so a pull could replace them."""
+    """The candidate never held this checkout's ignored or untracked files, so a pull could replace them. In a setup rerun, `written` names the files that the run wrote: a file that already holds the bytes the update writes there loses nothing, nor do the written files, so they alone pass; beside another file they are named too, since the next run writes them again from the checkout that the person fixed."""
     from update import local_state
 
     changed = subprocess.check_output(
@@ -234,11 +262,14 @@ def refuse_untracked_overlap(
     }
     states = ("!! ",) if ignored_only else ("?? ", "!! ")
     found = [
-        line[3:].strip('"')
+        line[3:]
         for line in local_state(root, [*names, *sorted(parents)])
         if line.startswith(states)
     ]
-    if found:
+    if found and written is not None:
+        same = landed_bytes(root, landed, found)
+        found = [name for name in found if name not in same]
+    if not set(found) <= (written or frozenset()):
         from hook_chain import SETUP_COMMAND
         from update_runner import remember_failure, update_attempt
 
@@ -250,6 +281,23 @@ def refuse_untracked_overlap(
         if not repair:
             remember_failure(root, update_attempt(tip, revision), error)
         raise error
+
+
+def landed_bytes(root: Path, landed: str, names: list[str]) -> set[str]:
+    """The names whose plain file holds the same bytes as the file that `landed` puts there."""
+    from plan_texts import batch_git_blobs
+
+    files = [
+        name
+        for name in names
+        if (root / name).is_file() and not (root / name).is_symlink()
+    ]
+    blobs = batch_git_blobs(root, [f"{landed}:{name}" for name in files])
+    return {
+        name
+        for name in files
+        if blobs.get(f"{landed}:{name}") == (root / name).read_bytes()
+    }
 
 
 SETUP_WRITABLE_NAMES = frozenset(

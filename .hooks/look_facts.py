@@ -445,6 +445,10 @@ def measured_text(measured: dict[str, object]) -> str:
         lines.append(
             "frame checks (blank-main, frame-remount, page-loading): not checked: canvas app; the page draws its content into one canvas"
         )
+    if measured.get("script_motion"):
+        lines.append(
+            "motion by script: not checked; a Web Animation or an inline transform moves the page"
+        )
     return "\n".join(lines)
 
 
@@ -585,6 +589,18 @@ def _centred(element: str, measured: dict[str, object]) -> tuple[bool, str] | No
     return True, f"text-align {held[0].get('align')}, not centred in its parent"
 
 
+def true_centred(element: str, claim: str, measured: dict[str, object]) -> bool:
+    """A centred claim that every measured text of the element confirms. It names no measured fault, so only the reviewer's reading stands behind it."""
+    if claimed_state("align", claim) != "centred":
+        return False
+    held = [
+        row["centred"]
+        for row in _held(measured, "texts", _at, element)
+        if isinstance(row.get("centred"), bool)
+    ]
+    return bool(held) and all(held)
+
+
 def _touch(element: str, measured: dict[str, object]) -> tuple[bool, str] | None:
     """A touch claim is disproved by a measured gap above 0; a measured gap of 0 leaves the item with the reviewer."""
     held = [
@@ -621,7 +637,9 @@ WEIGHT_CLAIM = re.compile(
 LINE_CLAIM = re.compile(rf"(?i)\s*{LEAD}(higher|lower|taller|shorter)\s+than\b(.*)")
 
 
-def _named_after(rest: str, keys: Iterable[str], element: str) -> list[str]:
+def _named_after(
+    rest: str, keys: Iterable[str], element: str, *, complete: bool = False
+) -> list[str]:
     """The keys that open the text `rest`, as a list joined by commas, `and` or `or`; the list ends at the first other word, and never holds the element itself."""
     named: list[str] = []
     by_length = sorted(keys, key=len, reverse=True)
@@ -636,13 +654,29 @@ def _named_after(rest: str, keys: Iterable[str], element: str) -> list[str]:
             "",
         )
         if not key:
-            break
+            return [] if complete else named
         named.append(key)
         joined = NAME_JOIN.match(rest[len(key) :])
         if not joined:
             break
         rest = rest[len(key) + joined.end() :]
     return named
+
+
+def claim_keys(
+    kind: str, element: str, claim: str, measured: dict[str, object]
+) -> set[str] | None:
+    """The element and each named comparison key, or None if a comparison cannot be resolved."""
+    note = claim.replace("’", "'")
+    if kind == "weight" and (found := WEIGHT_CLAIM.match(note)):
+        weights = _weights(measured)
+        named = _named_after(found[2].strip(), weights, element, complete=True)
+        return {element, *(weights[key][0] for key in named)} if named else None
+    if kind == "line" and (found := LINE_CLAIM.match(note)):
+        rows = dict(_line_rows(measured))
+        named = _named_after(found[2].strip(), rows, element, complete=True)
+        return {element, *named} if named else None
+    return {element}
 
 
 def _line_claim(

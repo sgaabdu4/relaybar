@@ -3,7 +3,7 @@
 import fnmatch
 import json
 from bisect import bisect_left
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -23,6 +23,7 @@ def values_of(part: Mapping[str, object], name: str) -> list[float | None]:
 
 
 Slots = dict[tuple[str, int], set[float]]
+OldPair = Callable[[object, Mapping[str, Slots], set[tuple[str, int]]], bool]
 
 
 def slot_values(parts: Sequence[Mapping[str, object]]) -> Slots:
@@ -111,8 +112,10 @@ def _drift_line(
     )
 
 
-def drift_problem(records: Sequence[Mapping[str, object]]) -> list[str]:
-    """One line for each part that two records at one width draw with lengths where neither record's set lies within 1px of the other's, by width and part, naming the first two images that differ, both elements and selectors for each drifted measurement, each such length once, and the 1 px limit; parts match when region, tag and role, list container, lead size (a first child with no text, or a picture before the first text), line count, control count, child tags (a run of one tag counts once), an own border or background and the largest shown text size match, and siblings that differ inside one record or a list with fewer cells are not drift."""
+def drift_problem(
+    records: Sequence[Mapping[str, object]], old: OldPair | None = None
+) -> list[str]:
+    """One line for each part that two records at one width draw with lengths where neither record's set lies within 1px of the other's, by width and part, naming the first two images that differ, both elements and selectors for each drifted measurement, each such length once, and the 1 px limit; parts match when region, tag and role, list container, lead size (a first child with no text, or a picture before the first text), line count, control count, child tags (a run of one tag counts once), an own border or background and the largest shown text size match, and siblings that differ inside one record or a list with fewer cells are not drift. A pair that `old` accepts is passed over: it gets the part key, the slot values of both images and the drifted slots."""
     seen: dict[tuple[object, str], dict[str, list[Mapping[str, object]]]] = {}
     for record in records:
         for part in measured_parts(record):
@@ -124,7 +127,14 @@ def drift_problem(records: Sequence[Mapping[str, object]]) -> list[str]:
         slots = {image: slot_values(pictures[image]) for image in images}
         for index, first in enumerate(images):
             for second in images[index + 1 :]:
-                if not (hits := slot_drift(slots[first], slots[second])):
+                if not (hits := slot_drift(slots[first], slots[second])) or (
+                    old
+                    and old(
+                        pictures[first][0].get("key"),
+                        {image: slots[image] for image in (first, second)},
+                        {(name, side) for name, side, *_ in hits},
+                    )
+                ):
                     continue
                 lines.append(
                     _drift_line(
@@ -157,21 +167,32 @@ def library_problem(
     hit: str | None,
     routes: Sequence[str] | None,
     records: Sequence[Mapping[str, object]],
+    named: Collection[str] = (),
 ) -> str | None:
-    """A visible change to a shared library file `hit` shows on many screens: the Surface of the visual plan names 2 or more routes, and each has a capture. `routes` is None when no visual plan judges the change."""
+    """A visible change to a shared library file `hit` shows on many screens: the Surface of the visual plan names 2 or more routes, and each has a capture. `routes` is None when no visual plan judges the change; a route in `named` is left out, as another line of the same refusal names it."""
     if routes is None or hit is None:
         return None
-    from ui_proof import on_route
+    from ui_proof import Problem, on_route, problem_text
 
     if len(routes) < 2:
         return (
             f"{hit} is in the shared UI library, so the change shows on many screens; "
             "the plan's Surface must name 2 or more routes, and each needs a `browser capture`"
         )
-    for route in routes:
-        if not any(on_route(str(record.get("route", "")), route) for record in records):
-            return f"{hit} is in the shared UI library, but no capture shows the route {route}; capture every route that the plan's Surface names"
-    return None
+    return problem_text(
+        "the shared UI library rule",
+        [
+            Problem(
+                route,
+                f"{hit} is in the shared UI library, but no capture shows the route {route}; capture every route that the plan's Surface names",
+            )
+            for route in routes
+            if route not in named
+            and not any(
+                on_route(str(record.get("route", "")), route) for record in records
+            )
+        ],
+    )
 
 
 def current_records(
@@ -196,11 +217,20 @@ def screens_problem(
     evidence: Path,
     library: str | None,
     routes: Sequence[str] | None,
+    point: Callable[[], str] | None = None,
     *,
     allow_dirty: bool = False,
+    named: Collection[str] = (),
 ) -> str | None:
-    """The drift between the current captures, then the library route rule for the changed library file `library`."""
+    """The drift between the current captures that is not old at the branch point `point` (see `look_skipped.new_drift`), then the library route rule for the changed library file `library`, without the routes in `named`."""
     records = current_records(root, head, evidence, allow_dirty=allow_dirty)
-    return "\n".join(drift_problem(records)) or library_problem(
-        library, routes, records
-    )
+    drift = drift_problem(records)
+    if drift and point and (base := point()):
+        from look_skipped import new_drift
+
+        drift = new_drift((root, base, head), evidence, records)
+    problems = [
+        *drift,
+        library_problem(library, routes, records, named),
+    ]
+    return "\n".join(filter(None, problems)) or None
