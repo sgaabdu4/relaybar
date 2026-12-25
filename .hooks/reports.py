@@ -27,10 +27,10 @@ from gate_config import Gate, Group, JsonObject
 from gate_schedule import (
     CI_LEAVES,
     QUICK_ROLES,
+    SCAN_ROLES,
     STATIC_ROLES,
     STATIC_RUN,
     leave_out,
-    left_to_ci,
     needs_coverage,
 )
 from project_setup import package_script_invocation
@@ -85,14 +85,17 @@ def quick_groups(
     installed: frozenset[str] = frozenset(),
     static: bool = False,
     ci_owned: bool = False,
+    combined: bool = False,
 ) -> list[Group]:
     (CI_LEAVES.set if ci_owned else CI_LEAVES.clear)()
     (STATIC_RUN.set if static else STATIC_RUN.clear)()
     if not quick:
-        return leave_to_ci(groups) if ci_owned else groups
+        return leave_to_ci(groups, root) if ci_owned else groups
     from process_group import INSTALL_ROLES, install_key
 
     roles = STATIC_ROLES if static else QUICK_ROLES
+    if combined:
+        roles = QUICK_ROLES | STATIC_ROLES | SCAN_ROLES
 
     chosen: list[Group] = [
         {
@@ -132,17 +135,10 @@ def quick_groups(
     return kept
 
 
-def leave_to_ci(groups: list[Group]) -> list[Group]:
-    """The groups without the gates that CI runs; one printed line names those gates."""
-    kept, left = leave_out(groups, lambda _, gate: left_to_ci(gate))
-    if left:
-        print(
-            "Hard Eng: the full check is left to CI. These gates did not run here: "
-            f"{', '.join(dict.fromkeys(gate['name'] for _, gate in left))}. CI runs them on the PR. "
-            "Use --full to run them here.",
-            flush=True,
-        )
-    return kept
+def leave_to_ci(groups: list[Group], root: Path | None = None) -> list[Group]:
+    from fallow_settings import leave_to_ci as without_heavy
+
+    return without_heavy(groups, root)
 
 
 def related_test_flags(
@@ -388,14 +384,14 @@ def report_branches(
                 covered += summary.get("covered_branches", 0)
                 total += summary.get("num_branches", 0)
     else:
-        source = None
+        source, taken = None, dict[tuple[Path, str], bool]()
         for record in path.read_text().splitlines():
             if record.startswith("SF:"):
                 source = (directory / record[3:]).resolve()
             elif record.startswith("BRDA:") and source in expected:
-                hits = record.rsplit(",", 1)[-1]
-                covered += hits != "-" and int(hits) > 0
-                total += 1
+                branch, hits = record.rsplit(",", 1)
+                taken[source, branch] = taken.get((source, branch)) or hits not in "-0"
+        covered, total = sum(taken.values()), len(taken)
     if total:
         if not 0 <= covered <= total:
             raise ValueError("Invalid branch coverage counts")

@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
+from urllib.parse import urlsplit
 
 from gate_config import GateConfig, parse_config
 
@@ -163,9 +164,8 @@ const hideAll = (root) => {
     else if (element.matches?.("object,embed")) replaceFrame(element);
   }
 };
-watch(document.body);
-window.hardEngMasked = true;
-const pageHeight = document.documentElement.scrollHeight;
+const placed = () => String([...document.querySelectorAll("body *")].map((element) => { const box = element.getBoundingClientRect(); return [box.left, box.top, box.width, box.height].map(Math.round); })), before = placed(); watch(document.body); window.hardEngMasked = true;
+const unmoved = !scrollX && !scrollY && placed() === before, pageHeight = document.documentElement.scrollHeight;
 const fixed = [...document.body.querySelectorAll("*")].flatMap((element) => {
   const style = getComputedStyle(element);
   const box = element.getBoundingClientRect();
@@ -212,7 +212,7 @@ for (const selector of RINGS) {
     document.documentElement.appendChild(ring);
   }
 }
-return JSON.stringify({ missing, boxes, folds: foldCandidates().length > 0 });
+return JSON.stringify({ missing, boxes, folds: foldCandidates().length > 0, unmoved });
 })()""".replace("READABLE", json.dumps(sorted(READABLE_KINDS)))
 )
 
@@ -230,13 +230,11 @@ const unread = (root) => [...root.querySelectorAll("*")].reduce((count, element)
 }, 0);
 return unread(document);
 })()""".replace("READABLE", json.dumps(sorted(READABLE_KINDS)))
-
-
 DOCUMENT_STATE = "[document.contentType, window.hardEngMasked === true]"
 RESTORE_MOVED = "window.hardEngMoved.splice(0).forEach(([element, style]) => style === null ? element.removeAttribute('style') : (element.style.cssText = style));"
 AFTER_CAPTURE = (
     RESTORE_MOVED
-    + "JSON.stringify([location.href, innerHeight, performance.timeOrigin])"
+    + "JSON.stringify([location.href, innerHeight, performance.timeOrigin, performance.getEntriesByType('navigation')[0]?.name])"
 )
 
 
@@ -543,8 +541,10 @@ def measure_page(
     """The faults and the measured values of the page as it is now: the page script and axe, before anything draws on it."""
     from browser_notes import session_actions
     from ui_measure import measure_script, measured_findings, same_element_script
+    from ui_motion import reduced_findings
 
     script = measure_script(session_actions(folder, session), scale, check_folds)
+    script = f"window.__heDesign = {json.dumps(scale)};\n{script}"
     reply = require(run_tool(tool, folder, session, "eval", "--stdin", text=script))
     page = json.loads(json.loads(reply))
     measured = cast(dict[str, object], page["measured"])
@@ -568,7 +568,20 @@ def measure_page(
     own_clean = [
         {key: value for key, value in item.items() if key != "path"} for item in own
     ]
+    others += reduced_findings(tool, folder, session, page.get("reduced"))
     return [*others, *axe, *own_clean], measured, bool(page.get("folds"))
+
+
+def check_session_image(tool: str, root: Path, session: str) -> None:
+    from browser_notes import PLACEHOLDER, restore_marker
+
+    folder = output_folder(root)
+    if restore_marker(folder, session).is_file():
+        landed = require(run_tool(tool, folder, session, "get", "url"))
+        if urlsplit(landed.strip()).path.startswith(PLACEHOLDER):
+            raise ValueError(
+                "The session is on the restore page. Please open the real page first."
+            )
 
 
 def shoot_page(
@@ -579,80 +592,73 @@ def shoot_page(
     name: str,
     width: int,
     settle_limit: bool = False,
-    tap: bool = False,
+    after_shot: Callable[[], None] | None = None,
     loading: tuple[bool, list[dict[str, object]]] | None = None,
     frames: list[dict[str, object]] | None = None,
     manual: bool = False,
     opening: str = "",
 ) -> Path:
-    """Measure the open page, hide personal data, draw rings and keep an image with its record; a capture adds the held page's blank flag and own findings, and the frame findings."""
+    """Measure the open page, hide personal data, draw rings and keep an image with its record; a capture adds the held page's blank flag and own findings, and the frame findings. `after_shot` reads the page as the picture shows it, before the fold probe taps it, and an error there keeps no image."""
     from browser_notes import measure_start, noted_steps, pointer_held, session_actions
+    from browser_states import refuse_other_build
     from ui_measure import write_record
 
     folder = output_folder(root)
+    check_session_image(tool, root, session)
     require_readable_document(tool, folder, session)
+    refuse_other_build(tool, root, session)
     held_pointer = pointer_held(folder, session)
     if not held_pointer:
         require(run_tool(tool, folder, session, "mouse", "move", "-1", "-1"))
+    from ui_one_state import mark_changed, take
     from ui_scale import design_scale
 
-    findings, measured, _ = measure_page(tool, folder, session, design_scale(root))
-    script = PAGE_SCRIPT.replace("RINGS", json.dumps(rings))
-    reply = require(run_tool(tool, folder, session, "eval", "--stdin", text=script))
     image = folder / f"{name}-{width}.png"
     try:
-        page_result = json.loads(json.loads(reply))
-        if missing := page_result["missing"]:
-            raise ValueError(
-                f"--ring {', '.join(missing)} matched no visible element at width {width}"
-            )
-        ring_boxes = cast(list[dict[str, int]], page_result["boxes"])
-        unread_frames(tool, folder, session, width)
-        require_readable_document(tool, folder, session, masked=True)
-        require(run_tool(tool, folder, session, "screenshot", "--full", str(image)))
-        unread_frames(tool, folder, session, width)
-        require_readable_document(tool, folder, session, masked=True)
-        route, viewport_height, loaded_at = json.loads(
-            json.loads(require(run_tool(tool, folder, session, "eval", AFTER_CAPTURE)))
+        findings, measured, page_result, after = take(
+            tool, folder, session, rings, image, width, design_scale(root)
         )
-        if tap and page_result.get("folds"):
+        ring_boxes = cast(list[dict[str, int]], page_result["boxes"])
+        route, viewport_height, loaded_at, loaded = after
+        if after_shot is not None:
+            after_shot()
+        if not manual and page_result.get("folds"):
             from ui_fold import fold_findings
 
             findings += fold_findings(tool, folder, session)
         if loading is not None:
+            from ui_late import late_findings
             from ui_load_frames import state_extra
 
             findings += state_extra("loading", *loading, findings)
+            findings += late_findings(tool, folder, session)
         findings += frames or []
         actions = session_actions(folder, session)
-        start, opened_at, context, scripts = measure_start(
-            folder, session, loaded_at, manual
+        start, opened_at, context, scripts, loaded = measure_start(
+            folder, session, loaded_at, manual, loaded
         )
-        write_record(
+        before = [verb for stamp, verb in actions if opened_at <= stamp <= loaded_at]
+        record = write_record(
             root,
             image,
             width,
             findings,
-            str(route),
+            route,
             ring_boxes=ring_boxes,
             measured=measured,
             image_height=int.from_bytes(image.read_bytes()[20:24], "big"),
-            viewport_height=int(viewport_height),
+            viewport_height=viewport_height,
             **noted_steps(folder, session, loaded_at),
             settle_limit=settle_limit,
             pointer_held=held_pointer,
-            navigation_steps=(
-                (
-                    [verb for stamp, verb in actions if opened_at <= stamp <= loaded_at]
-                    + context
-                )[-MAX_NOTED_STEPS:]
-                if manual
-                else None
-            ),
+            navigation_steps=(before + context)[-MAX_NOTED_STEPS:] if manual else None,
             manual_start=start,
+            loaded_url=loaded,
             start_scripts=scripts,
             opening=opening,
+            unmoved=page_result.get("unmoved") is True and "changed" not in page_result,
         )
+        mark_changed(record, page_result, width)
     except ValueError:
         forget([image])
         run_tool(tool, folder, session, "eval", RESTORE_MOVED)
@@ -669,8 +675,8 @@ def capture_page(
     args: argparse.Namespace,
     width: int,
     before: dict[str, object],
-) -> tuple[Path, str, str]:
-    """Open the page with its data requests held and measure it, then open it loaded (`ui_load_frames.loaded_open`); the image, where the page landed and the held page's text."""
+) -> tuple[Path, str, object]:
+    """Open the page with its data requests held and measure it, then open it loaded (`ui_load_frames.loaded_open`); the image, where the page landed and the held view."""
     import ui_load_frames as load
     from browser_notes import pointer_file
     from ui_shell import wait_for_app
@@ -678,12 +684,23 @@ def capture_page(
     folder = output_folder(root)
     step, measure, _ = load.tool_steps(tool, root, args.session)
     fresh = bool(args.steps)
-    blank, loading, held_found, held_text = load.held_page(
-        step, lambda: measure()[0], args.url, width, args.session, fresh, args.state
+
+    def check_login(landed: str) -> None:
+        if args.state:
+            refuse_sign_in_page(root, args, landed, width)
+
+    blank, loading, held_found, held = load.held_page(
+        step,
+        lambda: measure()[0],
+        args.url,
+        width,
+        args.session,
+        args.steps,
+        args.state,
+        check_login,
     )
     landed, limited = load.loaded_open(step, args.url, width, fresh, args.state)
-    if args.state:
-        refuse_sign_in_page(root, args, landed, width)
+    check_login(landed)
     if limited:
         wait_for_app(tool, folder, args.session, width, wait=False)
     if args.steps:
@@ -691,20 +708,27 @@ def capture_page(
 
         take_steps(tool, folder, args.session, args.steps)
         landed, busy = load.check_settled(step, width)
-        if args.state:
-            refuse_sign_in_page(root, args, landed, width)
+        check_login(landed)
         if busy:
             wait_for_app(tool, folder, args.session, width, wait=False)
         limited = limited or busy
+    landed = load.past_loading_view(step, held, landed, width)
+    check_login(landed)
     if limited:
-        print(
-            f"browser: the page was still busy when the settle limit ended at width {width}; "
-            "its record marks it",
-            file=sys.stderr,
-        )
-    frames = load.frame_findings(before, loading, load.page_frame(step))
+        from browser_states import note_settle_limit
+
+        note_settle_limit(width)
+    if args.state:
+        from browser_indexed_db import check_restored
+
+        check_restored(args.state, landed)
+    frames = load.loaded_findings(step, (before, loading), held, limited)
     pointer_file(folder, args.session).unlink(missing_ok=True)
-    opening = "" if args.reused else "plain-batch"
+    opening = (
+        ""
+        if args.reused and not (args.state and args.state.replaced)
+        else "plain-batch"
+    )
     image = shoot_page(
         tool,
         root,
@@ -713,40 +737,45 @@ def capture_page(
         args.name,
         width,
         settle_limit=limited,
-        tap=True,
         loading=(blank, held_found),
         frames=frames,
         opening="fresh" if fresh else opening,
     )
-    return image, landed, held_text
+    return image, landed, held
+
+
+def login_place(url: str) -> str:
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    if parts.port is not None and parts.port != PORTS.get(parts.scheme):
+        host += f":{parts.port}"
+    return f"{parts.scheme}://{host}{parts.path.rstrip('/')}"
 
 
 def refuse_sign_in_page(
     root: Path, args: argparse.Namespace, landed: str, width: int
 ) -> None:
     """With a saved sign-in, landing on its role's sign-in page means the sign-in no longer works; `signin` names the state file after its role, and only the origin and path are compared, since a redirect adds a query."""
-    from urllib.parse import urlsplit
+    from route_privacy import recorded_route
 
-    role = Path(args.state).stem
+    role = Path(str(args.state).removesuffix(".enc")).stem
     try:
         text = (root / "hard-eng.gates.json").read_text()
     except OSError:
         return
-    login = (
-        browser_roles(parse_config(text, require_impact_review=False))
-        .get(role, {})
-        .get("url")
-    )
+    roles = browser_roles(parse_config(text, require_impact_review=False))
+    login = roles.get(role, {}).get("url")
+    if login and login_place(landed) == login_place(login) != login_place(args.url):
+        from browser_indexed_db import GAP
 
-    def place(url: str) -> tuple[str, str, str]:
-        parts = urlsplit(url)
-        return parts.scheme, parts.netloc, parts.path.rstrip("/")
-
-    if login and place(landed) == place(login) != place(args.url):
+        address = recorded_route(login_place(login))
         raise ValueError(
-            f"the page went to the {role} sign-in page {login} at width {width}: "
-            f"the saved sign-in no longer works; run `hard-eng.py browser signin {role}` "
-            "again, so no image was kept"
+            f"the page went to the {role} sign-in page {address} at width {width} because "
+            "the saved sign-in no longer works. No image was kept. "
+            f"Run `hard-eng.py browser signin {role} --session <new-name>` to save a fresh sign-in. "
+            f"If the same capture goes to the sign-in page again right after that, stop retrying. {GAP}"
         )
 
 
@@ -760,7 +789,6 @@ def refuse_dead_local_server(url: str) -> None:
     """After a failed capture, name the cause with one line when the page is on this machine and nothing answers at its address, since the local server ends with the command that started it."""
     from ipaddress import ip_address
     from socket import create_connection
-    from urllib.parse import urlsplit
 
     parts = urlsplit(url)
     host = parts.hostname or ""
@@ -787,26 +815,23 @@ def capture_all(tool: str, root: Path, args: argparse.Namespace) -> list[Path]:
             for width in WIDTHS:
                 images.append(capture_stepped_page(tool, root, args, width))
             return images
-        from ui_load_frames import (
-            add_states,
-            frames_before_code,
-            state_pages,
-            tool_steps,
-        )
+        import ui_load_frames as load
 
-        step, measure, probe = tool_steps(tool, root, args.session, check_folds=True)
-        before = frames_before_code(
-            step, args.url, args.state, args.session, bool(args.steps)
+        step, measure, probe = load.tool_steps(
+            tool, root, args.session, check_folds=True
         )
-        places: dict[int, tuple[Path, str, str]] = {}
+        before = load.frames_before_code(step, args.url, args.state, bool(args.steps))
+        places: dict[int, tuple[Path, str, object]] = {}
         for width in WIDTHS:
             image, landed, held = capture_page(tool, root, args, width, before[width])
             images.append(image)
             places[width] = (image.with_suffix(".json"), landed, held)
-        add_states(
-            state_pages(step, measure, args.url, places, probe, args.steps, args.state),
-            places,
+        pages = load.state_pages(
+            step, measure, args.url, places, probe, args.steps, args.state
         )
+        lost = bool(args.state and args.state.replaced)
+        use = None if args.steps or not args.reused else not lost
+        load.add_states(pages, places, (step, args.url, args.state), use)
     except BaseException:
         forget(images)
         raise
@@ -865,65 +890,6 @@ def measure(root: Path, argv: list[str]) -> int:
     return 0
 
 
-def environment_value(name: str, env_file: Path | None) -> str:
-    if name in os.environ:
-        return os.environ[name]
-    if env_file is not None and env_file.is_file():
-        for line in env_file.read_text().splitlines():
-            key, _, value = line.removeprefix("export ").partition("=")
-            if key.strip() == name:
-                return value.strip().strip("'\"")
-    raise ValueError(f"{name} is not set in the environment or the role's env_file")
-
-
-def signin(root: Path, argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="hard-eng.py browser signin")
-    parser.add_argument("role")
-    parser.add_argument("--session", required=True)
-    args = parser.parse_args(argv)
-    roles = browser_roles(
-        parse_config(
-            (root / "hard-eng.gates.json").read_text(), require_impact_review=False
-        )
-    )
-    if args.role not in roles:
-        raise ValueError(f"browser.roles has no role {args.role}")
-    role = roles[args.role]
-    env_file = root / role["env_file"] if "env_file" in role else None
-    username = environment_value(role["username_env"], env_file)
-    password = environment_value(role["password_env"], env_file)
-    tool, folder = ensure_tool(), output_folder(root)
-    limit_sessions(tool, folder, args.session)
-    state = folder / "state" / f"{args.role}.json"
-    login = f"{args.role}-{uuid.uuid4().hex[:12]}"
-    state.parent.mkdir(exist_ok=True)
-
-    def step(*arguments: str, text: str | None = None) -> str:
-        return require(
-            run_tool(tool, folder, args.session, *arguments, text=text), password
-        )
-
-    try:
-        step(
-            "auth",
-            "save",
-            login,
-            "--url",
-            role["url"],
-            "--username",
-            username,
-            "--password-stdin",
-            text=password,
-        )
-        step("auth", "login", login)
-        step("state", "save", str(state))
-    finally:
-        run_tool(tool, folder, args.session, "auth", "delete", login)
-        run_tool(tool, folder, args.session, "close")
-    print(state)
-    return 0
-
-
 def dispatch(root: Path, argv: list[str]) -> int:
     if argv[:1] in (["capture"], ["measure"]):
         from tool_setup import ensure_python_runtime
@@ -932,6 +898,8 @@ def dispatch(root: Path, argv: list[str]) -> int:
     if argv[:1] == ["capture"]:
         return capture(root, argv[1:])
     if argv[:1] == ["signin"]:
+        from browser_signin import signin
+
         return signin(root, argv[1:])
     if argv[:1] == ["measure"]:
         return measure(root, argv[1:])
@@ -942,10 +910,16 @@ def dispatch(root: Path, argv: list[str]) -> int:
     if reason := refusal(argv):
         print(reason, file=sys.stderr)
         return 2
+    return plain_steps(root, argv)
+
+
+def plain_steps(root: Path, argv: list[str]) -> int:
     from browser_notes import (
+        _session_command,
         keep_route_scripts,
         record_action,
         record_pointer,
+        route_file,
         split_route_scripts,
     )
 
@@ -956,6 +930,18 @@ def dispatch(root: Path, argv: list[str]) -> int:
     reused = limit_sessions(tool, folder, session)
     if scripts:
         keep_route_scripts(folder, session, scripts)
+    if any(word.partition("=")[0] == "--state" for word in steps):
+        from browser_indexed_db import prepare_plain_state
+
+        def state_step(*arguments: str, text: str | None = None) -> str:
+            return require(run_tool(tool, folder, session, *arguments, text=text))
+
+        steps = prepare_plain_state(state_step, folder, steps, reused)
+        if scripts and not route_file(folder, session).is_file():
+            keep_route_scripts(folder, session, scripts)
+    parsed = _session_command(steps)
+    if parsed and parsed[1][:1] == ["screenshot"]:
+        check_session_image(tool, root, session)
     record_action(folder, steps, reused=reused)
     record_pointer(folder, steps)
     space = checkout_space(folder, session)

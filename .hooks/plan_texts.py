@@ -4,7 +4,42 @@ import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
+from plan_parent import outside_code
 from plans import is_plan_path
+from project_files import keep
+
+
+def held_plans(root: Path, head: str) -> list[Path]:
+    """The plans that the commit `head` holds."""
+    return list(
+        keep(
+            "listings",
+            ("held_plans", str(root), head),
+            lambda: _listed_plans(root, head),
+        )
+    )
+
+
+def _listed_plans(root: Path, head: str) -> list[Path]:
+    listed = subprocess.check_output(
+        ["git", "ls-tree", "-r", "-z", "--full-tree", head], cwd=root, text=True
+    )
+    entries = (entry.split("\t", 1) for entry in listed.split("\0") if entry)
+    return sorted(
+        root / name
+        for meta, name in entries
+        if meta.startswith("100") and is_plan_path(Path(name))
+    )
+
+
+def held_changed(root: Path, point: str, head: str) -> set[str]:
+    """The files that differ between `point` and the commit `head`."""
+    listed = subprocess.check_output(
+        ["git", "diff", "--name-only", "--no-renames", "-z", point, head, "--"],
+        cwd=root,
+        text=True,
+    )
+    return set(listed.split("\0")) - {""}
 
 
 def batch_git_texts(root: Path, specs: Sequence[str]) -> dict[str, str]:
@@ -127,15 +162,8 @@ def _decline_lines(text: str) -> list[tuple[int, str]]:
     """Each `Review declined:` line outside fenced code blocks, as `(line_number, body)`."""
     prefix = "Review declined:"
     found: list[tuple[int, str]] = []
-    fence = ""
-    for number, raw in enumerate(text.replace("\r\n", "\n").split("\n"), 1):
+    for number, raw in outside_code(text):
         stripped = raw.lstrip()
-        if stripped.startswith(("```", "~~~")):
-            mark = stripped[:3]
-            fence = "" if fence == mark else fence or mark
-            continue
-        if fence:
-            continue
         line = stripped.lstrip("-*+ ").strip()
         if line.startswith(prefix):
             found.append((number, line.removeprefix(prefix).strip()))
@@ -190,7 +218,7 @@ def decided_in(texts: list[tuple[str, str]]) -> list[str]:
 
 
 def decided_places(texts: list[tuple[str, str]]) -> list[str]:
-    """The `file:line` of each dated `Decision:` line in these plan texts: a finding answers only by citing the line itself, and only a line that look also applies answers it; a line that look refuses answers nothing here, and a new review refuses it."""
+    """The `file:line` of each dated `Decision:` line in these plan texts: a finding answers only by citing the line itself, and any dated line answers it. Look reads the same lines but answers a look item only with a line whose quoted owner words name the item. A line that the parser refuses answers nothing here, and a new review refuses it."""
     if not texts:
         return []
     from decision_lines import scan_decisions

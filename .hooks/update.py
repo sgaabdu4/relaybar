@@ -14,6 +14,7 @@ import agent_hooks
 import hook_chain
 import source_trees
 from gate_config import DEBT_FILE, SOURCE_FILE, load_groups, repository_files
+from hook_chain import install_planned_hook, pre_push_missing
 from local_edits import (
     collect_replaced,
     exclude_block,
@@ -22,7 +23,7 @@ from local_edits import (
     with_replaced_note,
 )
 from mcp_setup import retired_settings
-from project_files import keep, tell_once
+from project_files import keep, left_out, tell_once
 from project_files import replace_file as atomic_replace_file
 from release_history import (
     COMMIT_ID,
@@ -31,10 +32,13 @@ from release_history import (
     reached_main,
     recorded_revisions,
 )
+from source_trees import release_scaffold
 from submodules import update_submodules
 from update_gates import BYTE_PLAN, formatter_pin_changed, validate_gates
 from update_runner import (
+    NO_NEWER,
     REPAIR_SUBJECT,
+    UP_TO_DATE,
     commit_update,
     current_head,
     known_failure,
@@ -177,7 +181,7 @@ def newer_revisions(previous: str, opened: str | None) -> tuple[str | None, str 
 def freshness_notice(
     root: Path, opened: str | None, task: str | None = None
 ) -> str | None:
-    """The notice for a newer verified revision that came after the pull request at `task` opened at `opened`, or None. Raises when a newer verified revision came before it, unless that PR targets the update base and the update PR fails only where the base fails, or when the installed revision is not a published, verified commit."""
+    """The notice for a newer verified revision that came after the pull request at `task` opened at `opened`, or None. Raises when a newer verified revision came before it, unless `carried_note` says why that PR may ship first, or when the installed revision is not a published, verified commit."""
     if not (marker := root / SOURCE_FILE).exists():
         return None
     try:
@@ -191,9 +195,10 @@ def freshness_notice(
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as err:
         raise ValueError(f"Hard Eng freshness could not be verified: {err}") from err
     if before is not None:
-        from update_notices import base_first_note, stale_error
+        from update_carriers import carried_note
+        from update_notices import stale_error
 
-        if task and (note := base_first_note(root, before, task)):
+        if task and (note := carried_note(root, before, newest, task)):
             return note
         raise stale_error(root, before)
     if newest is None:
@@ -301,21 +306,6 @@ def install_paths(names: list[str]) -> str:
         else:
             paths.add(name)
     return " ".join(sorted(paths))
-
-
-def pre_push_missing(root: Path) -> bool:
-    from agent_hooks import project_pre_push
-
-    hook = Path(
-        subprocess.check_output(
-            ["git", "rev-parse", "--git-path", "hooks/pre-push"],
-            cwd=root,
-            text=True,
-        ).strip()
-    )
-    hook = hook if hook.is_absolute() else root / hook
-    target = project_pre_push(root, hook)
-    return not target.exists() and not target.is_symlink()
 
 
 def update_plan(
@@ -562,12 +552,15 @@ def retire_local_import(local: Path) -> None:
 
 
 def local_state(root: Path, names: list[str]) -> list[str]:
+    """Each `XY path` entry, with the path as stored: NUL-ended output has no quoting, and with no rename pairs each entry holds one path."""
     return subprocess.check_output(
         [
             "git",
             "--literal-pathspecs",
             "status",
             "--porcelain",
+            "-z",
+            "--no-renames",
             "--untracked-files=all",
             "--ignored",
             "--",
@@ -575,7 +568,8 @@ def local_state(root: Path, names: list[str]) -> list[str]:
         ],
         cwd=root,
         text=True,
-    ).splitlines()
+        errors="surrogateescape",
+    ).split("\0")[:-1]
 
 
 def write_changes(root: Path, changes: dict[str, str | None]) -> None:
@@ -607,36 +601,17 @@ def write_links(root: Path, links: dict[str, str | None]) -> None:
             link.symlink_to(target, target_is_directory=True)
 
 
-def install_planned_hook(root: Path, hook: tuple[str, str]) -> bool:
-    name, content = hook
-    target = root / name
-    if (
-        target.is_file()
-        and not target.is_symlink()
-        and target.read_text() == content
-        and target.stat().st_mode & 0o111
-    ):
-        return False
-    hook_chain.preserve(root, target)
-    if target.is_symlink():
-        target.unlink()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content)
-    target.chmod(0o755)
-    return True
-
-
 def repair_current_hook(root: Path, previous: str) -> str:
     worktree = hook_chain.install_worktree_hook(root)
     if not pre_push_missing(root) and not hook_chain.foreign_hook(
         root, hook_chain.locate(root)[1]
     ):
-        return f"No newer CI-verified Hard Eng revision is available{worktree}."
+        return f"{NO_NEWER}{worktree}."
     with tempfile.TemporaryDirectory(prefix="hard-eng-update-") as temporary:
         source, old = fetch_sources(Path(temporary), previous, previous)
         _, _, hook, _ = update_plan(root, source, old)
         install_planned_hook(root, hook)
-    return "No newer CI-verified Hard Eng revision is available; installed the missing pre-push hook."
+    return f"{NO_NEWER}; installed the missing pre-push hook."
 
 
 def repair_installation(root: Path, previous: str) -> str:
@@ -664,12 +639,14 @@ def repair_installation(root: Path, previous: str) -> str:
     added: dict[str, str | None] = {
         name: link for name, link in links.items() if link is not None
     }
-    status = "No newer CI-verified Hard Eng revision is available"
+    status = NO_NEWER
+    created = not (root / hook[0]).exists()
     if install_planned_hook(root, hook):
         status += "; installed the missing pre-push hook"
     status += hook_chain.install_worktree_hook(root)
     names = sorted({*missing, *added})
-    dirty = local_state(root, names) if names else []
+    own = {f"?? {hook[0]}", f"!! {hook[0]}"} if created else set()
+    dirty = [e for e in local_state(root, names) if e not in own] if names else []
     retire_local_generation(root)
     if not names:
         return status + "."
@@ -687,7 +664,7 @@ def commit_install(
     expected: dict[str, str | None] | None = None,
 ) -> str:
     reason = "these paths already had local changes: " + install_paths(
-        [line[3:].strip('"') for line in dirty]
+        [line[3:] for line in dirty]
     )
     if not dirty:
         subprocess.run(["git", "add", "--force", "--", *names], cwd=root, check=True)
@@ -773,18 +750,28 @@ def install_revision(
     )
     if not changes and not links:
         install_planned_hook(root, hook)
-        return "Hard Eng already matches the verified source."
+        return UP_TO_DATE
+    from bun_reach import bun_move_note
+    from update_drops import naming_note
+
+    note = bun_move_note(root, changes)
     local_settings(root)
     commit_update(root, changes, links, revision)
+    if None in (*changes.values(), *links.values()):
+        note += naming_note(root, "HEAD~1", "HEAD")
     retire_local_generation(root)
     if hook[0] not in changes:
         install_planned_hook(root, hook)
     return with_replaced_note(
-        f"Updated Hard Eng to {revision}; created an isolated local commit without pushing.",
+        f"Updated Hard Eng to {revision}; created an isolated local commit without pushing.{note}",
         replaced,
     )
 
 
+OWN_FOLDERS = (".hooks/", ".agents/skills/", ".claude/skills/") + (
+    ".claude/rules/",
+    ".claude/output-styles/",
+)
 RULE_FILES = {"AGENTS.md", "CLAUDE.md", "AGENTS.override.md"}
 REPAIR_FILES = RULE_FILES | {
     "hard-eng.gates.json",
@@ -813,15 +800,7 @@ def maybe_installed(name: str) -> bool:
     return name in INSTALLED_FILES | {
         ".agents/biome.json",
         ".agents/models.json",
-    } or name.startswith(
-        (
-            ".hooks/",
-            ".agents/skills/",
-            ".claude/skills/",
-            ".claude/rules/",
-            ".claude/output-styles/",
-        )
-    )
+    } or name.startswith(OWN_FOLDERS)
 
 
 def commit_subjects(root: Path, base: str) -> list[str]:
@@ -840,13 +819,12 @@ def update_in_diff(root: Path, base: str) -> tuple[str, str, set[str]] | None:
     if (found := recorded_revisions(root, base)) is None:
         return None
     revision, previous = found
+    listing = ["git", "diff", "--name-only", "--no-renames", "-z", base, "--"]
     try:
         names = set(
-            subprocess.check_output(
-                ["git", "diff", "--name-only", "--no-renames", "-z", base, "--"],
-                cwd=root,
-                text=True,
-            ).split("\0")
+            subprocess.check_output([*listing, *left_out()], cwd=root, text=True).split(
+                "\0"
+            )
         ) - {""}
         subjects = commit_subjects(root, base)
     except subprocess.CalledProcessError:
@@ -875,14 +853,7 @@ def release_installed(
     from agent_hooks import preserved_instructions
     from ci_setup import setup_installed
 
-    source, old = shared_sources(revision, previous)
-    allowed = scaffold_files(source) | scaffold_files(old) | INSTALLED_FILES
-    allowed |= {
-        ".claude/skills/" + path.name
-        for tree in (source, old)
-        for path in (tree / ".agents/skills").iterdir()
-        if path.is_dir()
-    }
+    allowed, source, old = release_scaffold(revision, previous)
     env = hook_chain.own_hooks_env(root)
     key = ("tree_plan", str(root), str(source))
     made = keep("listings", key, lambda: update_plan(root, source, source, env))

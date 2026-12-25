@@ -7,7 +7,7 @@ import sys
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
-from project_files import GIT_LISTING, git_folder, is_ci_env
+from project_files import GIT_LISTING, git_folder, is_ci_env, left_out
 
 GENERATED_KEYS = {"linguist-generated", "linguist-vendored"}
 ONE_COMMIT = "HARD_ENG_ONE_COMMIT"
@@ -146,6 +146,7 @@ def listed_with_blobs(root: Path) -> list[str]:
             "--others",
             *compare,
             "--exclude-standard",
+            *left_out(),
         ],
         cwd=root,
         text=True,
@@ -270,7 +271,7 @@ def tracked_index(top: Path) -> dict[str, str]:
         listed = LISTINGS.get(top)
         if listed is None:
             listed = subprocess.run(
-                [*GIT_LISTING, "ls-files", "-s", "-z"],
+                [*GIT_LISTING, "ls-files", "-s", "-z", *left_out()],
                 cwd=top,
                 capture_output=True,
                 check=False,
@@ -527,8 +528,13 @@ def folder_of(pattern: str, name: str) -> str | None:
 
 
 def hidden_by_exact_marks(
-    root: Path, name: str, keys: set[str], temp_dir: str | None = None
+    root: Path,
+    name: str,
+    keys: set[str],
+    temp_dir: str | None = None,
+    prove: bool = True,
 ) -> bool:
+    """Whether a mark that names the file exactly, or a proven copy's folder, hides it; without `prove` a folder mark counts with no proof and no Git."""
     top = repository_top(root)
     full = PurePosixPath((root.resolve() / name).relative_to(top).as_posix())
     folder = full.parent
@@ -545,7 +551,7 @@ def hidden_by_exact_marks(
         kind = mark_kind(pattern)
         if kind is None or not regex(pattern).fullmatch(relative):
             continue
-        if kind != "folder":
+        if kind != "folder" or not prove:
             return True
         held = folder_of(pattern, relative)
         prefix = str(full)[: len(str(full)) - len(relative)]
@@ -619,6 +625,16 @@ def marked_by_git(
     }
 
 
+RECORD = "hard-eng.debt.json"
+
+
+def record_skip(root: Path) -> set[str]:
+    """The debt record while it holds the record alone: its lines only repeat tool output, so HE-NO-SWITCH-OFF does not read it as source."""
+    from debt import holds_record_only
+
+    return {RECORD} if holds_record_only(root / RECORD) else set()
+
+
 def generated_sources(
     root: Path,
     names: list[str],
@@ -639,3 +655,106 @@ def generated_sources(
         for name in marked
         if hidden_by_exact_marks(root, name, keys, temp_dir=temp_dir)
     }
+
+
+type LocalizationOutput = tuple[PurePosixPath | None, str] | None
+
+
+def written_by_generator(
+    checkout: Path, name: str, mains: dict[Path, LocalizationOutput]
+) -> bool:
+    """A file that a tool of the project writes again; a link would let that tool write into the main checkout. `mains` holds each package's main gen-l10n file, read once."""
+    path = PurePosixPath(name)
+    if path.name.count(".") > 1 and not (
+        path.name.startswith(".env") and not path.name.endswith(GENERATOR_SUFFIXES)
+    ):
+        return True
+    return localization_output(checkout, name, mains) is not None
+
+
+def localization_output(
+    checkout: Path, name: str, mains: dict[Path, LocalizationOutput]
+) -> Path | None:
+    """The package folder whose gen-l10n writes `name`, else None."""
+    path = PurePosixPath(name)
+    for folder in path.parents:
+        package = checkout / folder
+        if (package / "l10n.yaml").is_file():
+            if package not in mains:
+                mains[package] = main_localization_file(package)
+            main = mains[package]
+            if main is None:
+                return None
+            output, file = main
+            written = _gen_l10n_writes(output, file, path.relative_to(folder))
+            return package if written else None
+    return None
+
+
+def _gen_l10n_writes(
+    output: PurePosixPath | None, file: str, relative: PurePosixPath
+) -> bool:
+    stem, _, extension = file.partition(".")
+    # gen-l10n writes `<stem>_<language>.<extension>` only for each bare language code.
+    pat = rf"{re.escape(stem)}_[a-z]{{2,3}}\.{re.escape(extension)}"
+    return output in (None, relative.parent) and (
+        relative.name == file or re.fullmatch(pat, relative.name) is not None
+    )
+
+
+def default_localization_output(checkout: Path, name: str) -> bool:
+    """A file that `flutter gen-l10n` writes with its defaults in a package that has no l10n.yaml and whose pubspec sets `flutter.generate` to true: Flutter 3.50.2 writes `lib/l10n/app_localizations.dart` and a file for each language there. A python3 without PyYAML cannot read the pubspec, so those names count as written (True), as in `main_localization_file`."""
+    from dart_boundaries import localization_file
+
+    main = localization_file({})
+    path = PurePosixPath(name)
+    if main is None or len(path.parents) < len(main.parts):
+        return False
+    package = path.parents[len(main.parts) - 1]
+    if not _gen_l10n_writes(main.parent, main.name, path.relative_to(package)):
+        return False
+    nearest = next(
+        (f for f in path.parents if (checkout / f / "pubspec.yaml").is_file()), None
+    )
+    if nearest != package or (checkout / package / "l10n.yaml").exists():
+        return False
+    try:
+        import yaml
+    except ImportError:
+        return True
+    try:
+        manifest = yaml.safe_load((checkout / package / "pubspec.yaml").read_text())
+    except yaml.YAMLError:
+        return False
+    flutter = manifest.get("flutter") if isinstance(manifest, dict) else None
+    return isinstance(flutter, dict) and flutter.get("generate") is True
+
+
+def main_localization_file(package: Path) -> LocalizationOutput:
+    """The output folder and main file of gen-l10n; a python3 without PyYAML cannot read l10n.yaml, so the default name stands in any folder (None)."""
+    from dart_boundaries import localization_file, localization_main
+
+    try:
+        main = localization_main(package)
+    except ImportError:
+        default = localization_file({})
+        return None if default is None else (None, default.name)
+    return None if main is None else (main.parent, main.name)
+
+
+GENERATED_FILES_NOTE = (
+    "Generated Dart files are missing in this checkout. Run the code generation of "
+    "this package, then run the check again. Give the gate that runs it the role "
+    "`generated` in hard-eng.gates.json: a new checkout then runs it one time before "
+    "this gate.\n"
+)
+
+
+def generated_files_note(command: list[str], code: int, output: str) -> str:
+    """The step to take when a failed Dart analysis reports generated files that do not exist."""
+    analysis = command[:2] in (["dart", "analyze"], ["flutter", "analyze"])
+    return (
+        GENERATED_FILES_NOTE
+        if code and analysis and "uri_has_not_been_generated" in output
+        else ""
+    )

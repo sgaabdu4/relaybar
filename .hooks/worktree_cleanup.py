@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
+from project_files import OUTPUT_FOLDERS
 from shipping import ShippingError, git
 from tidy_guards import (
     ITEM_ERRORS,
@@ -156,16 +157,6 @@ def log_work(
 PROOF_FOLDER = "!! .hard-eng/"
 IGNORED = "!! "
 TAGS = ("CACHEDIR.TAG", "pyvenv.cfg")
-OUTPUT_FOLDERS = {
-    "node_modules": ("package.json",),
-    ".dart_tool": ("pubspec.yaml",),
-    "build": ("pubspec.yaml", "build.gradle", "build.gradle.kts"),
-    ".gradle": ("build.gradle", "build.gradle.kts"),
-    "target": ("Cargo.toml",),
-    "Pods": ("Podfile",),
-    "vendor": ("composer.json",),
-    ".next": ("package.json",),
-}
 
 
 def _local_status(root: Path, checkout: Path) -> tuple[set[str], set[str]]:
@@ -723,8 +714,9 @@ def plan_tidy(
     used: frozenset[str] = frozenset(),
     pull_merged: PullMerged | None = None,
     images: bool = True,
+    session: Path | None = None,
 ) -> Plan:
-    """Read-only: which merged worktrees and old backend images go, and what stays with its reason; `used` holds the images the removed task worktree pinned, `pull_merged` tells whether the forge merged a pull request with that head, and the sweep that runs with no ship step plans no images."""
+    """Read-only: which merged worktrees and old backend images go, and what stays with its reason; `used` holds the images the removed task worktree pinned, `pull_merged` tells whether the forge merged a pull request with that head, the sweep that runs with no ship step plans no images, and the `session` checkout stays with its own reason and is not judged."""
     from ship_actions import worktrees
 
     listed = worktrees(coordinator)
@@ -764,6 +756,8 @@ def plan_tidy(
                 "cleanup runs inside it"
                 if here.is_relative_to(path.resolve())
                 or path.resolve() == coordinator.resolve()
+                else "the ship that started this tidy still needs it"
+                if path.resolve() == session
                 else _keep_reason(record, judge)
             )
         except ITEM_ERRORS as error:
@@ -943,10 +937,15 @@ def stale_namespace_lines(
 
 
 def tidy_worktrees(
-    coordinator: Path, base: str, pull_merged: PullMerged | None = None
+    coordinator: Path,
+    base: str,
+    pull_merged: PullMerged | None = None,
+    session: Path | None = None,
 ) -> int:
-    """Remove the merged worktrees and print each removal and each kept item; returns how many went."""
-    plan = plan_tidy(coordinator, base, pull_merged=pull_merged, images=False)
+    """Remove the merged worktrees, never the resolved `session` checkout, and print each removal and each kept item; returns how many went."""
+    plan = plan_tidy(
+        coordinator, base, pull_merged=pull_merged, images=False, session=session
+    )
     lines = apply_plan(plan, coordinator)
     gone = _removed_worktrees(lines)
     ns_lines = (

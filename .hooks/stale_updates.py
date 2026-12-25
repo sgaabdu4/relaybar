@@ -26,6 +26,7 @@ from tidy_guards import (
     idle,
     idle_worktree,
     inside,
+    left_behind,
     locked,
     logged_ids,
     make_scratch,
@@ -37,6 +38,7 @@ from tidy_guards import (
     push_copies,
     quiet_folders,
     reflog_time,
+    remove_left_behind,
     same_place,
     save_commits,
     tidy_git,
@@ -45,9 +47,9 @@ from tidy_guards import (
 )
 
 OWNER = re.compile(r"hard-eng-update (\d+)")
-TEMPORARY = re.compile(
-    r"hard-eng-(?:update|push|gate|gitleaks|dart-parser|scaffold-check|mutation|tidy|seal(?:-\d+)?|look|challenge|rules)-[a-z0-9_]{8}"
-)
+# `hard-eng-live-change-` is missing on purpose: a person undoes a live change from it.
+TEMPORARY_KINDS = " update push gate gitleaks dart-parser scaffold-check mutation tidy seal seal- look challenge rules | critique debt-base decimate dispute entries fallow fold format head join jscpd look-fix merge pubspec red rev-update tidy-code workflow-check zone "
+TEMPORARY = re.compile(r"hard-eng-([a-z-]+|seal-\d+)-[a-z0-9_]{8}")
 WORKTREE = re.compile(r"hard-eng-(?:update-.+/candidate|push-.+/project)")
 BUILD_CACHES: tuple[tuple[str, str, Callable[[Path], bool]], ...] = (
     ("target", "cargo target", cargo_target),
@@ -83,21 +85,29 @@ def abandoned(path: Path, owner: re.Match[str] | None) -> bool:
 
 def sweep_temporary() -> None:
     """Directories a killed Hard Eng process left behind; none of its runs lasts a day."""
-    from project_files import temporary_root
+    from project_files import DISK_TEMPORARY, temporary_root
 
     roots = {Path(tempfile.gettempdir()), temporary_root()}
-    for folder in (*roots, *map(push_copies, roots)):
+    # A tests gate keeps its folder on disk when the temporary folder is memory-backed; no other folder of a hook goes there.
+    disk = {DISK_TEMPORARY} - roots
+    for folder in (*roots, *map(push_copies, roots), *disk):
         with suppress(OSError):
             for path in list(folder.iterdir()):
                 with suppress(OSError):
-                    if (
-                        TEMPORARY.fullmatch(path.name)
-                        and path.is_dir()
-                        and not path.is_symlink()
-                        and time.time() - path.stat().st_mtime > 24 * 3600
-                        and not locked(path)
-                    ):
-                        shutil.rmtree(path)
+                    kind = TEMPORARY.fullmatch(path.name)
+                    if kind is None:
+                        continue
+                    word = f" {kind[1].rstrip('0123456789')} "
+                    first, _, later = TEMPORARY_KINDS.partition("|")
+                    if folder in disk:
+                        first, later = "", " gate "
+                    # A person can also name a folder with one of the later words, or date it.
+                    known = word in first or (
+                        word in later
+                        and not (path.name[-8:].isalpha() or path.name[-8:].isdigit())
+                    )
+                    if known and left_behind(path):
+                        remove_left_behind(path)
 
 
 def stop_idle_watcher(worktree: Path) -> None:
@@ -749,7 +759,9 @@ class Tidy:
         with suppress(FileNotFoundError):
             if not self.forced and not idle(stamp.stat().st_mtime):
                 return False
-        count = tidy_worktrees(self.root, self.tip, self.worktree_pr_merged)
+        count = tidy_worktrees(
+            self.root, self.tip, self.worktree_pr_merged, self.session
+        )
         if count:
             self.removed["worktrees"] += count
         stamp.touch()
@@ -763,8 +775,8 @@ class Tidy:
         prune_shared_caches(keep_checkouts=staying, sweep_namespaces=not swept)
 
 
-def tidy(root: Path, forced: bool = False) -> None:
-    """Remove merged idle worktrees and branches and idle cargo build folders. One item that fails is kept and the next goes on; a failure for the whole repository stops it."""
+def tidy(root: Path, forced: bool = False, session: Path | None = None) -> None:
+    """Remove merged idle worktrees and branches and idle cargo build folders, never the `session` checkout (default `root`). One item that fails is kept and the next goes on; a failure for the whole repository stops it."""
     from update_runner import LOG_FILE, RESULT_FILE, TIDY_LOG, exclusive
 
     removed: Counter[str] = Counter()
@@ -777,6 +789,7 @@ def tidy(root: Path, forced: bool = False) -> None:
         try:
             opened = Tidy.open(root, removed)
             opened.forced = forced
+            opened.session = (session or root).resolve()
             opened.run()
         except ITEM_ERRORS as error:
             note(

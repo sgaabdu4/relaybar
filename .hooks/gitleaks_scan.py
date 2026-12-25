@@ -6,14 +6,29 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import IO
 
+from bun_reach import pinned_test_command, starts_bun_tests
 from gate_config import Gate, Group
-from process_group import run_in_group
-from project_files import GIT_LISTING, SANDBOX_UV_TOOLS
+from process_group import base_follows, run_in_group
+from project_files import (
+    GIT_LISTING,
+    PIN_TABLE,
+    SANDBOX_UV_TOOLS,
+    git_file,
+    runs_as_ci,
+)
 
 FALLBACK_ERRNOS = frozenset({errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EACCES})
+PUSHABLE = "--log-opts=--remotes --tags HEAD"
+WIDE_HISTORY = (
+    "Secret history scan covers every remote branch, every tag and HEAD, as no base "
+    "resolved; `check --base <remote default branch>` scans only this branch's commits."
+)
+EVERY_REF = "Secret history scan covers every commit of every ref."
 
 BIOME_CONFIG = "BIOME_CONFIG_PATH"
 TOOL_VARIABLES = re.compile(
@@ -344,20 +359,68 @@ def run_current_files(
         )
 
 
-def new_commits_command(
-    command: list[str], repository: Path, base: str | None
-) -> list[str]:
-    """Scan only the commits a known base lacks; earlier ones were scanned on entry."""
+def new_commits_command(command: list[str], base: str | None) -> list[str]:
+    """Scan only the commits a known base lacks, which the scan resolves when it runs; earlier ones were scanned on entry. With no base, every commit a push can carry."""
     if "--log-opts=--all" not in command:
         return command
-    pushable = [
-        "--log-opts=--remotes --tags HEAD"
-        if argument == "--log-opts=--all"
-        else argument
-        for argument in command
+    scope = PUSHABLE if base is None else f"--log-opts={base}..HEAD"
+    return [
+        scope if argument == "--log-opts=--all" else argument for argument in command
     ]
-    if base is None:
-        return pushable
+
+
+def branch_point(root: Path) -> str | None:
+    """The commit where HEAD left a remote-tracking shipping base, once Hard Eng is on it; older commits were scanned on entry. A local base branch proves nothing about the remote. An update that refuses nothing starts no Git call for this: it asks for the point and for this file anyway."""
+    from plans import point_and_reference, release_references
+
+    point, found = point_and_reference(root)
+    if point is None or git_file(root, point, PIN_TABLE) is None:
+        return None
+    if found.startswith("origin/") or any(
+        base_follows(root, point, f"refs/remotes/{name}")
+        for name in release_references(root)
+        if name.startswith("origin/")
+    ):
+        return point
+    return None
+
+
+def own_history(root: Path, groups: list[Group]) -> list[Group]:
+    """For a caller that has no base: its shared history scan reads only the commits since the branch point, so a secret on another task's branch or tag does not fail it (#1455). A push and a CI run keep the wide scan, and so does a clone where no point is found."""
+    wide = [
+        gate
+        for group in groups
+        if group["path"] == "."
+        for gate in group["checks"]
+        if gate.get("role") == "secrets-history" and PUSHABLE in gate["command"]
+    ]
+    if not wide or runs_as_ci() or os.environ.get("HARD_ENG_PUSH_REF"):
+        return groups
+    if point := branch_point(root):
+        for gate in wide:
+            gate["command"] = [
+                f"--log-opts={point}..HEAD" if word == PUSHABLE else word
+                for word in gate["command"]
+            ]
+    return groups
+
+
+def history_range(role: object, command: list[str], repository: Path) -> list[str]:
+    """Resolve the base of a history scan as it starts, and print the range it reads; other gates run as they are."""
+    if role != "secrets-history":
+        return command
+    at = next(
+        (
+            index
+            for index, argument in enumerate(command)
+            if argument.startswith("--log-opts=") and argument.endswith("..HEAD")
+        ),
+        None,
+    )
+    if at is None:
+        print(WIDE_HISTORY if PUSHABLE in command else EVERY_REF, flush=True)
+        return command
+    base = command[at].removeprefix("--log-opts=").removesuffix("..HEAD")
     resolved = subprocess.run(
         [
             "git",
@@ -374,12 +437,10 @@ def new_commits_command(
     )
     revision = resolved.stdout.strip()
     if resolved.returncode or set(revision) == {"0"}:
-        return pushable  # Unknown base: scan every commit a push can carry.
-    print(f"Secret history scan covers commits since {revision[:7]}.")
-    return [
-        f"--log-opts={revision}..HEAD" if argument == "--log-opts=--all" else argument
-        for argument in command
-    ]
+        print(WIDE_HISTORY, flush=True)
+        return [*command[:at], PUSHABLE, *command[at + 1 :]]
+    print(f"Secret history scan covers commits since {revision[:7]}.", flush=True)
+    return [*command[:at], f"--log-opts={revision}..HEAD", *command[at + 1 :]]
 
 
 ROLE_ENVIRONMENT = {
@@ -387,6 +448,26 @@ ROLE_ENVIRONMENT = {
     "tests": {"TZ": "Pacific/Kiritimati"},
     "tests-behind-utc": {"TZ": "Etc/GMT+12"},
 }
+
+
+def with_pinned_bun(
+    role: object, command: list[str], directory: Path, environment: dict[str, str]
+) -> list[str]:
+    if not starts_bun_tests(role, command):
+        return command
+    return pinned_test_command(command, directory, environment)
+
+
+@contextmanager
+def nothing_left_at_limit(folder: str, stderr: IO[str]) -> Generator[None]:
+    """A gate that stops at its limit also stops the processes that carry the mark of its folder."""
+    try:
+        yield
+    except subprocess.TimeoutExpired:
+        from gate_leftovers import leftovers_note
+
+        stderr.write(leftovers_note(folder))
+        raise
 
 
 def run_gate_command(
@@ -401,6 +482,7 @@ def run_gate_command(
     """Run ordinary gates directly and point current-file scans at a snapshot; a tests gate with a `space` budget keeps pytest's temporary folders in its own folder and measures them once."""
     if role == "secrets-files":
         return run_current_files(command, directory, timeout, stdout, stderr)
+    command = history_range(role, command, directory)
     environment = {**scan_environment(), "PNPM_CONFIG_DLX_CACHE_MAX_AGE": "0"}
     if command[:1] == ["uvx"] or SANDBOX_UV_TOOLS in environment:
         from tool_setup import command_uv_env
@@ -409,7 +491,11 @@ def run_gate_command(
             command_uv_env(command, environment, directory=directory) or environment
         )
     environment.update(ROLE_ENVIRONMENT.get(str(role), {}))
-    with tempfile.TemporaryDirectory(prefix="hard-eng-gate-") as temporary:
+    command = with_pinned_bun(role, command, directory, environment)
+    from temp_budget import capped_command, gate_parent, killed_line, run_measured
+
+    parent = gate_parent(role, command, environment)
+    with tempfile.TemporaryDirectory(prefix="hard-eng-gate-", dir=parent) as temporary:
         if role == "ci-security":
             from update import github_token
 
@@ -423,27 +509,30 @@ def run_gate_command(
         if role == "deployment":
             copy_scan_tree(directory, Path(temporary))
             command = [temporary if value == "." else value for value in command]
-        from temp_budget import run_measured
-
-        result = subprocess.CompletedProcess(
-            command,
-            run_measured(
+        command = capped_command(role, command, environment, directory)
+        with nothing_left_at_limit(temporary, stderr):
+            result = subprocess.CompletedProcess(
                 command,
-                Path(temporary),
-                space,
-                lambda words: (
-                    run_in_group(
-                        words,
-                        cwd=directory,
-                        timeout=timeout,
-                        env=environment,
-                        stdout=stdout,
-                        stderr=stderr,
-                    ).returncode
+                run_measured(
+                    command,
+                    Path(temporary),
+                    space,
+                    lambda words: (
+                        run_in_group(
+                            words,
+                            cwd=directory,
+                            timeout=timeout,
+                            env=environment,
+                            stdout=stdout,
+                            stderr=stderr,
+                            gate=True,
+                            mark=temporary,
+                        ).returncode
+                    ),
+                    stderr,
                 ),
-                stderr,
-            ),
-        )
+            )
+    stderr.write(killed_line(role, command, result.returncode))
     if role == "ci-security" and result.returncode == 3:
         from gate_config import has_workflows, repository_files
 
@@ -540,7 +629,7 @@ def _validated_history_group(
     for gate in checks:
         validate_gate(gate, directory, report_paths, group.get("language"))
         command = (
-            new_commits_command(gate["command"], root, base)
+            new_commits_command(gate["command"], base)
             if rewrite_range
             else gate["command"]
         )
@@ -612,7 +701,7 @@ def secret_history_groups(root: Path, base: str | None) -> list[Group]:
     )
     require_shared_roles(root, config, _workflow_files(root), secrets=secrets)
     shared_history: list[Gate] = [
-        {**gate, "command": new_commits_command(gate["command"], root, base)}
+        {**gate, "command": new_commits_command(gate["command"], base)}
         for gate in config["shared"]
         if gate.get("role") == "secrets-history"
     ]

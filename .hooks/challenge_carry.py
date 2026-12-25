@@ -14,13 +14,15 @@ from urllib.parse import unquote
 from challenge import (
     FINDING_START,
     branch_reflog,
+    common_dir,
     git_text,
     store,
     unanswered_findings,
 )
-from change_size import _is_dependency_file, _is_protected, configured_packages
+from change_size import _is_protected, configured_packages
 from dependency_graph import impact_inputs, owner_language
 from plans import default_branch_point, is_documentation, is_plan_path
+from project_files import _is_dependency_file
 from rule_files import is_rule_file
 
 if TYPE_CHECKING:
@@ -36,11 +38,14 @@ REVIEW_INPUTS = frozenset(
         "docs/requirements.md",
         ".agents/models.json",
         ".hooks/challenge.py",
+        ".hooks/challenge_away.py",
         ".hooks/challenge_bundle.py",
         ".hooks/challenge_carry.py",
         ".hooks/challenge_host.py",
         ".hooks/challenge_label.py",
+        ".hooks/challenge_memory.py",
         ".hooks/challenge_quiet.py",
+        ".hooks/challenge_tree.py",
         ".hooks/models.py",
         ".gitlab-ci.yml",
         ".husky/pre-push",
@@ -92,10 +97,12 @@ RUST_UNRESOLVED_RE = re.compile(
 )
 RUST_INLINE_USE_RE = re.compile(r"\b(crate|super)::([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)")
 RUST_PATH_ROOT_RE = re.compile(r"\b([A-Za-z_]\w*)::")
+SAME_CHANGE = "same-change-rebase"
 CARRIED_MESSAGES = {
     "hard-eng-update": "the base gained only Hard Eng files.",
     "plan-only": "only plan or docs files changed.",
     "disjoint-rebase": "the branch change is unchanged and the base changes are disjoint.",
+    SAME_CHANGE: "the branch change is unchanged and the delta round has nothing to read.",
 }
 
 
@@ -170,11 +177,17 @@ def last_completed_review(
     root: Path, revision: str, *, once: bool = False
 ) -> tuple[str, dict[str, str]]:
     """The newest completed review of this branch since it was made, as its commit and record; empty when none exists, or when it counts for its run only and `once` is not asked."""
-    for commit, made in branch_reflog(root):
-        if made:
+    common: Path | None = None
+    for index, (commit, made) in enumerate(branch_reflog(root)):
+        if made and not index:
             break
-        done = store(root, commit).with_suffix(".json")
+        common = common or common_dir(root)
+        done = store(root, commit, common=common).with_suffix(".json")
         record = json.loads(done.read_text()) if done.is_file() else {}
+        if made and not (
+            record.get("carried_from") or record.get("revision") == commit
+        ):
+            break
         if record and not record["outcome"].startswith("not done"):
             if commit == revision or (record.get("once") and not once):
                 return "", {}
@@ -543,18 +556,6 @@ def _rust_mod_target(rel: str, mod: str, all_set: set[str]) -> str | None:
     return None
 
 
-def _rust_chain_target(
-    base: PurePosixPath, chain: list[str], all_set: set[str]
-) -> str | None:
-    for size in range(len(chain), 0, -1):
-        sub = "/".join(chain[:size])
-        for candidate in (f"{base}/{sub}.rs", f"{base}/{sub}/mod.rs"):
-            clean = candidate.removeprefix("./")
-            if clean in all_set:
-                return clean
-    return None
-
-
 def _rust_file_imports(
     rel: str, text: str, all_set: set[str], workspace_crates: set[str]
 ) -> set[str] | None:
@@ -577,7 +578,8 @@ def _rust_file_imports(
         targets.add(hit)
     for match in RUST_INLINE_USE_RE.finditer(text):
         base = PurePosixPath("src") if match[1] == "crate" else posix.parent.parent
-        hit = _rust_chain_target(base, match[2].split("::"), all_set)
+        chain = match[2].split("::")
+        hit = next(bloat_audit.rust_chain_targets(base, chain, all_set), None)
         if hit is None:
             return None
         targets.add(hit)
@@ -921,7 +923,20 @@ def _carry_clean(
         rebased = start
     if reason := _base_carry_reason(root, old, point, rebased):
         return carry_to(root, record, revision, point, head, reason=reason)
-    return {}
+    if rebased != revision:
+        return {}
+    return _carry_empty_delta(root, record, revision, point, head)
+
+
+def _carry_empty_delta(
+    root: Path, record: dict[str, str], revision: str, point: str, head: str
+) -> dict[str, str]:
+    """Carry a clean review of the same change when the delta round that would open has no line and no point to read."""
+    from challenge_bundle import DELTA_ROUND, review_closing
+
+    if review_closing(root, (revision, point), "clean") != [DELTA_ROUND]:
+        return {}
+    return carry_to(root, record, revision, point, head, reason=SAME_CHANGE)
 
 
 def _carry_equal_tree(root: Path, revision: str, point: str) -> dict[str, str]:
@@ -935,7 +950,7 @@ def _carry_equal_tree(root: Path, revision: str, point: str) -> dict[str, str]:
 
 
 def carried(root: Path, revision: str, *, covers: str | None = None) -> dict[str, str]:
-    """Carry a clean review across plan/docs-only commits, a Hard Eng update, a disjoint-base rebase, or a history rewrite with an equal tree, or settle answered findings in code; a review that counts for its run only carries across plan/docs-only commits alone."""
+    """Carry a clean review across plan/docs-only commits, a Hard Eng update, a disjoint-base rebase, a same-change rebase whose delta round has nothing to read, or a history rewrite with an equal tree, or settle answered findings in code; a review that counts for its run only carries across plan/docs-only commits alone."""
     from challenge_tree import review_cover, review_tree
 
     head, record = last_completed_review(root, revision, once=True)
