@@ -1,6 +1,6 @@
 # Combine accounts: guide for a coding agent
 
-Give this file to Claude Code or Codex when Relaybar's **Combine accounts** needs help, or when you want to set parts up by hand. Relaybar normally does all of this itself.
+Give this file to Claude Code or Codex when Relaybar's **Combine accounts** needs help, or when you want to set parts up by hand. Relaybar normally does all of this itself. What each feature does for the user is in the [README](../README.md#combine-accounts).
 
 ## Rules for the agent
 
@@ -20,9 +20,9 @@ Give this file to Claude Code or Codex when Relaybar's **Combine accounts** need
 | Linux services | user units `relaybar-helper.service`, `relaybar-helper-update.service` and `relaybar-helper-update.timer` |
 | Keys | Mac Keychain items "Relaybar access key" and "Relaybar management secret" |
 | Added computer | on the added Linux computer: user unit `relaybar-tunnel.service`, and in `~/.config/relaybar/` the files `hub_key`, `hub_key.pub`, `known_hosts` and `access-key`; on the home computer: one line ending `relaybar-client:<name>` in `~/.ssh/authorized_keys` (backup: `authorized_keys.relaybar-backup`) |
-| Tools | `~/.local/bin/claude+` and `~/.local/bin/codex+` (they set the helper only at launch; nothing in `~/.claude` or `~/.codex` is edited) |
+| Tools | `~/.local/bin/claude+`, `codex+` and `agy+` (they set the helper only at launch; nothing in `~/.claude` or `~/.codex` is edited) |
 | Replaced logins | on an added computer where the user chose Replace: `~/.claude/settings.json` (`apiKeyHelper` and `env`), `~/.codex/config.toml` (the `relaybar` provider), and the old logins and settings kept in `~/.config/relaybar/kept/` until Remove puts them back (if you changed the two files since, Remove takes out only Relaybar's lines and leaves the old copies in that folder) |
-| T3 Code | entries "Claude+" and "Codex+", and the usage source "All accounts" |
+| T3 Code | entries "Claude+", "Codex+" and "Antigravity+", and the usage source "All accounts" |
 
 The helper always listens on `127.0.0.1:8317` of the computer that runs it. A Mac reaches a home helper through its SSH tunnel on its own `127.0.0.1:8317`.
 
@@ -71,18 +71,18 @@ unset key
 - **Connection refused on the Mac, home helper:** restart the tunnel: `launchctl kickstart -k "gui/$(id -u)/com.relaybar.helper-tunnel"`. Then check SSH as above.
 - **Helper not running on Linux:** `systemctl --user restart relaybar-helper.service`. If it fails, show the user `journalctl --user -u relaybar-helper.service -n 30 --no-pager`. The helper's own output is off on purpose.
 - **Services stop after logout on Linux:** `loginctl show-user "$USER" -p Linger` must say `yes`. If not, ask the user to run `sudo loginctl enable-linger "$USER"`.
-- **An account shows "signed out":** use Relaybar, **All accounts**, then click the account to sign in again.
+- **An account shows "signed out":** use Relaybar, **All accounts**, **Sign in again**, then the account.
 - **Update problems:** run the update by hand and read its messages: `sh ~/.local/share/relaybar/relaybar-helper.sh update ~/.local/share/relaybar-helper` (Linux), or `sh "$HOME/Library/Application Support/Relaybar/relaybar-helper.sh" update "$HOME/Library/Application Support/Relaybar/Helper"` (Mac). It never installs a version younger than 3 days or on Relaybar's block list.
 
 ## Use combined accounts from a terminal
 
-- On a Mac with Relaybar: `claude+` and `codex+`.
-- On a Linux computer added in Relaybar: plain `claude` and `codex` if the user chose Replace, otherwise `claude+` and `codex+`. The key is in a private file there.
-- Anywhere else: do not set this up by hand. Ask the user to use Relaybar: **All accounts**, then **Add a computer…**. A Mac runs Relaybar itself and connects in one click.
+- On a Mac with Relaybar: `claude+`, `codex+` and `agy+`.
+- On a Linux computer added in Relaybar: plain `claude` and `codex` if the user chose Replace, otherwise `claude+` and `codex+`; `agy+` in both cases. The key is in a private file there.
+- Anywhere else: do not set this up by hand. Ask the user to use Relaybar: **All accounts**, **Computers…**, then **Add a computer…**. A Mac runs Relaybar itself and connects in one click.
 
 ## Move the helper
 
-Do not move the helper by hand. Ask the user to use Relaybar: **All accounts**, then **Move the helper…**. Relaybar sets up the new computer with the same keys, switches the Mac and the added computers to it, and removes the old helper and its logins. The user signs each account in again. If the old computer is off, Relaybar cleans it when it is back, and Stop combining also cleans it.
+Do not move the helper by hand. Ask the user to use Relaybar: **All accounts**, **Computers…**, right-click the cloud, then **Move the helper…**. The user signs each account in again. If the old computer is off, Relaybar cleans it when it is back, and Stop combining also cleans it.
 
 ## Stop
 

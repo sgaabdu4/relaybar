@@ -12,7 +12,7 @@ Developers who sign in to two or more Claude or Codex accounts on one Mac (for e
 
 ## Problem
 
-Each account's session and weekly limits are only visible inside that account's own app or web page. Juggling several accounts means hitting a limit mid-task, then guessing which other account can take over. Setting up a second account (its own folder, sign-in, desktop app and T3 Code entry) takes several manual steps, and removing one leaves files behind.
+Each account's limits are only visible inside that account's own app or web page, so people hit a limit mid-task and guess which other account can take over. Setting up a second account (its own folder, sign-in, desktop app and T3 Code entry) takes several manual steps, and removing one leaves files behind.
 
 ## Product Purpose
 
@@ -22,8 +22,8 @@ Each account's session and weekly limits are only visible inside that account's 
 - Add account: creates the account folder, signs in through the browser in the background, can make a separate Claude, Codex or Antigravity desktop app with a colour-badged icon, and adds Claude and Codex accounts to T3 Code when T3 Code is installed.
 - Remove account: hide it, or delete its folder, desktop app, Keychain login and T3 Code entry after three confirmations. Main `~/.claude`, `~/.codex` and `~/.gemini` folders can only be hidden.
 - Open at login: registers automatically in macOS Login Items on first launch from `/Applications` or `~/Applications`, and stays off if the user turns it off.
-- Planned: automatic updates through Sparkle and signed releases on GitHub.
-- Combine accounts (optional): runs CLIProxyAPI on this Mac or a Linux computer at home so T3 Code, `claude+`, `codex+` and `agy+` use whichever account has room, in the user's order. Relaybar installs, locks in, updates and removes the helper, signs each account in to it, and adds "Claude+" and "Codex+" to T3 Code. It uses your normal `~/.claude`, `~/.codex` and `~/.gemini` folders and does not edit them on this Mac. An added computer can use the combined accounts for plain `claude` and `codex`; Relaybar keeps that computer's old logins and puts them back on Remove, checks whether its T3 Code link has expired, and lets the user re-link it in two clicks. "Move the helper…" moves the helper to another computer with the same keys: the user signs each account in again, paused accounts and the order stay, added computers are pointed at the new one, and the old computer is cleaned (later, if it is off).
+- Updates itself through Sparkle from signed releases on GitHub.
+- Combine accounts (optional): runs CLIProxyAPI on this Mac or a Linux computer at home, so T3 Code, `claude+`, `codex+` and `agy+` use whichever account has room. [README](README.md#combine-accounts) says what each step does and what the user is promised.
 
 ## Brand Personality / Tone
 
@@ -31,12 +31,11 @@ Calm, small and exact. Plain words, short labels ("5h", "7d", "Login expired"), 
 
 ## Boundaries
 
-- macOS 14 or later only; no Windows, Linux or iPhone.
+- macOS 14 or later only; no Windows, Linux or iPhone app. A home helper may run on Linux, which Relaybar sets up over SSH.
 - Reads usage; never changes plans, buys credits or renews logins (renewing would sign the account out of Claude Code). With combined accounts, the helper keeps and renews its own separate logins; Relaybar still never copies or renews one.
 - The helper runs only on the user's own computers at home: never on a cloud server or behind a VPN, never listening on the network, and only with the user's acceptance of the ban risk.
-- macOS app only; a home helper may run on Linux, which Relaybar sets up over SSH.
 - No analytics, no server of its own; tokens stay in the Keychain and the tools' own files. Combined accounts add ipinfo.io (at setup) and GitHub (nightly helper updates) lookups.
-- Not affiliated with Anthropic or OpenAI.
+- Not affiliated with Anthropic, OpenAI or Google.
 
 ## Stack
 
