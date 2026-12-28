@@ -5,8 +5,8 @@ let package = Package(
     name: "Relaybar",
     platforms: [.macOS(.v14)],
     dependencies: [
-        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.0"),
-        .package(url: "https://github.com/getsentry/sentry-cocoa", exact: "9.37.0"),
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.11.1"),
+        .package(url: "https://github.com/getsentry/sentry-cocoa", exact: "9.38.0"),
     ],
     targets: [
         .target(name: "RelaybarCore"),
