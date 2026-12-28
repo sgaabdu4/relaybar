@@ -1,4 +1,4 @@
 [
-  {"rule":"own-rules file-length","first":2,"counted":0},
-  {"rule":"own-rules script-stops-others","first":1,"counted":0}
+  {"rule":"own-rules file-length","first":2,"counted":1},
+  {"rule":"own-rules script-stops-others","first":1,"counted":1}
 ]

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "outcome": "The app updates itself and reports crashes with the current Sparkle and Sentry.",
+  "scope": "Moves Sparkle from 2.10.0 to 2.11.1 and Sentry from 9.37.0 to 9.38.0. The code and the look of the app stay.",
+  "undo": "Revert the commits of this request. A release that is already out needs a new release after it.",
+  "criteria": [
+    {
+      "id": "crash-privacy-stays",
+      "text": "A crash report still leaves the app without private words.",
+      "proof": { "kind": "pin", "file": "Tests/RelaybarCoreTests/CrashPrivacyTests.swift", "test": "removesEmailsPathsAndNames" }
+    }
+  ]
+}
